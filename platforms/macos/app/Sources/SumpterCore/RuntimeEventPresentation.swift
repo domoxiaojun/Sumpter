@@ -910,6 +910,22 @@ public enum RuntimeEventPresentation {
         return String(format: "%.1f tok/s", locale: Locale(identifier: "en_US_POSIX"), tokensPerSecond)
     }
 
+    public static func outputSpeed(for event: RuntimeEvent) -> (text: String, help: String)? {
+        guard event.kind == "client", event.isSucceeded, event.requestPurpose != .tokenCount else { return nil }
+        if let observed = event.outputTokensPerSecond, observed.isFinite, observed >= 0 {
+            return (outputSpeedDisplay(observed), "按上游首批至末批有效输出的间隔估算")
+        }
+        guard let output = event.observedUsage?.outputTokens, output >= 0, event.transport != .websocket,
+              event.requestMethod == nil || event.requestMethod == "POST" else { return nil }
+        if let ms = event.streamTrace?.providerResponseDurationMS, ms > 0 {
+            let rate = Double(output) / (Double(ms) / 1000)
+            return ("上游平均 \(outputSpeedDisplay(rate))", "输出 Token ÷ 上游从创建响应到完成的时长，包含首个输出前的等待")
+        }
+        guard event.durationMS > 0 else { return nil }
+        let rate = Double(output) / (Double(event.durationMS) / 1000)
+        return ("全程平均 \(outputSpeedDisplay(rate))", "输出 Token ÷ 代理记录的请求总耗时，包含等待和重试")
+    }
+
     public static func isSlowTTFB(_ ttfbMS: Int?) -> Bool {
         guard let ttfbMS else {
             return false

@@ -21,6 +21,7 @@ import { orderRuntimeEvents, mergeRuntimeEvent } from '../utils/runtimeEvents.js
 import { EventInspector } from '../components/EventInspector.jsx';
 import { CacheHitRate } from '../components/CacheHitRate.jsx';
 import { eventAgentLabel, eventCacheLabel, eventHasObservedUsage, eventUsageLabel } from '../utils/eventPresentation.js';
+import { eventOutputSpeed } from '../utils/outputSpeed.js';
 import { copyWithToast } from '../utils/clipboard.js';
 import { api } from '../services/api.js';
 import { RUN_OVERVIEW_RANGE, runOverviewQuery, runOverviewTotals } from '../utils/runOverview.js';
@@ -259,15 +260,13 @@ function RecentEventResultCell({ event }) {
 
 function RecentEventSpeed({ event }) {
   if (event.kind !== 'client' || eventIsInFlight(event)) return null;
-  const raw = eventField(event, 'outputTokensPerSecond', 'output_tokens_per_second');
-  const speed = raw == null ? NaN : Number(raw);
-  const measurable = eventOutcome(event) === 'succeeded' && Number.isFinite(speed) && speed >= 0;
+  const speed = eventOutputSpeed(event);
   return (
     <span
       className="rounded-md bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums"
-      title={measurable ? '根据上游有效输出区间估算的速度' : '无法可靠测量输出速度'}
+      title={speed?.help ?? '无法可靠测量输出速度'}
     >
-      {measurable ? `${speed.toFixed(1)} tok/s` : '—'}
+      {speed?.text ?? '—'}
     </span>
   );
 }

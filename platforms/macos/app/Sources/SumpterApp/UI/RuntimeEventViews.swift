@@ -1090,6 +1090,22 @@ struct RecentEventsPanel: View {
         .frame(maxWidth: .infinity, minHeight: eventRowHeight - 6, alignment: .leading)
     }
 
+    @ViewBuilder private func eventSpeedBadge(_ event: RuntimeEvent) -> some View {
+        if let speed = RuntimeEventPresentation.outputSpeed(for: event) {
+            Text(speed.text)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.info)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(palette.info.opacity(0.12), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+                .help(speed.help)
+        } else if event.kind == "client" && !event.isInFlight {
+            Text("—").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                .help("无法可靠测量输出速度")
+        }
+    }
+
     private func eventDurationCell(_ event: RuntimeEvent) -> some View {
         let ttfb = max(0, event.ttfbMS ?? 0)
         let total = max(ttfb, event.durationMS)
@@ -1105,18 +1121,7 @@ struct RecentEventsPanel: View {
                             .foregroundStyle(RuntimeEventDisplay.durationColor(event))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                        if let speed = event.outputTokensPerSecond, event.isSucceeded, speed.isFinite, speed >= 0 {
-                            Text(String(format: "%.1f tok/s", speed))
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.info)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(palette.info.opacity(0.12), in: Capsule())
-                                .fixedSize(horizontal: true, vertical: false)
-                        } else if event.kind == "client" && !event.isInFlight {
-                            Text("—").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                .help("无法可靠测量输出速度")
-                        }
+                        eventSpeedBadge(event)
                     }
                     if !event.isInFlight && total > 0 {
                         GeometryReader { geo in
@@ -1276,18 +1281,7 @@ struct RecentEventsPanel: View {
                     .font(.caption.monospacedDigit())
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                if let speed = event.outputTokensPerSecond, event.isSucceeded, speed.isFinite, speed >= 0 {
-                    Text(String(format: "%.1f tok/s", speed))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.info)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(palette.info.opacity(0.12), in: Capsule())
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if event.kind == "client" && !event.isInFlight {
-                    Text("—").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .help("无法可靠测量输出速度")
-                }
+                eventSpeedBadge(event)
             }
             SumpterWrappingLayout(horizontalSpacing: 6, verticalSpacing: 4) {
                 Text("\(logical) · \(RuntimeEventDisplay.endpoint(event))")

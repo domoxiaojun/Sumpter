@@ -142,6 +142,7 @@ public struct ResponseUsage: Codable, Equatable, Sendable {
 }
 
 public struct StreamTrace: Codable, Equatable, Sendable {
+    public var providerResponseDurationMS: Int?
     public var cacheReadEvidence: CacheReadEvidence? = nil
     public var toolCallsTruncated: Bool? = nil
     public var chunkCount: Int?
@@ -739,7 +740,7 @@ public struct RuntimeEvent: Codable, Equatable, Sendable, Identifiable {
     public var ttfbMS: Int?
     public var upstreamDurationMS: Int?
     public var upstreamTTFBMS: Int?
-    /// 已完成客户端请求的生成速度。缺 TTFB、进行中、上游尝试或 token_count 时为 nil。
+    /// 已完成客户端请求按上游有效输出区间估算的速度。
     public var outputTokensPerSecond: Double?
     /// 实际生效的首响应/流空闲阈值。
     public var timeoutMS: Int?

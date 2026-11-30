@@ -2853,6 +2853,13 @@ pub struct StreamTrace {
     /// This is a transfer/generation estimate, not provider-internal decoding time.
     #[serde(rename = "outputSpanMS", default, skip_serializing_if = "is_none")]
     pub output_span_ms: Option<i64>,
+    /// Provider-reported elapsed time from response creation to completion.
+    #[serde(
+        rename = "providerResponseDurationMS",
+        default,
+        skip_serializing_if = "is_none"
+    )]
+    pub provider_response_duration_ms: Option<i64>,
     #[serde(rename = "toolCallsTruncated", default)]
     pub tool_calls_truncated: bool,
     /// Cache field authority and bounded observation gaps, separate from usage totals.
@@ -4108,6 +4115,7 @@ mod tests {
         let mut current = event("trace", KIND_CLIENT, 1.0);
         current.stream_trace = Some(StreamTrace {
             output_span_ms: Some(1000),
+            provider_response_duration_ms: Some(9000),
             tool_calls_truncated: false,
             cache_read_evidence: None,
             chunk_count: Some(3),
@@ -4124,6 +4132,7 @@ mod tests {
             websocket_trace: None,
         });
         let encoded = serde_json::to_value(&current).unwrap();
+        assert_eq!(encoded["streamTrace"]["providerResponseDurationMS"], 9000);
         assert_eq!(encoded["streamTrace"]["chunkCount"], 3);
         assert_eq!(encoded["streamTrace"]["maxChunkGapMS"], 60_000);
         assert_eq!(encoded["streamTrace"]["usage"]["inputTokens"], 10);

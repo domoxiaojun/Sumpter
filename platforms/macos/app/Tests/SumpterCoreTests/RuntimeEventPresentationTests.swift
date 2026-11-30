@@ -1012,6 +1012,26 @@ final class RuntimeEventPresentationTests: XCTestCase {
         XCTAssertEqual(severity(status: 0, inFlight: true), .none)
     }
 
+    func testOutputSpeedDistinguishesObservedProviderAndWholeRequestRates() throws {
+        let json = #"{"id":"burst","timestamp":0,"kind":"client","statusCode":200,"outcome":"succeeded","durationMS":16731,"ttfbMS":15315,"failover":false,"streamTrace":{"usage":{"outputTokens":434},"providerResponseDurationMS":9000}}"#
+        var event = try JSONDecoder().decode(RuntimeEvent.self, from: Data(json.utf8))
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: event)?.text, "上游平均 48.2 tok/s")
+        event.outputTokensPerSecond = 75.7
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: event)?.text, "75.7 tok/s")
+        event.outputTokensPerSecond = nil
+        event.usageSummary = event.streamTrace?.usage
+        event.streamTrace = nil
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: event)?.text, "全程平均 25.9 tok/s")
+        event.phase = .inFlight
+        XCTAssertNil(RuntimeEventPresentation.outputSpeed(for: event))
+        event.phase = .completed
+        event.requestPurpose = .tokenCount
+        XCTAssertNil(RuntimeEventPresentation.outputSpeed(for: event))
+        event.requestPurpose = .standard
+        event.durationMS = 0
+        XCTAssertNil(RuntimeEventPresentation.outputSpeed(for: event))
+    }
+
     func testOutputSpeedDisplayAndLegacyEventDecode() throws {
         XCTAssertEqual(RuntimeEventPresentation.outputSpeedDisplay(12.34), "12.3 tok/s")
         XCTAssertEqual(RuntimeEventPresentation.outputSpeedDisplay(0), "0.0 tok/s")

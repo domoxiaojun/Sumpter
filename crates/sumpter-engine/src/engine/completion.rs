@@ -41,6 +41,7 @@ pub(super) struct StreamTraceState {
     bytes_received: u64,
     max_chunk_gap_ms: i64,
     terminal_event: Option<String>,
+    provider_response_duration_ms: Option<i64>,
     usage: Option<sumpter_core::events::ResponseUsage>,
     cache_read_evidence: Option<sumpter_core::cache_read::CacheReadEvidence>,
     tool_calls_truncated: bool,
@@ -78,6 +79,7 @@ impl StreamTraceState {
 
     pub(super) fn record_response_summary(&mut self, tracker: &SseTerminalTracker) {
         self.usage = tracker.usage();
+        self.provider_response_duration_ms = tracker.provider_response_duration_ms();
         self.cache_read_evidence = Some(tracker.cache_read_evidence());
         self.tool_calls_truncated = tracker.tool_calls_truncated();
         self.stop_reason = tracker.stop_reason().map(str::to_string);
@@ -87,6 +89,7 @@ impl StreamTraceState {
         let started = self.started?;
         Some(StreamTrace {
             output_span_ms: None,
+            provider_response_duration_ms: self.provider_response_duration_ms,
             tool_calls_truncated: self.tool_calls_truncated,
             cache_read_evidence: self.cache_read_evidence.clone(),
             chunk_count: Some(self.chunk_count),

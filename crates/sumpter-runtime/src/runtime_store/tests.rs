@@ -4249,7 +4249,9 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
 
     let mut burst = fast.clone();
     burst.id = "speed-burst".into();
-    burst.stream_trace.as_mut().unwrap().output_span_ms = Some(12);
+    let trace = burst.stream_trace.as_mut().unwrap();
+    trace.output_span_ms = Some(12);
+    trace.provider_response_duration_ms = Some(9000);
     let mut legacy = fast.clone();
     legacy.id = "speed-legacy".into();
     legacy.stream_trace.as_mut().unwrap().output_span_ms = None;
@@ -4316,6 +4318,14 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
         let mut detail = serde_json::to_value(store.event(id).unwrap().unwrap()).unwrap();
         crate::runtime_query::decorate_runtime_change_value(&mut detail);
         assert!(detail["event"]["outputTokensPerSecond"].is_null(), "{id}");
+        if id == "speed-burst" {
+            let trace = listed.stream_trace.as_ref().unwrap();
+            assert_eq!(trace.provider_response_duration_ms, Some(9000));
+            assert_eq!(
+                detail["event"]["streamTrace"]["providerResponseDurationMS"],
+                9000
+            );
+        }
     }
 
     let mut unfiltered = TrendRequest {

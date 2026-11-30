@@ -168,6 +168,7 @@ pub struct SseTerminalTracker {
     cache_read_evidence: CacheReadEvidence,
     gemini_terminal: Option<SseTerminal>,
     output_events: u64,
+    provider_response_duration_ms: Option<i64>,
 }
 
 impl SseTerminalTracker {
@@ -186,6 +187,7 @@ impl SseTerminalTracker {
             cache_read_evidence: CacheReadEvidence::default(),
             gemini_terminal: None,
             output_events: 0,
+            provider_response_duration_ms: None,
         }
     }
 
@@ -197,6 +199,10 @@ impl SseTerminalTracker {
     /// Number of nonempty incremental output events; lifecycle and usage frames do not count.
     pub fn output_events(&self) -> u64 {
         self.output_events
+    }
+
+    pub fn provider_response_duration_ms(&self) -> Option<i64> {
+        self.provider_response_duration_ms
     }
 
     pub fn tool_calls_truncated(&self) -> bool {
@@ -307,14 +313,7 @@ impl SseTerminalTracker {
             &mut self.tool_calls,
             &mut self.tool_calls_truncated,
         );
-        observe_response_summary_value(
-            self.dialect,
-            &value,
-            &mut self.usage,
-            &mut self.stop_reason,
-            &mut self.cache_read_evidence,
-            true,
-        );
+        self.observe_summary(&value, true);
         self.cache_read_evidence.complete = true;
         let terminal = classify_json(self.dialect, &value);
         if self.dialect == SseDialect::Gemini {
@@ -326,6 +325,27 @@ impl SseTerminalTracker {
             self.pending.clear();
         }
         terminal
+    }
+
+    fn observe_summary(&mut self, value: &Value, unary: bool) {
+        observe_response_summary_value(
+            self.dialect,
+            value,
+            &mut self.usage,
+            &mut self.stop_reason,
+            &mut self.cache_read_evidence,
+            unary,
+        );
+        if self.dialect == SseDialect::OpenAiResponses {
+            let response = if unary {
+                Some(value)
+            } else if value.get("type").and_then(Value::as_str) == Some("response.completed") {
+                value.get("response")
+            } else {
+                None
+            };
+            self.provider_response_duration_ms = response.and_then(completed_response_duration_ms);
+        }
     }
 
     fn usage_is_empty(&self) -> bool {
@@ -361,13 +381,9 @@ impl SseTerminalTracker {
                 &mut self.tool_calls,
                 &mut self.tool_calls_truncated,
             );
-            observe_response_summary(
-                self.dialect,
-                &payload,
-                &mut self.usage,
-                &mut self.stop_reason,
-                &mut self.cache_read_evidence,
-            );
+            if let Ok(value) = serde_json::from_str(&payload) {
+                self.observe_summary(&value, false);
+            }
             if let Some(terminal) = classify(self.dialect, &payload)
                 .or_else(|| classify_event_name(self.dialect, frame_event_name(&frame)))
             {
@@ -463,17 +479,15 @@ fn has_output_delta(dialect: SseDialect, payload: &str) -> bool {
     }
 }
 
-fn observe_response_summary(
-    dialect: SseDialect,
-    payload: &str,
-    usage: &mut ResponseUsage,
-    stop_reason: &mut Option<String>,
-    evidence: &mut CacheReadEvidence,
-) {
-    let Ok(value) = serde_json::from_str::<Value>(payload) else {
-        return;
-    };
-    observe_response_summary_value(dialect, &value, usage, stop_reason, evidence, false);
+fn completed_response_duration_ms(response: &Value) -> Option<i64> {
+    if response.get("status")?.as_str()? != "completed" {
+        return None;
+    }
+    // Both timestamps are Unix seconds from the same provider response.
+    let created = response.get("created_at")?.as_f64()?;
+    let completed = response.get("completed_at")?.as_f64()?;
+    let ms = ((completed - created) * 1000.0).round();
+    (created > 0.0 && (1.0..i64::MAX as f64).contains(&ms)).then_some(ms as i64)
 }
 
 fn observe_response_summary_value(
@@ -1277,6 +1291,24 @@ fn safe_token(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_duration_requires_a_completed_response_with_ordered_timestamps() {
+        for (status, completed, expected) in [
+            ("completed", serde_json::json!(101.25), Some(1250)),
+            ("completed", serde_json::json!(100), None),
+            ("completed", serde_json::json!(99), None),
+            ("completed", Value::Null, None),
+            ("in_progress", serde_json::json!(101), None),
+        ] {
+            let mut tracker = SseTerminalTracker::new(SseDialect::OpenAiResponses);
+            let response = serde_json::json!({
+                "status": status, "created_at": 100, "completed_at": completed
+            });
+            tracker.observe_json(&serde_json::to_vec(&response).unwrap());
+            assert_eq!(tracker.provider_response_duration_ms(), expected);
+        }
+    }
 
     #[test]
     fn responses_completed_survives_arbitrary_chunks_and_crlf() {

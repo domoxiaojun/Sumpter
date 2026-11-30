@@ -589,6 +589,51 @@ async fn instruction_messages_survive_failover_between_translated_protocols() {
 }
 
 #[tokio::test]
+async fn output_speed_keeps_provider_duration_for_batched_tool_arguments() {
+    let fake = FakeTransport::new();
+    let chunk = concat!(
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"}\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+        "\"created_at\":1700000000,\"completed_at\":1700000009,\"usage\":{\"output_tokens\":434}}}\n\n"
+    );
+    fake.push(
+        "a.example.com",
+        Outcome::Status {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            chunks: vec![chunk.as_bytes().to_vec()],
+        },
+    );
+    let engine = engine_with(single_wire_config(Wire::Responses), fake);
+    let response = engine
+        .handle_request(
+            loopback(),
+            "POST",
+            "/v1/responses",
+            vec![("content-type".into(), "application/json".into())],
+            Bytes::from(serde_json::to_vec(&Wire::Responses.body()).unwrap()),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let mut stream = response.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+    }
+    let runtime = runtime_of(&engine).await;
+    let event = runtime
+        .recent_events
+        .iter()
+        .find(|event| event.kind == "client")
+        .unwrap();
+    assert!(event.is_succeeded());
+    let trace = event.stream_trace.as_ref().unwrap();
+    assert_eq!(trace.usage.as_ref().unwrap().output_tokens, Some(434));
+    assert_eq!(trace.provider_response_duration_ms, Some(9000));
+    assert_eq!(trace.output_span_ms, None);
+}
+
+#[tokio::test]
 async fn output_speed_observes_upstream_deltas_and_rejects_a_single_burst() {
     for burst in [false, true] {
         let fake = FakeTransport::new();
