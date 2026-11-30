@@ -92,13 +92,17 @@ impl RouteCapabilities {
         self.supports_search_tool = claim(self.supports_search_tool, other.supports_search_tool);
         self.supports_web_search = claim(self.supports_web_search, other.supports_web_search);
         self.prefer_websockets = claim(self.prefer_websockets, other.prefer_websockets);
+        self.merge_reported_tiers(other);
+    }
+
+    fn merge_reported_tiers(&mut self, other: &Self) {
         self.service_tiers = match (&self.service_tiers, &other.service_tiers) {
             (Some(left), Some(right)) => Some(intersect_strings(left, right)),
             (left, right) => left.as_ref().or(right.as_ref()).cloned(),
         };
     }
 
-    pub(crate) fn intersect(&mut self, other: &Self) {
+    fn intersect_flags(&mut self, other: &Self) {
         self.supports_search_tool = Some(
             self.supports_search_tool == Some(true) && other.supports_search_tool == Some(true),
         );
@@ -106,6 +110,17 @@ impl RouteCapabilities {
             Some(self.supports_web_search == Some(true) && other.supports_web_search == Some(true));
         self.prefer_websockets =
             Some(self.prefer_websockets == Some(true) && other.prefer_websockets == Some(true));
+    }
+
+    // Catalogs of one endpoint may represent the same model in several protocols.
+    // A Gemini catalog can list the model without describing Responses service tiers.
+    fn merge_catalog_claims(&mut self, other: &Self) {
+        self.intersect_flags(other);
+        self.merge_reported_tiers(other);
+    }
+
+    pub(crate) fn intersect(&mut self, other: &Self) {
+        self.intersect_flags(other);
         self.service_tiers = Some(intersect_strings(
             self.service_tiers.as_deref().unwrap_or_default(),
             other.service_tiers.as_deref().unwrap_or_default(),
@@ -146,7 +161,7 @@ fn extract_route_capabilities(value: &Value) -> BTreeMap<String, RouteCapabiliti
                 };
                 output
                     .entry(metadata.id)
-                    .and_modify(|prior| prior.intersect(&caps))
+                    .and_modify(|prior| prior.merge_catalog_claims(&caps))
                     .or_insert(caps);
             }
         }
@@ -181,7 +196,7 @@ fn canonicalize_route_capabilities(
         let id = canonicalize_provider_model_id(&id);
         canonical
             .entry(id)
-            .and_modify(|prior: &mut RouteCapabilities| prior.intersect(&claims))
+            .and_modify(|prior: &mut RouteCapabilities| prior.merge_catalog_claims(&claims))
             .or_insert(claims);
     }
     canonical
@@ -1410,7 +1425,9 @@ async fn fetch_inner(
                                         for (id, claim) in claims {
                                             route_capabilities
                                                 .entry(id)
-                                                .and_modify(|prior| prior.intersect(&claim))
+                                                .and_modify(|prior| {
+                                                    prior.merge_catalog_claims(&claim)
+                                                })
                                                 .or_insert(claim);
                                         }
                                         continue 'probes;

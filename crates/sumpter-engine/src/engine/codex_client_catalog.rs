@@ -362,7 +362,6 @@ fn clear_model_specific_capabilities(object: &mut serde_json::Map<String, Value>
     object.insert("experimental_supported_tools".into(), json!([]));
     object.insert("web_search_tool_type".into(), json!("text"));
     object.insert("tool_mode".into(), json!("direct"));
-    object.insert("additional_speed_tiers".into(), json!([]));
     object.insert("default_service_tier".into(), Value::Null);
 }
 
@@ -444,18 +443,41 @@ fn apply_metadata_overrides(
         json!(metadata.supports_search_tool == Some(true)),
     );
     object.insert("prefer_websockets".into(), json!(false));
-    let tiers = metadata.service_tiers.as_deref().unwrap_or_default().iter().map(|id| {
-        object.get("service_tiers").and_then(Value::as_array)
-            .and_then(|tiers| tiers.iter().find(|tier| tier["id"] == *id)).cloned()
-            .unwrap_or_else(|| json!({"id": id, "name": id, "description": "Service tier supported by the configured routes"}))
-    }).collect::<Vec<_>>();
-    object.insert("service_tiers".into(), json!(tiers));
     if should_clear_capabilities {
         clear_model_specific_capabilities(object);
         object.insert("apply_patch_tool_type".into(), Value::Null);
         object.insert("upgrade".into(), Value::Null);
         object.insert("availability_nux".into(), Value::Null);
     }
+    let tier_ids = metadata.service_tiers.as_deref().unwrap_or_default();
+    let template_tiers = object.get("service_tiers").and_then(Value::as_array);
+    let tiers: Vec<_> = tier_ids
+        .iter()
+        .map(|id| {
+            template_tiers
+                .and_then(|tiers| tiers.iter().find(|tier| tier["id"] == *id))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let name = if id == "priority" { "Fast" } else { id };
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "description": "Service tier supported by the configured routes"
+                    })
+                })
+        })
+        .collect();
+    // Codex also checks the legacy speed aliases when deciding whether to show Fast.
+    let speeds: Vec<_> = tier_ids
+        .iter()
+        .filter_map(|id| match id.as_str() {
+            "priority" => Some("fast"),
+            "ultrafast" => Some("ultrafast"),
+            _ => None,
+        })
+        .collect();
+    object.insert("service_tiers".into(), json!(tiers));
+    object.insert("additional_speed_tiers".into(), json!(speeds));
 }
 
 fn reasoning_description(level: &str) -> &'static str {

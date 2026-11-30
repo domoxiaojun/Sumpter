@@ -128,6 +128,48 @@ async fn cpa_capability_discovery_does_not_expand_model_membership() {
 }
 
 #[tokio::test]
+async fn auto_catalog_preserves_reported_service_tiers_unless_explicitly_denied() {
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data":[
+                    {"id":"codex/astra", "service_tiers":[{"id":"priority"}]},
+                    {"id":"limited", "service_tiers":[{"id":"priority"}]},
+                    {"id":"unreported"}
+                ]}))
+            }),
+        )
+        .route(
+            "/v1beta/models",
+            get(|| async {
+                Json(json!({"models":[
+                    {"name":"models/codex/astra"},
+                    {"name":"models/limited", "service_tiers":[]},
+                    {"name":"models/unreported"}
+                ]}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let config: AppConfig = serde_json::from_value(json!({"schemaVersion":7, "endpoints":[{
+        "id":"auto", "baseURL":format!("http://{address}"), "protocol":"auto", "enabled":true
+    }]}))
+    .unwrap();
+    let snapshot = ProviderCatalogFetcher::fetch(&config.endpoints[0]).await;
+    task.abort();
+    assert_eq!(snapshot.error, None);
+    let claims = snapshot.route_capabilities;
+    assert_eq!(
+        claims["codex/astra"].service_tiers,
+        Some(vec!["priority".into()])
+    );
+    assert_eq!(claims["limited"].service_tiers, Some(vec![]));
+    assert_eq!(claims["unreported"].service_tiers, None);
+}
+
+#[tokio::test]
 async fn optional_capability_timeout_keeps_successful_model_discovery() {
     let router = Router::new().route(
         "/v1/models",

@@ -57,6 +57,7 @@ fn route_capability_ledger_uses_effective_routes_and_never_template_guesses() {
     assert_eq!(unknown["supports_search_tool"], false);
     assert_eq!(unknown["prefer_websockets"], false);
     assert_eq!(unknown["service_tiers"], json!([]));
+    assert_eq!(unknown["additional_speed_tiers"], json!([]));
     ledger.insert(
         "compatible".into(),
         (
@@ -69,6 +70,7 @@ fn route_capability_ledger_uses_effective_routes_and_never_template_guesses() {
     assert_eq!(known["prefer_websockets"], false);
     assert_eq!(known["cpa_capabilities"]["web_search"], false);
     assert_eq!(known["service_tiers"][0]["id"], "priority");
+    assert_eq!(known["additional_speed_tiers"], json!(["fast"]));
     assert!(
         render(&config, &ledger, "0.163.0")
             .get("cpa_capabilities")
@@ -105,10 +107,10 @@ fn route_capability_ledger_uses_effective_routes_and_never_template_guesses() {
         .unwrap()
         .1
         .insert("synthetic-custom".into(), caps);
-    assert_eq!(
-        render(&single, &ledger, "cpa")["service_tiers"][0]["id"],
-        "priority"
-    );
+    let custom = render(&single, &ledger, "0.171.0");
+    assert_eq!(custom["service_tiers"][0]["id"], "priority");
+    assert_eq!(custom["service_tiers"][0]["name"], "Fast");
+    assert_eq!(custom["additional_speed_tiers"], json!(["fast"]));
     for (protocol, supported) in [
         (sumpter_core::config::EndpointProtocolMode::Auto, true),
         (
