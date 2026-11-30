@@ -28,7 +28,7 @@ public final class SidecarController {
             case .launchFailed(let message):
                 return "Sumpter sidecar 启动失败:\(message)"
             case .handshakeTimeout:
-                return "Sumpter sidecar 握手超时"
+                return "本机代理启动超时，请查看 sumpterd.stderr.log。"
             case .handshakeInvalid(let line):
                 return "Sumpter sidecar 握手输出无法解析:\(line)"
             }
@@ -53,7 +53,8 @@ public final class SidecarController {
     private let binaryURL: URL?
     private let handshakeTimeoutSeconds: TimeInterval
 
-    public init(binaryURL: URL? = nil, handshakeTimeoutSeconds: TimeInterval = 10) {
+    // The daemon opens the runtime database and loads its snapshot before sending ready.
+    public init(binaryURL: URL? = nil, handshakeTimeoutSeconds: TimeInterval = 60) {
         self.binaryURL = binaryURL
         self.handshakeTimeoutSeconds = handshakeTimeoutSeconds
     }

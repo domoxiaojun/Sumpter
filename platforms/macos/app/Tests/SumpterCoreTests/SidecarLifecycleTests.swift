@@ -22,6 +22,24 @@ final class SidecarLifecycleTests: XCTestCase {
         }
     }
 
+    func testDefaultTimeoutAllowsSlowDaemonStartup() async throws {
+        let directory = try temporaryDirectory()
+        let script = directory.appendingPathComponent("slow-sidecar")
+        let contents = """
+        #!/bin/sh
+        sleep 11
+        printf '{"event":"ready","pid":%s,"proxyPort":10001,"adminPort":10002,"generation":"test"}\\n' "$$"
+        read -r line
+        """
+        try contents.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let sidecar = SidecarController(binaryURL: script)
+        let handshake = try await sidecar.start(configDir: directory)
+        XCTAssertEqual(handshake.generation, "test")
+        XCTAssertTrue(sidecar.isRunning)
+        await sidecar.stop()
+    }
+
     func testHandshakeCancellationDoesNotWaitForPipeEOF() async throws {
         let pipe = Pipe()
         defer { try? pipe.fileHandleForWriting.close() }

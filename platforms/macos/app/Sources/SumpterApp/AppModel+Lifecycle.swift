@@ -86,7 +86,7 @@ extension AppModel {
             // 否则下一次启动会被 isRunning 拦截而继续复用失效端口。
             await stopSidecar()
             sidecarState = .stopped
-            lastError = "\(error)"
+            lastError = error.localizedDescription
             statusText = "启动失败"
             flash("引擎启动失败")
             throw error
