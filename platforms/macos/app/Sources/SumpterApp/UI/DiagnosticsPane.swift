@@ -621,6 +621,10 @@ struct DiagnosticsPane: View {
                 captureCapacityMB = String(max(1, maxBytes / 1_048_576))
             }
             model.refreshDiagnosticCapture()
+            model.refreshDiagnostics()
+        }
+        .task(id: model.engineGeneration) {
+            model.refreshDiagnostics()
         }
         .task {
             // 页面可见时只低频刷新轻量索引；正文、Headers 与 Chunk 仍需显式读取。
@@ -1202,6 +1206,56 @@ struct DiagnosticsPane: View {
                     InfoRow(title: "配置路径", value: model.configPath, copyable: true)
                     InfoRow(title: "当前状态", value: "\(model.statusText) · \(model.config.listener.host):\(model.config.listener.port)")
                     InfoRow(title: "最近请求", value: recentEventLine)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("系统健康与配置风险检查")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            model.refreshDiagnostics()
+                        } label: {
+                            Label(model.diagnosticsBusy ? "检查中…" : "刷新检查", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(model.diagnosticsBusy)
+                    }
+                    if let error = model.diagnosticsError, !error.isEmpty {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if !model.diagnosticWarnings.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(model.diagnosticWarnings.enumerated()), id: \.offset) { _, warning in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text(warning.message)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    } else if model.sidecarState == .running {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text("服务端自检未发现任何配置风险或异常警告。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    } else {
+                        Text("代理未运行，启动后可查看服务端配置与健康风险检查。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 HStack {
                     Button {

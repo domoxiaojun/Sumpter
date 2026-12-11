@@ -441,6 +441,12 @@ final class AppModel: ObservableObject {
     @Published var diagnosticCaptureBusy = false
     @Published var diagnosticCaptureDetailBusy = false
     @Published var diagnosticCaptureExportBusy = false
+    @Published var modelCatalogStatus: AdminWire.ModelCatalogStatusResponse?
+    @Published var modelCatalogBusy = false
+    @Published var modelCatalogError: String?
+    @Published var diagnosticWarnings: [AdminWire.DiagnosticWarning] = []
+    @Published var diagnosticsBusy = false
+    @Published var diagnosticsError: String?
     /// 菜单栏/运行页的总状态:进程态优先,其次上游健康。
     var indicator: StatusIndicator {
         switch sidecarState {
@@ -554,6 +560,10 @@ final class AppModel: ObservableObject {
     var diagnosticCaptureTask: Task<Void, Never>?
     var diagnosticCaptureDetailTask: Task<Void, Never>?
     var diagnosticCaptureExportTask: Task<Void, Never>?
+    var modelCatalogRequestGeneration = 0
+    var modelCatalogTask: Task<Void, Never>?
+    var diagnosticsRequestGeneration = 0
+    var diagnosticsTask: Task<Void, Never>?
     /// Config writes can overlap while model catalogs finish on different
     /// network tasks.  Serialize the persistence/reload pipeline so a slower
     /// write cannot overwrite a newer endpoint/catalog edit.

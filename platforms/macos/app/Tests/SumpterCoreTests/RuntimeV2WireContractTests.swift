@@ -189,4 +189,69 @@ final class RuntimeV2WireContractTests: XCTestCase {
         XCTAssertEqual(pricing.prices.first?.endpointID, "ep-1")
         XCTAssertEqual(pricing.prices.first?.tiers?.first?.aboveInputTokens, 200_000)
     }
+
+    func testDiagnosticsDecodesStructuredWarningsAndLegacyStrings() throws {
+        let structured = Data(#"""
+        {
+          "version": "0.4.96",
+          "uptimeSeconds": 12,
+          "configPath": "/tmp/config.json",
+          "generation": "g-1",
+          "warnings": [
+            {"level": "warning", "message": "未设置入站 Auth Token"},
+            "旧版纯文本告警"
+          ]
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(AdminWire.Diagnostics.self, from: structured)
+        XCTAssertEqual(decoded.warnings, [
+            AdminWire.DiagnosticWarning(level: "warning", message: "未设置入站 Auth Token"),
+            AdminWire.DiagnosticWarning(level: "warning", message: "旧版纯文本告警")
+        ])
+    }
+
+    func testAdminSSEParsesKebabSnakeCatalogAndMetadataEvents() {
+        XCTAssertEqual(
+            AdminWire.Event.parse(name: "config-reloaded", data: #"{"generation":"g-2"}"#),
+            .configReloaded(generation: "g-2")
+        )
+        XCTAssertEqual(
+            AdminWire.Event.parse(name: "config_reloaded", data: #"{"generation":"g-1"}"#),
+            .configReloaded(generation: "g-1")
+        )
+        XCTAssertEqual(
+            AdminWire.Event.parse(name: "model-catalog-updated", data: #"{"endpointID":"ep-1","modelCount":12,"generation":"g-3"}"#),
+            .modelCatalogUpdated(endpointID: "ep-1", modelCount: 12, generation: "g-3")
+        )
+        XCTAssertEqual(
+            AdminWire.Event.parse(name: "model-metadata-updated", data: #"{"catalog":"models.dev","revision":9}"#),
+            .modelMetadataUpdated(catalog: "models.dev", revision: "9")
+        )
+        let migratedData = #"{"id":"m1","fromSchema":6,"toSchema":7,"backupFile":"b.json","endpointCount":1,"expandedLegacyPassthroughEndpoints":0,"convertedToAutoEndpointIds":[]}"#
+        if case .migrationNotice(let notice) = AdminWire.Event.parse(name: "config-migrated", data: migratedData) {
+            XCTAssertEqual(notice.id, "m1")
+        } else {
+            XCTFail("config-migrated should parse")
+        }
+        if case .migrationNotice(let notice) = AdminWire.Event.parse(name: "migration_notice", data: migratedData) {
+            XCTAssertEqual(notice.id, "m1")
+        } else {
+            XCTFail("migration_notice should parse")
+        }
+    }
+
+    func testModelCatalogStatusResponseDecodesSafely() throws {
+        let data = Data(#"""
+        {
+          "providerCatalog": {"enabled": true, "running": false, "intervalMinutes": 60},
+          "remoteMetadata": {"enabled": true, "modelsRevision": 4, "codexRevision": 2},
+          "endpoints": [{"endpointID": "ep-1", "enabled": true, "status": "ready", "modelCount": 8}]
+        }
+        """#.utf8)
+        let status = try JSONDecoder().decode(AdminWire.ModelCatalogStatusResponse.self, from: data)
+        XCTAssertEqual(status.providerCatalog?.enabled, true)
+        XCTAssertEqual(status.remoteMetadata?.modelsRevision, 4)
+        XCTAssertEqual(status.endpoints.first?.endpointID, "ep-1")
+        XCTAssertEqual(status.endpoints.first?.modelCount, 8)
+    }
 }

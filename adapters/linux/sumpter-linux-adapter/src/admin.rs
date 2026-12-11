@@ -14,8 +14,7 @@ use axum::Router;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use serde::de::{self, Deserializer};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tower_http::services::ServeDir;
 
@@ -24,6 +23,9 @@ use crate::engine::{Engine, EngineNotice};
 use crate::server;
 use axum::extract::State;
 use axum::http::StatusCode;
+pub(crate) use sumpter_admin::http::{api_error, json_ok, listener_address};
+#[cfg(test)]
+use sumpter_admin::runtime::admin_sse_event;
 use sumpter_core::config::AppConfig;
 use sumpter_core::config_store::{ConfigDir, MigrationNotice};
 
@@ -48,7 +50,7 @@ use config_routes::SecretUpdates;
 pub use config_routes::validate_config;
 pub(crate) use config_routes::{
     PutConfigBody, apply_secrets, config_view, endpoint_secret, get_config, provider_models,
-    put_config, reload, validate_config_identity,
+    provider_models_get, put_config, reload, validate_config_identity,
 };
 #[cfg(test)]
 use diagnostics_routes::{
@@ -74,26 +76,6 @@ pub(crate) use runtime_routes::{
 pub const DEFAULT_ADMIN_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ADMIN_PORT: u16 = 57_879;
 pub const SYSTEMD_UNIT: &str = "sumpter.service";
-
-/// Query parameters arrive from `serde_urlencoded` as strings even when the
-/// target type is numeric. Keep accepting the decimal form emitted by older
-/// macOS clients (for example `809539200.0`) instead of relying on the
-/// extractor's direct `f64` deserializer, which rejects that representation.
-pub(crate) fn deserialize_optional_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Option::<String>::deserialize(deserializer)?;
-    raw.map(|value| {
-        let parsed = value.parse::<f64>().map_err(de::Error::custom)?;
-        if parsed.is_finite() {
-            Ok(parsed)
-        } else {
-            Err(de::Error::custom("必须是有限数字"))
-        }
-    })
-    .transpose()
-}
 
 /// Admin/Web listener 启动绑定（不进 config.json，避免 SIGHUP 改管理口）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,23 +390,6 @@ impl ProxySupervisor {
     }
 }
 
-pub(crate) fn listener_address(config: &AppConfig) -> Result<SocketAddr, String> {
-    let port = u16::try_from(config.listener.port)
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| "代理端口必须在 1...65535".to_string())?;
-    let host = config.listener.host.trim();
-    let ip = match host {
-        "" | "0.0.0.0" => IpAddr::from([0, 0, 0, 0]),
-        value if value.eq_ignore_ascii_case("localhost") => IpAddr::from([127, 0, 0, 1]),
-        "::" => IpAddr::from([0u16; 8]),
-        value => value
-            .parse::<IpAddr>()
-            .map_err(|_| format!("监听地址必须是 IP 地址: {value}"))?,
-    };
-    Ok(SocketAddr::new(ip, port))
-}
-
 pub(crate) struct AdminInner {
     engine: Engine,
     proxy: ProxySupervisor,
@@ -668,7 +633,10 @@ pub fn admin_router(state: AdminState) -> Router {
         .route("/events", get(events))
         .route("/config", get(get_config).put(put_config))
         .route("/reload", post(reload))
-        .route("/provider-models", post(provider_models))
+        .route(
+            "/provider-models",
+            get(provider_models_get).post(provider_models),
+        )
         .route(
             "/model-catalog/status",
             get(model_catalog_status).post(model_catalog_refresh),
@@ -731,18 +699,6 @@ pub fn admin_router(state: AdminState) -> Router {
 #[path = "../../../../tests/contracts/runtime_sse.rs"]
 mod runtime_sse_contract;
 
-fn admin_sse_event(name: &str, mut data: Value) -> SseEvent {
-    if name == "runtime-change" {
-        crate::runtime_query::decorate_runtime_change_value(&mut data);
-    }
-    let event = SseEvent::default().event(name).data(data.to_string());
-    if name == "runtime-change" {
-        event.id(data["changeSeq"].as_i64().unwrap_or_default().to_string())
-    } else {
-        event
-    }
-}
-
 pub(crate) async fn events(
     State(state): State<AdminState>,
     axum::Extension(session): axum::Extension<crate::admin_auth::AuthenticatedSession>,
@@ -776,46 +732,10 @@ pub(crate) async fn events(
                     _ = tokio::time::sleep_until(session.deadline) => { session.revoked.cancel(); return None; },
                     result = receivers.engine.recv() => match result {
                         Ok(notice) => {
-                            let (name, data) = match notice {
-                                EngineNotice::Event(_) => continue,
-                                EngineNotice::RuntimeChange { seq, change_seq, event } => (
-                                    "runtime-change",
-                                    json!({"seq": seq, "changeSeq": change_seq, "event": event}),
-                                ),
-                                EngineNotice::ConfigReloaded { generation } => {
-                                    ("config-reloaded", json!({"generation": generation}))
-                                }
-                                EngineNotice::StatsReset => (
-                                    "stats-reset",
-                                    json!({"resetGeneration": inner.engine.runtime_summary_value()["resetGeneration"]}),
-                                ),
-                                EngineNotice::ProxyState {
-                                    running,
-                                    host,
-                                    port,
-                                } => (
-                                    "proxy-state",
-                                    json!({"running": running, "host": host, "port": port}),
-                                ),
-                                EngineNotice::PlatformNotice(_) => continue,
-                                EngineNotice::ModelCatalogUpdated {
-                                    endpoint_id,
-                                    model_count,
-                                    generation,
-                                } => (
-                                    "model-catalog-updated",
-                                    json!({
-                                        "endpointID": endpoint_id,
-                                        "modelCount": model_count,
-                                        "generation": generation,
-                                    }),
-                                ),
-                                EngineNotice::ModelMetadataUpdated { catalog, revision } => (
-                                    "model-metadata-updated",
-                                    json!({"catalog": catalog, "revision": revision}),
-                                ),
+                            let Some((name, data)) = sumpter_admin::runtime::sse_notice_payload(inner.engine.shared(), notice) else {
+                                continue;
                             };
-                            let event = admin_sse_event(name, data);
+                            let event = sumpter_admin::runtime::admin_sse_event(name, data);
                             if !session.is_active() { return None; }
                             return Some((Ok::<_, Infallible>(event), receivers));
                         }
@@ -847,7 +767,7 @@ pub(crate) async fn events(
                             continue;
                         }
                         receivers.had_active_streams = has_active;
-                        let event = admin_sse_event(
+                        let event = sumpter_admin::runtime::admin_sse_event(
                             "live-telemetry",
                             serde_json::to_value(&snapshot).unwrap_or(Value::Null),
                         );
@@ -861,27 +781,11 @@ pub(crate) async fn events(
 }
 
 async fn model_catalog_status(State(state): State<AdminState>) -> Response {
-    let status = state.inner.engine.model_catalog_status().await;
-    let config = state.inner.engine.config();
-    json_ok(&json!({
-        "providerCatalog": status,
-        "remoteMetadata": status.remote_metadata,
-        "endpoints": config.endpoints.iter().map(|endpoint| json!({
-            "endpointID": endpoint.id,
-            "enabled": endpoint.enabled,
-            "status": endpoint.catalog.as_ref().map(|catalog| catalog.status.clone()).unwrap_or_default(),
-            "modelCount": endpoint.catalog.as_ref().map(|catalog| catalog.models.len()).unwrap_or(0),
-            "source": endpoint.catalog.as_ref().map(|catalog| catalog.source.clone()).unwrap_or_default(),
-            "updatedAt": endpoint.catalog.as_ref().map(|catalog| catalog.updated_at.clone()).unwrap_or_default(),
-            "attemptedAt": state.inner.engine.endpoint_catalog_attempted_at(&endpoint.id),
-            "error": endpoint.catalog.as_ref().map(|catalog| catalog.error.clone()).unwrap_or_default(),
-        })).collect::<Vec<_>>(),
-    }))
+    sumpter_admin::diagnostics::model_catalog_status(state.inner.engine.shared()).await
 }
 
 async fn model_catalog_refresh(State(state): State<AdminState>) -> Response {
-    state.inner.engine.refresh_model_catalog_now().await;
-    model_catalog_status(State(state)).await
+    sumpter_admin::diagnostics::model_catalog_refresh(state.inner.engine.shared()).await
 }
 
 pub(crate) async fn autostart_status(scope: SystemdScope) -> Value {
@@ -926,14 +830,6 @@ pub(crate) async fn autostart_status(scope: SystemdScope) -> Value {
 
 pub(crate) async fn api_not_found() -> Response {
     api_error(StatusCode::NOT_FOUND, "not_found", "unknown admin endpoint")
-}
-
-pub(crate) fn json_ok(body: &Value) -> Response {
-    crate::engine::json_response(StatusCode::OK, body)
-}
-
-pub(crate) fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
-    crate::engine::json_response(status, &json!({"error": code, "message": message}))
 }
 
 pub(crate) struct ApiFailure {

@@ -5,6 +5,7 @@ version.workspace = true
 repository.workspace = true
 
 [dependencies]
+sumpter-admin = { workspace = true }
 sumpter-engine = { workspace = true }
 sumpter-core = { workspace = true }
 serde = { workspace = true }

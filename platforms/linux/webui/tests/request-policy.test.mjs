@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { requestPolicy, validateRequestPolicy } from '../src/utils/requestPolicy.js';
+import { DEFAULT_LIMITS, pruneEndpointPolicy, pruneRequestPolicy, requestPolicy, traceReasons, validateRequestPolicy } from '../src/utils/requestPolicy.js';
 import { mergeRuntimeEvent } from '../src/utils/runtimeEvents.js';
-import { failureKindLabel } from '../src/utils/helpers.js';
-import { traceReasons } from '../src/utils/requestPolicy.js';
+import { failureKindLabel, formatRetryMaxRounds } from '../src/utils/helpers.js';
 
 test('入站与 WebSocket 额度采用安全默认值、深合并并拒绝非法组合', () => {
   const original = { ingress: { maxPreprocessing: 3 }, websocket: { maxConnections: 8 } };
@@ -70,4 +69,29 @@ test('请求列表投影不会覆盖详情中的路由时间线，完整事件�
   const previous = { id: 'r', changeSeq: 2, requestTrace: { steps: [{ action: 'queue', durationMs: 20 }], omitted: 0 } };
   assert.deepEqual(mergeRuntimeEvent(previous, { id: 'r', changeSeq: 3, detailsOmitted: true }).requestTrace, previous.requestTrace);
   assert.equal(mergeRuntimeEvent(previous, { id: 'r', changeSeq: 3, requestTrace: null }).requestTrace, null);
+});
+
+test('请求策略剪枝会清理全未知与默认孤立入口条目，并保留有效声明', () => {
+  const cleanedEndpoint = pruneEndpointPolicy({
+    limits: { ...DEFAULT_LIMITS },
+    models: { '*': { strictTools: null } },
+    protocolModels: { openai: { 'gpt-5': { grammarTools: null } } },
+  });
+  assert.equal(cleanedEndpoint, null);
+
+  const pruned = pruneRequestPolicy(requestPolicy({
+    endpoints: {
+      emptyOnly: { limits: { ...DEFAULT_LIMITS }, models: { '*': { strictTools: null } } },
+      active: { limits: { maxConcurrent: 4 }, protocolModels: { openai: { '*': { strictTools: false, grammarTools: null }, empty: {} } } },
+    },
+  }));
+  assert.equal(pruned.endpoints.emptyOnly, undefined);
+  assert.equal(pruned.endpoints.active.limits.maxConcurrent, 4);
+  assert.deepEqual(pruned.endpoints.active.protocolModels, { openai: { '*': { strictTools: false } } });
+});
+
+test('故障重试最大轮数 0 显示为不限，正数显示轮数', () => {
+  assert.equal(formatRetryMaxRounds(0), '不限');
+  assert.equal(formatRetryMaxRounds(undefined), '不限');
+  assert.equal(formatRetryMaxRounds(3), '3 轮');
 });

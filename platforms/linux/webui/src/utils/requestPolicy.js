@@ -9,6 +9,63 @@ export function requestPolicy(value = {}) {
   return result;
 }
 
+const COMPATIBILITY_KEYS = ['strictTools', 'grammarTools', 'developerRole', 'structuredOutput'];
+
+function pruneCompatibilityMap(mapping = {}) {
+  const next = {};
+  for (const [model, profile] of Object.entries(mapping || {})) {
+    const trimmed = String(model).trim();
+    if (!trimmed || !profile || typeof profile !== 'object') continue;
+    const cleanedProfile = {};
+    for (const key of COMPATIBILITY_KEYS) {
+      if (typeof profile[key] === 'boolean') {
+        cleanedProfile[key] = profile[key];
+      }
+    }
+    if (Object.keys(cleanedProfile).length > 0) {
+      next[trimmed] = cleanedProfile;
+    }
+  }
+  return next;
+}
+
+function isDefaultLimits(limits) {
+  if (!limits || typeof limits !== 'object') return true;
+  return Object.entries(DEFAULT_LIMITS).every(([key, def]) => (limits[key] ?? def) === def);
+}
+
+export function pruneEndpointPolicy(endpoint) {
+  if (!endpoint || typeof endpoint !== 'object') return null;
+  const limits = { ...DEFAULT_LIMITS, ...(endpoint.limits || {}) };
+  const models = pruneCompatibilityMap(endpoint.models);
+  const protocolModels = {};
+  for (const [protocolKey, mapping] of Object.entries(endpoint.protocolModels || {})) {
+    const cleaned = pruneCompatibilityMap(mapping);
+    if (Object.keys(cleaned).length > 0) {
+      protocolModels[protocolKey] = cleaned;
+    }
+  }
+  if (isDefaultLimits(limits) && Object.keys(models).length === 0 && Object.keys(protocolModels).length === 0) {
+    return null;
+  }
+  const result = { limits, models };
+  if (Object.keys(protocolModels).length > 0) {
+    result.protocolModels = protocolModels;
+  }
+  return result;
+}
+
+export function pruneRequestPolicy(policy) {
+  const next = structuredClone(policy);
+  const endpoints = {};
+  for (const [endpointID, endpoint] of Object.entries(next.endpoints || {})) {
+    const cleaned = pruneEndpointPolicy(endpoint);
+    if (cleaned) endpoints[endpointID] = cleaned;
+  }
+  next.endpoints = endpoints;
+  return next;
+}
+
 export function validateRequestPolicy(value) {
   const check = (v, min, max, label) => { if (!Number.isInteger(v) || v < min || v > max) throw new Error(`${label}必须是 ${min}–${max} 的整数`); };
   for (const [key, max] of Object.entries({ maxBodyMib: 1024, maxDecodedBodyMib: 1024, maxBufferedMib: 16384, maxPreprocessing: 64, maxDecompressions: 64, bodyIdleTimeoutSeconds: 3600, bodyReadTimeoutSeconds: 86400 })) check(value.ingress?.[key], 1, max, `入站 ${key}`);

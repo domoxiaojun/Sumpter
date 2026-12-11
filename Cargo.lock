@@ -1891,6 +1891,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sumpter-admin"
+version = "0.4.96"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "http",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sumpter-core",
+ "sumpter-engine",
+ "sumpter-runtime",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "sumpter-core"
 version = "0.4.96"
 dependencies = [
@@ -1951,6 +1970,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sumpter-admin",
  "sumpter-core",
  "sumpter-engine",
  "tokio",
@@ -1976,6 +1996,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sumpter-admin",
  "sumpter-core",
  "sumpter-engine",
  "tokio",

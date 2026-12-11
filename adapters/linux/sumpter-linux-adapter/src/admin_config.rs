@@ -1,12 +1,14 @@
-use super::{AdminState, JsonPayload, api_error, json_ok, listener_address, require_json};
+use super::{AdminState, JsonPayload, api_error, json_ok, require_json};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+pub use sumpter_admin::diagnostics::{ProviderModelsBody, ProviderModelsQuery};
+pub use sumpter_admin::http::{validate_config, validate_config_identity};
 use sumpter_core::config::{AppConfig, SCHEMA_VERSION};
 use sumpter_core::config_store::validate_config_wire;
 
@@ -110,68 +112,6 @@ pub(crate) async fn inbound_token_secret(
     response
 }
 
-#[cfg(test)]
-mod inbound_token_tests {
-    use super::*;
-    use sumpter_core::config::InboundTokenConfig;
-
-    #[test]
-    fn inbound_tokens_redact_preserve_rotate_and_validate() {
-        let mut old = AppConfig::bootstrap();
-        old.listener.auth_tokens = vec![InboundTokenConfig {
-            id: "work".into(),
-            name: "工作".into(),
-            enabled: true,
-            token: "synthetic-work-token".into(),
-        }];
-        let view = config_view(&old, "test", None);
-        assert!(!view.to_string().contains("synthetic-work-token"));
-        assert_eq!(
-            view["secretStatus"]["inboundTokens"]["work"]["last4"],
-            "oken"
-        );
-        let mut draft: AppConfig = serde_json::from_value(view["config"].clone()).unwrap();
-        draft.listener.auth_tokens[0].name = "新名称".into();
-        apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
-        assert_eq!(
-            draft.listener.auth_tokens[0].token,
-            old.listener.auth_tokens[0].token
-        );
-        apply_secrets(
-            &old,
-            &mut draft,
-            SecretUpdates {
-                inbound_tokens: HashMap::from([("work".into(), "synthetic-rotated-token".into())]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            draft.listener.auth_tokens[0].token,
-            "synthetic-rotated-token"
-        );
-        assert!(
-            apply_secrets(
-                &old,
-                &mut draft,
-                SecretUpdates {
-                    inbound_tokens: HashMap::from([(
-                        "missing".into(),
-                        "synthetic-invalid-token".into()
-                    )]),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
-        draft.listener.auth_tokens[0].id = "new".into();
-        assert!(apply_secrets(&old, &mut draft, SecretUpdates::default()).is_err());
-        draft.listener.auth_tokens.clear();
-        apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
-        assert!(draft.listener.auth_tokens.is_empty());
-    }
-}
-
 pub(crate) async fn put_config(
     State(state): State<AdminState>,
     payload: JsonPayload<PutConfigWireBody>,
@@ -211,11 +151,8 @@ pub(crate) async fn put_config(
     }
 }
 
-pub(crate) async fn reload(
-    State(state): State<AdminState>,
-    payload: JsonPayload<Value>,
-) -> Response {
-    if let Err(response) = require_json(payload) {
+pub(crate) async fn reload(State(state): State<AdminState>, body: Bytes) -> Response {
+    if let Err(response) = sumpter_admin::http::require_optional_json_object(&body) {
         return response;
     }
     match state.reload_from_disk().await {
@@ -346,154 +283,18 @@ pub(crate) fn apply_secrets(
     Ok(())
 }
 
-pub(crate) fn validate_config_identity(config: &AppConfig) -> Result<(), String> {
-    if config.schema_version != SCHEMA_VERSION {
-        return Err(format!("schemaVersion 必须为 {SCHEMA_VERSION}"));
-    }
-    let mut endpoint_ids = HashSet::new();
-    for endpoint in &config.endpoints {
-        if endpoint.id.trim().is_empty() || !endpoint_ids.insert(endpoint.id.as_str()) {
-            return Err(format!("Endpoint ID 为空或重复: {}", endpoint.id));
-        }
-    }
-    let mut rule_ids = HashSet::new();
-    for rule in &config.feature_rules {
-        if rule.id.trim().is_empty() || !rule_ids.insert(rule.id.as_str()) {
-            return Err(format!("分流规则 ID 为空或重复: {}", rule.id));
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_config(config: &AppConfig) -> Result<(), String> {
-    config.request_policy.validate_security_limits()?;
-    config.listener.validate_tls()?;
-    config.validate_user_agents()?;
-    config.validate_resolve_ips()?;
-    validate_config_identity(config)?;
-    config.validate_model_groups()?;
-    let _ = listener_address(config)?;
-    config.listener.validate_cidr_lists()?;
-    config.listener.validate_inbound_tokens(true)?;
-    if config.retry.max_deferred_rounds < 0
-        || config.retry.max_retry_duration_seconds < 0.0
-        || config.retry.max_500_retries < 0
-        || config.retry.max_stream_error_retries < 0
-        || config.retry.session_sticky_retries < 0
-        || config
-            .retry
-            .response_timeout_seconds
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
-        || config
-            .retry
-            .stream_idle_timeout_seconds
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
-        || config
-            .retry
-            .retry_delay_seconds
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
-    {
-        return Err("全局重试/超时参数无效".into());
-    }
-    for endpoint in &config.endpoints {
-        let url = reqwest::Url::parse(&endpoint.base_url)
-            .map_err(|_| format!("Endpoint {} 的 baseURL 无效", endpoint.id))?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            return Err(format!(
-                "Endpoint {} 的 baseURL 必须是 HTTP(S)",
-                endpoint.id
-            ));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(format!(
-                "Endpoint {} 的 baseURL 不得内嵌用户名或密码",
-                endpoint.id
-            ));
-        }
-        if url.query().is_some() || url.fragment().is_some() {
-            return Err(format!(
-                "Endpoint {} 的 baseURL 不得包含 query 或 fragment",
-                endpoint.id
-            ));
-        }
-        let mut mapping_patterns = HashSet::new();
-        for mapping in &endpoint.mappings {
-            let pattern = mapping.client_pattern.trim();
-            if pattern.is_empty() {
-                return Err(format!("Endpoint {} 存在空模型映射", endpoint.id));
-            }
-            if !mapping_patterns.insert(pattern) {
-                return Err(format!(
-                    "Endpoint {} 存在重复模型映射: {pattern}",
-                    endpoint.id
-                ));
-            }
-            if mapping
-                .failover_timeout_seconds
-                .is_some_and(|value| !value.is_finite() || value <= 0.0)
-            {
-                return Err(format!(
-                    "Endpoint {} 的 failoverTimeoutSeconds 无效",
-                    endpoint.id
-                ));
-            }
-        }
-    }
-    for rule in &config.feature_rules {
-        if let Some(endpoint_id) = rule.target.endpoint_id.as_deref()
-            && !config
-                .endpoints
-                .iter()
-                .any(|endpoint| endpoint.id == endpoint_id)
-        {
-            return Err(format!(
-                "分流规则 {} 指向不存在的 Endpoint {endpoint_id}",
-                rule.id
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ProviderModelsBody {
-    #[serde(rename = "endpointID", alias = "endpointId")]
-    endpoint_id: String,
+pub(crate) async fn provider_models_get(
+    State(state): State<AdminState>,
+    query: Result<Query<ProviderModelsQuery>, QueryRejection>,
+) -> Response {
+    sumpter_admin::diagnostics::provider_models_get(state.inner.engine.shared(), query).await
 }
 
 pub(crate) async fn provider_models(
     State(state): State<AdminState>,
     payload: JsonPayload<ProviderModelsBody>,
 ) -> Response {
-    let body = match require_json(payload) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    let config = state.inner.engine.config();
-    let Some(endpoint) = config.endpoint(&body.endpoint_id).cloned() else {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "endpoint_not_found",
-            &body.endpoint_id,
-        );
-    };
-    let snapshot = sumpter_engine::model_catalog::ProviderCatalogFetcher::fetch(&endpoint).await;
-    state.inner.engine.publish_endpoint_capabilities(&snapshot);
-    match snapshot
-        .error
-        .map_or_else(|| Ok((snapshot.models, snapshot.source)), Err)
-    {
-        Ok((models, source)) => json_ok(&json!({
-            "endpointID": endpoint.id,
-            "models": models,
-            "source": source,
-            "updatedAt": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs().to_string())
-                .unwrap_or_default(),
-        })),
-        Err(message) => api_error(StatusCode::BAD_GATEWAY, "models_fetch_failed", &message),
-    }
+    sumpter_admin::diagnostics::provider_models_post(state.inner.engine.shared(), payload).await
 }
 
 pub(crate) async fn endpoint_secret(
@@ -531,4 +332,66 @@ pub(crate) async fn endpoint_secret(
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+#[cfg(test)]
+mod inbound_token_tests {
+    use super::*;
+    use sumpter_core::config::InboundTokenConfig;
+
+    #[test]
+    fn inbound_tokens_redact_preserve_rotate_and_validate() {
+        let mut old = AppConfig::bootstrap();
+        old.listener.auth_tokens = vec![InboundTokenConfig {
+            id: "work".into(),
+            name: "工作".into(),
+            enabled: true,
+            token: "synthetic-work-token".into(),
+        }];
+        let view = config_view(&old, "test", None);
+        assert!(!view.to_string().contains("synthetic-work-token"));
+        assert_eq!(
+            view["secretStatus"]["inboundTokens"]["work"]["last4"],
+            "oken"
+        );
+        let mut draft: AppConfig = serde_json::from_value(view["config"].clone()).unwrap();
+        draft.listener.auth_tokens[0].name = "新名称".into();
+        apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
+        assert_eq!(
+            draft.listener.auth_tokens[0].token,
+            old.listener.auth_tokens[0].token
+        );
+        apply_secrets(
+            &old,
+            &mut draft,
+            SecretUpdates {
+                inbound_tokens: HashMap::from([("work".into(), "synthetic-rotated-token".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            draft.listener.auth_tokens[0].token,
+            "synthetic-rotated-token"
+        );
+        assert!(
+            apply_secrets(
+                &old,
+                &mut draft,
+                SecretUpdates {
+                    inbound_tokens: HashMap::from([(
+                        "missing".into(),
+                        "synthetic-invalid-token".into()
+                    )]),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        draft.listener.auth_tokens[0].id = "new".into();
+        assert!(apply_secrets(&old, &mut draft, SecretUpdates::default()).is_err());
+        draft.listener.auth_tokens.clear();
+        apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
+        assert!(draft.listener.auth_tokens.is_empty());
+    }
 }

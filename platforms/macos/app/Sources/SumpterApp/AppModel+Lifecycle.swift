@@ -383,6 +383,20 @@ extension AppModel {
             }
         case .migrationNotice(let notice):
             presentMigrationNoticeIfNeeded(notice)
+        case .modelCatalogUpdated(_, _, let generation):
+            if let generation, !generation.isEmpty {
+                engineGeneration = generation
+            }
+            refreshModelCatalogStatus()
+            guard !configWriteInFlight else { return }
+            if let store, let result = try? store.loadWithMigration() {
+                let normalized = result.config.normalizedBuiltInFeatureRules()
+                if normalized != config, normalized.listener == config.listener {
+                    config = normalized
+                }
+            }
+        case .modelMetadataUpdated:
+            refreshModelCatalogStatus()
         case .statsReset:
             guard autoRefreshEnabled else { return }
             liveTelemetry = .empty

@@ -1,7 +1,7 @@
 import { useContext, useRef, useState } from 'react';
 import { ModalBusyContext } from '../context/ModalContext.js';
 import { useAppControls } from '../context/AppContext.jsx';
-import { DEFAULT_LIMITS, requestPolicy, validateRequestPolicy } from '../utils/requestPolicy.js';
+import { DEFAULT_LIMITS, pruneEndpointPolicy, pruneRequestPolicy, requestPolicy, validateRequestPolicy } from '../utils/requestPolicy.js';
 import { Button } from './ui/button.jsx';
 import { Input } from './ui/input.jsx';
 import { Label } from './ui/label.jsx';
@@ -64,10 +64,12 @@ export function RequestPolicyEditor() {
     if (savingRef.current) return;
     try {
       validateRequestPolicy(draft);
+      const cleaned = pruneRequestPolicy(draft);
+      validateRequestPolicy(cleaned);
       savingRef.current = true;
       setSaving(true);
       setModalBusy(true);
-      await saveConfig({ ...structuredClone(sourceDocument.config), requestPolicy: draft }, {}, sourceDocument);
+      await saveConfig({ ...structuredClone(sourceDocument.config), requestPolicy: cleaned }, {}, sourceDocument);
       closeModal();
       addToast('请求策略已保存', 'success');
     } catch (error) {
@@ -188,9 +190,10 @@ export function RequestPolicyEditor() {
               明确不支持时跳过该入口，全部候选不支持则拒绝请求；不会静默删除工具或改写正文。
             </p>
           </div>
-          <label className="flex flex-col gap-1.5 text-xs">
-            <Label className="text-xs font-medium text-foreground/85">入口</Label>
+          <div className="flex flex-col gap-1.5 text-xs">
+            <Label htmlFor="request-policy-endpoint" className="text-xs font-medium text-foreground/85">入口</Label>
             <NativeSelect
+              id="request-policy-endpoint"
               value={endpointID}
               onChange={(e) => setEndpointID(e.target.value)}
             >
@@ -199,10 +202,12 @@ export function RequestPolicyEditor() {
                 <option value={e.id} key={e.id}>{e.name || e.id}</option>
               ))}
             </NativeSelect>
-          </label>
+          </div>
           {endpointID && (
             <div className="space-y-3 pt-1">
-              {limitsGrid(endpoint.limits, (k, v) => change((next) => { ensureEndpoint(next).limits[k] = v; }))}
+              {limitsGrid(endpoint.limits, (k, v) => change((next) => {
+                ensureEndpoint(next).limits[k] = v;
+              }))}
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="flex flex-col gap-1.5 text-xs">
                   <span className="font-medium text-foreground/85">上游模型（精确 ID 或 *）</span>
@@ -239,9 +244,22 @@ export function RequestPolicyEditor() {
                       disabled={!model.trim()}
                       value={profiles[model.trim()]?.[key] == null ? 'unknown' : String(profiles[model.trim()][key])}
                       onChange={(e) => change((next) => {
+                        const modelKey = model.trim();
                         const p = ensureProfiles(next);
-                        p[model.trim()] ||= {};
-                        p[model.trim()][key] = e.target.value === 'unknown' ? null : e.target.value === 'true';
+                        if (e.target.value === 'unknown') {
+                          if (p[modelKey]) {
+                            delete p[modelKey][key];
+                          }
+                        } else {
+                          p[modelKey] ||= {};
+                          p[modelKey][key] = e.target.value === 'true';
+                        }
+                        const pruned = pruneEndpointPolicy(next.endpoints[endpointID]);
+                        if (pruned) {
+                          next.endpoints[endpointID] = pruned;
+                        } else {
+                          delete next.endpoints[endpointID];
+                        }
                       })}
                     >
                       <option value="unknown">未知 / 保持原样</option>

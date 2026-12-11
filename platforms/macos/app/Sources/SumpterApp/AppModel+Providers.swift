@@ -602,5 +602,75 @@ extension AppModel {
         }
     }
 
+    func refreshModelCatalogStatus() {
+        modelCatalogTask?.cancel()
+        modelCatalogRequestGeneration &+= 1
+        let generation = modelCatalogRequestGeneration
+        modelCatalogTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if generation == self.modelCatalogRequestGeneration {
+                    self.modelCatalogTask = nil
+                }
+            }
+            guard let admin = self.admin else {
+                guard generation == self.modelCatalogRequestGeneration else { return }
+                self.modelCatalogError = nil
+                return
+            }
+            do {
+                let status = try await admin.modelCatalogStatus()
+                guard !Task.isCancelled, generation == self.modelCatalogRequestGeneration else { return }
+                self.modelCatalogStatus = status
+                self.modelCatalogError = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == self.modelCatalogRequestGeneration else { return }
+                self.modelCatalogError = "\(error)"
+            }
+        }
+    }
 
+    func triggerModelCatalogRefresh() {
+        modelCatalogTask?.cancel()
+        modelCatalogRequestGeneration &+= 1
+        let generation = modelCatalogRequestGeneration
+        modelCatalogBusy = true
+        modelCatalogTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if generation == self.modelCatalogRequestGeneration {
+                    self.modelCatalogBusy = false
+                    self.modelCatalogTask = nil
+                }
+            }
+            guard let admin = self.admin else {
+                guard generation == self.modelCatalogRequestGeneration else { return }
+                self.modelCatalogError = "请先启动代理"
+                self.flash("请先启动代理后再刷新模型目录")
+                return
+            }
+            do {
+                let status = try await admin.refreshModelCatalog()
+                guard !Task.isCancelled, generation == self.modelCatalogRequestGeneration else { return }
+                self.modelCatalogStatus = status
+                self.modelCatalogError = nil
+                if !self.configWriteInFlight, let store = self.store,
+                   let result = try? store.loadWithMigration() {
+                    let normalized = result.config.normalizedBuiltInFeatureRules()
+                    if normalized != self.config, normalized.listener == self.config.listener {
+                        self.config = normalized
+                    }
+                }
+                self.flash("模型目录刷新已完成")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == self.modelCatalogRequestGeneration else { return }
+                self.modelCatalogError = "\(error)"
+                self.flash("模型目录刷新失败")
+            }
+        }
+    }
 }

@@ -22,6 +22,9 @@ public struct CompatibilityProfile: Codable, Equatable, Sendable {
     public var developerRole: Bool?
     public var structuredOutput: Bool?
     public init() {}
+    public var isEmpty: Bool {
+        strictTools == nil && grammarTools == nil && developerRole == nil && structuredOutput == nil
+    }
 }
 
 public struct EndpointRequestPolicy: Codable, Equatable, Sendable {
@@ -35,6 +38,36 @@ public struct EndpointRequestPolicy: Codable, Equatable, Sendable {
         limits = try c.decodeIfPresent(RequestLimits.self, forKey: .limits) ?? RequestLimits()
         models = try c.decodeIfPresent([String: CompatibilityProfile].self, forKey: .models) ?? [:]
         protocolModels = try c.decodeIfPresent([String: [String: CompatibilityProfile]].self, forKey: .protocolModels) ?? [:]
+    }
+
+    /// Remove empty compatibility profiles and protocol maps; return nil when
+    /// nothing differs from defaults so idle endpoint selections do not leave
+    /// orphan entries in persisted config.
+    public func pruned() -> EndpointRequestPolicy? {
+        var cleaned = EndpointRequestPolicy()
+        cleaned.limits = limits
+        for (model, profile) in models {
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !profile.isEmpty {
+                cleaned.models[trimmed] = profile
+            }
+        }
+        for (protocolKey, mapping) in protocolModels {
+            var filtered: [String: CompatibilityProfile] = [:]
+            for (model, profile) in mapping {
+                let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, !profile.isEmpty {
+                    filtered[trimmed] = profile
+                }
+            }
+            if !filtered.isEmpty {
+                cleaned.protocolModels[protocolKey] = filtered
+            }
+        }
+        if cleaned.limits == RequestLimits() && cleaned.models.isEmpty && cleaned.protocolModels.isEmpty {
+            return nil
+        }
+        return cleaned
     }
 }
 
@@ -146,6 +179,12 @@ public struct RequestPolicy: Codable, Equatable, Sendable {
         maxBufferedMiB = try c.decodeIfPresent(Int.self, forKey: .maxBufferedMiB) ?? 128
         global = try c.decodeIfPresent(RequestLimits.self, forKey: .global) ?? RequestLimits()
         endpoints = try c.decodeIfPresent([String: EndpointRequestPolicy].self, forKey: .endpoints) ?? [:]
+    }
+
+    public func pruned() -> RequestPolicy {
+        var copy = self
+        copy.endpoints = endpoints.compactMapValues { $0.pruned() }
+        return copy
     }
 }
 

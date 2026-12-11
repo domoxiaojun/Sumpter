@@ -144,4 +144,55 @@ import Testing
         #expect(context?.name == "后台功能")
         #expect(context?.source == .internalFeature)
     }
+
+    @Test func multipleWorkspacesAndInternalFeatureThreadClassAlignWithWebUI() {
+        #expect(RuntimeEventPresentation.ProjectSource.multipleWorkspaces.label == "多工作区（未拆分）")
+        let context = RuntimeEventPresentation.projectContext(
+            eventKind: "client",
+            metadata: nil,
+            declared: nil,
+            projectedName: "internal_feature",
+            projectedSource: "internal_feature",
+            attributionScope: "internal_feature",
+            codexThreadClass: "guardian_review"
+        )
+        #expect(context?.name == "后台功能 · Guardian 审查")
+        #expect(
+            RuntimeEventPresentation.projectAttribution(
+                eventKind: "client",
+                metadata: nil,
+                declared: nil,
+                projectedName: "internal_feature",
+                projectedSource: "internal_feature",
+                attributionScope: "internal_feature",
+                codexThreadClass: "guardian_review"
+            ) == "后台功能 · Guardian 审查"
+        )
+    }
+
+    @Test func requestPolicyPruningDropsEmptyAndDefaultEntries() {
+        var policy = RequestPolicy()
+        var emptyEndpoint = EndpointRequestPolicy()
+        emptyEndpoint.models["gpt-5"] = CompatibilityProfile()
+        emptyEndpoint.protocolModels["openai"] = ["gpt-5": CompatibilityProfile()]
+        policy.endpoints["ep-empty"] = emptyEndpoint
+
+        var nonDefaultEndpoint = EndpointRequestPolicy()
+        nonDefaultEndpoint.limits.maxConcurrent = 4
+        nonDefaultEndpoint.protocolModels["openai"] = [
+            "claude": CompatibilityProfile(),
+            "gpt-5": {
+                var p = CompatibilityProfile()
+                p.strictTools = false
+                return p
+            }()
+        ]
+        policy.endpoints["ep-keep"] = nonDefaultEndpoint
+
+        let cleaned = policy.pruned()
+        #expect(cleaned.endpoints["ep-empty"] == nil)
+        #expect(cleaned.endpoints["ep-keep"]?.limits.maxConcurrent == 4)
+        #expect(cleaned.endpoints["ep-keep"]?.protocolModels["openai"]?["claude"] == nil)
+        #expect(cleaned.endpoints["ep-keep"]?.protocolModels["openai"]?["gpt-5"]?.strictTools == false)
+    }
 }

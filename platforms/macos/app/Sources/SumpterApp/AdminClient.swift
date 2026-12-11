@@ -202,6 +202,20 @@ public struct AdminClient: Sendable {
         )
     }
 
+    public func modelCatalogStatus() async throws -> AdminWire.ModelCatalogStatusResponse {
+        try await send(
+            request("/admin/model-catalog/status"),
+            as: AdminWire.ModelCatalogStatusResponse.self
+        )
+    }
+
+    public func refreshModelCatalog() async throws -> AdminWire.ModelCatalogStatusResponse {
+        try await send(
+            request("/admin/model-catalog/status", method: "POST"),
+            as: AdminWire.ModelCatalogStatusResponse.self
+        )
+    }
+
     public func resetRuntime() async throws {
         _ = try await send(request("/admin/runtime/reset", method: "POST"), as: AdminWire.ResetAck.self)
     }
@@ -1797,15 +1811,134 @@ public enum AdminWire {
         public let truncated: Bool
     }
 
+    public struct DiagnosticWarning: Codable, Equatable, Hashable, Sendable {
+        public let level: String
+        public let message: String
+
+        public init(level: String = "warning", message: String) {
+            self.level = level
+            self.message = message
+        }
+
+        public init(from decoder: Decoder) throws {
+            if let single = try? decoder.singleValueContainer(),
+               let text = try? single.decode(String.self) {
+                self.level = "warning"
+                self.message = text
+                return
+            }
+            enum CodingKeys: String, CodingKey { case level, message }
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.level = try container.decodeIfPresent(String.self, forKey: .level) ?? "warning"
+            self.message = try container.decode(String.self, forKey: .message)
+        }
+    }
+
+    public struct ProviderCatalogStatus: Decodable, Equatable, Sendable {
+        public let enabled: Bool
+        public let refreshOnStartup: Bool
+        public let intervalMinutes: Int
+        public let running: Bool
+        public let lastRunAt: String
+        public let nextRunAt: String
+        public let lastError: String
+        public let staleEndpoints: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case enabled, refreshOnStartup, intervalMinutes, running, lastRunAt, nextRunAt, lastError, staleEndpoints
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            refreshOnStartup = try c.decodeIfPresent(Bool.self, forKey: .refreshOnStartup) ?? false
+            intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 0
+            running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+            lastRunAt = try c.decodeIfPresent(String.self, forKey: .lastRunAt) ?? ""
+            nextRunAt = try c.decodeIfPresent(String.self, forKey: .nextRunAt) ?? ""
+            lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+            staleEndpoints = try c.decodeIfPresent([String].self, forKey: .staleEndpoints) ?? []
+        }
+    }
+
+    public struct RemoteMetadataStatus: Decodable, Equatable, Sendable {
+        public let enabled: Bool
+        public let modelsRevision: Int
+        public let codexRevision: Int
+        public let source: String
+        public let updatedAt: String
+        public let error: String
+
+        enum CodingKeys: String, CodingKey {
+            case enabled, modelsRevision, codexRevision, source, updatedAt, error
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            modelsRevision = try c.decodeIfPresent(Int.self, forKey: .modelsRevision) ?? 0
+            codexRevision = try c.decodeIfPresent(Int.self, forKey: .codexRevision) ?? 0
+            source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+            updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+            error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        }
+    }
+
+    public struct EndpointCatalogStatus: Decodable, Equatable, Identifiable, Sendable {
+        public let endpointID: String
+        public let enabled: Bool
+        public let status: String
+        public let modelCount: Int
+        public let source: String
+        public let updatedAt: String
+        public let attemptedAt: String?
+        public let error: String
+
+        public var id: String { endpointID }
+
+        enum CodingKeys: String, CodingKey {
+            case endpointID, enabled, status, modelCount, source, updatedAt, attemptedAt, error
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            endpointID = try c.decodeIfPresent(String.self, forKey: .endpointID) ?? ""
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+            modelCount = try c.decodeIfPresent(Int.self, forKey: .modelCount) ?? 0
+            source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+            updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+            attemptedAt = try c.decodeIfPresent(String.self, forKey: .attemptedAt)
+            error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        }
+    }
+
+    public struct ModelCatalogStatusResponse: Decodable, Equatable, Sendable {
+        public let providerCatalog: ProviderCatalogStatus?
+        public let remoteMetadata: RemoteMetadataStatus?
+        public let endpoints: [EndpointCatalogStatus]
+
+        enum CodingKeys: String, CodingKey {
+            case providerCatalog, remoteMetadata, endpoints
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            providerCatalog = try c.decodeIfPresent(ProviderCatalogStatus.self, forKey: .providerCatalog)
+            remoteMetadata = try c.decodeIfPresent(RemoteMetadataStatus.self, forKey: .remoteMetadata)
+            endpoints = try c.decodeIfPresent([EndpointCatalogStatus].self, forKey: .endpoints) ?? []
+        }
+    }
+
     public struct Diagnostics: Decodable, Equatable, Sendable {
         public let version: String
         public let uptimeSeconds: Int
         public let configPath: String?
         public let generation: String
-        public let warnings: [String]
+        public let warnings: [DiagnosticWarning]
     }
 
-    public enum Event: Sendable {
+    public enum Event: Sendable, Equatable {
         case runtimeChange(RuntimeChange)
         case liveTelemetry(LiveTelemetryFrame)
         case notify(
@@ -1823,6 +1956,8 @@ public enum AdminWire {
         case configReloaded(generation: String)
         case migrationNotice(ConfigMigrationNotice)
         case statsReset
+        case modelCatalogUpdated(endpointID: String?, modelCount: Int?, generation: String?)
+        case modelMetadataUpdated(catalog: String?, revision: String?)
 
         static func parse(name: String, data: String) -> Event? {
             let payload = Data(data.utf8)
@@ -1867,19 +2002,55 @@ public enum AdminWire {
                     sessionID: wire.sessionId,
                     cwd: wire.cwd
                 )
-            case "config_reloaded":
+            case "config-reloaded", "config_reloaded":
                 struct Wire: Decodable { let generation: String }
                 guard let wire = try? JSONDecoder().decode(Wire.self, from: payload) else {
                     return nil
                 }
                 return .configReloaded(generation: wire.generation)
-            case "migration_notice":
+            case "config-migrated", "migration_notice":
                 guard let notice = try? JSONDecoder().decode(ConfigMigrationNotice.self, from: payload) else {
                     return nil
                 }
                 return .migrationNotice(notice)
             case "stats-reset":
                 return .statsReset
+            case "model-catalog-updated":
+                struct Wire: Decodable {
+                    let endpointID: String?
+                    let endpointId: String?
+                    let modelCount: Int?
+                    let generation: String?
+                }
+                let wire = try? JSONDecoder().decode(Wire.self, from: payload)
+                return .modelCatalogUpdated(
+                    endpointID: wire?.endpointID ?? wire?.endpointId,
+                    modelCount: wire?.modelCount,
+                    generation: wire?.generation
+                )
+            case "model-metadata-updated":
+                struct Wire: Decodable {
+                    let catalog: String?
+                    let revision: String?
+
+                    init(from decoder: Decoder) throws {
+                        enum CodingKeys: String, CodingKey { case catalog, revision }
+                        let c = try decoder.container(keyedBy: CodingKeys.self)
+                        catalog = try c.decodeIfPresent(String.self, forKey: .catalog)
+                        if let text = try? c.decodeIfPresent(String.self, forKey: .revision) {
+                            revision = text
+                        } else if let number = try? c.decodeIfPresent(Int.self, forKey: .revision) {
+                            revision = String(number)
+                        } else {
+                            revision = nil
+                        }
+                    }
+                }
+                let wire = try? JSONDecoder().decode(Wire.self, from: payload)
+                return .modelMetadataUpdated(
+                    catalog: wire?.catalog,
+                    revision: wire?.revision
+                )
             default:
                 return nil
             }

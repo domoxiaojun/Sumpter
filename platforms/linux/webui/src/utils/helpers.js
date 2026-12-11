@@ -1329,3 +1329,9 @@ export function getRequestChain(events = [], selectedID) {
       return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
     });
 }
+
+export function formatRetryMaxRounds(value) {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num) || num <= 0) return '不限';
+  return `${num} 轮`;
+}

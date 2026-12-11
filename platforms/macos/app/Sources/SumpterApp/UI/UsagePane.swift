@@ -569,30 +569,30 @@ struct UsagePane: View {
 
         var title: String {
             switch self {
-            case .clientRequests: "请求量"
+            case .clientRequests: "请求数"
             case .successRate: "成功率（比例）"
             case .failureRate: "失败率（比例）"
             case .ttfbAverage: "平均首字节"
             case .durationAverage: "平均完成耗时"
             case .outputSpeed: "输出速度"
             case .outputTokens: "输出 Token"
-            case .cacheTokenRate: "缓存 Token 读占比（比例）"
-            case .failovers: "故障转移"
+            case .cacheTokenRate: "缓存读取命中率（比例）"
+            case .failovers: "故障转移请求"
             case .estimatedCost: "估算成本"
             }
         }
 
         var shortTitle: String {
             switch self {
-            case .clientRequests: "请求量"
+            case .clientRequests: "请求数"
             case .successRate: "成功率"
             case .failureRate: "失败率"
             case .ttfbAverage: "平均首字节"
             case .durationAverage: "平均完成耗时"
             case .outputSpeed: "输出速度"
             case .outputTokens: "输出 Token"
-            case .cacheTokenRate: "缓存 Token 读占比"
-            case .failovers: "故障转移"
+            case .cacheTokenRate: "缓存读取命中率"
+            case .failovers: "故障转移请求"
             case .estimatedCost: "估算成本"
             }
         }
@@ -1148,7 +1148,7 @@ struct UsagePane: View {
     }
 
     private var boardPicker: some View {
-        // Keep all five boards visible. A hidden menu made the statistics
+        // Keep all four boards visible. A hidden menu made the statistics
         // hierarchy harder to scan precisely when the window became narrow.
         Group {
             if dynamicTypeSize.isAccessibilitySize {

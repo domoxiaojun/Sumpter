@@ -29,7 +29,7 @@ public enum RuntimeEventPresentation {
             case .workspaceLocal: return "本地项目"
             case .workspaceRemoteFallback: return "远程仓库回退"
             case .workspaceUnidentified: return "未识别"
-            case .multipleWorkspaces: return "多个项目，未拆分"
+            case .multipleWorkspaces: return "多工作区（未拆分）"
             case .clientDeclared: return "客户端声明"
             case .missingWorkspaceMetadata: return "未记录"
             case .internalFeature: return "后台功能"
@@ -61,6 +61,27 @@ public enum RuntimeEventPresentation {
     /// Codex 的结构化 workspace 优先于 `X-Sumpter-*` 声明:前者是客户端采集的,后者只是
     /// 客户端自称的。这个优先级与 Linux WebUI `helpers.js:eventProjectContext` 和服务端
     /// `runtime_store` 的 analytics 归因一致,不要单独调。
+    private static let codexThreadClassLabels: [String: String] = [
+        "user": "普通用户回合",
+        "ambient": "ambient 后台功能",
+        "system": "系统线程",
+        "title": "标题生成",
+        "automation": "自动化",
+        "automated_review": "自动审查",
+        "guardian_review": "Guardian 审查",
+        "memory_consolidation": "记忆整理",
+        "subagent": "子代理",
+        "feature": "Codex 功能线程",
+        "unknown": "线程类型未记录"
+    ]
+
+    public static func codexThreadClassLabel(_ value: String?) -> String {
+        guard let key = nonEmpty(value) else { return "线程类型未记录" }
+        if let mapped = codexThreadClassLabels[key] { return mapped }
+        if key.hasPrefix("ambient") { return "ambient 后台功能（\(key)）" }
+        return key
+    }
+
     public static func projectContext(
         eventKind: String,
         metadata: CodexMetadata?,
@@ -68,7 +89,8 @@ public enum RuntimeEventPresentation {
         projectedName: String? = nil,
         projectedSource: String? = nil,
         projectedLocalUser: String? = nil,
-        attributionScope: String? = nil
+        attributionScope: String? = nil,
+        codexThreadClass: String? = nil
     ) -> ProjectContext? {
         guard eventKind == "client" else { return nil }
         let localUser = nonEmpty(projectedLocalUser)
@@ -77,8 +99,10 @@ public enum RuntimeEventPresentation {
 
         if attributionScope == ProjectSource.internalFeature.rawValue
             || projectedSource == ProjectSource.internalFeature.rawValue {
+            let thread = nonEmpty(codexThreadClass) ?? nonEmpty(metadata?.threadSource)
+            let name = thread.map { "后台功能 · \(codexThreadClassLabel($0))" } ?? "后台功能"
             return ProjectContext(
-                name: "后台功能",
+                name: name,
                 source: .internalFeature,
                 detail: nil
             )
@@ -156,7 +180,8 @@ public enum RuntimeEventPresentation {
         projectedName: String? = nil,
         projectedSource: String? = nil,
         projectedLocalUser: String? = nil,
-        attributionScope: String? = nil
+        attributionScope: String? = nil,
+        codexThreadClass: String? = nil
     ) -> String? {
         guard let context = projectContext(
             eventKind: eventKind,
@@ -165,7 +190,8 @@ public enum RuntimeEventPresentation {
             projectedName: projectedName,
             projectedSource: projectedSource,
             projectedLocalUser: projectedLocalUser,
-            attributionScope: attributionScope
+            attributionScope: attributionScope,
+            codexThreadClass: codexThreadClass
         )
         else { return nil }
         switch context.source {
@@ -173,6 +199,8 @@ public enum RuntimeEventPresentation {
             return "未识别项目 · 来源未记录"
         case .clientDeclared:
             return "项目: \(context.name)（客户端声明）"
+        case .internalFeature:
+            return context.name
         case .workspaceLocal:
             if let user = context.localUser, !user.isEmpty {
                 return "\(context.name) 本地(\(user))"

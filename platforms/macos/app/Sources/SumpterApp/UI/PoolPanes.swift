@@ -181,6 +181,11 @@ struct ProvidersPane: View {
         } message: {
             Text(stickyTTLError ?? "")
         }
+        .task(id: model.sidecarState) {
+            if model.sidecarState == .running {
+                model.refreshModelCatalogStatus()
+            }
+        }
     }
 
     private var modelCatalogSettingsPanel: some View {
@@ -226,6 +231,50 @@ struct ProvidersPane: View {
                     step: 15
                 )
                 .frame(maxWidth: 190)
+            }
+            Divider()
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let status = model.modelCatalogStatus {
+                        let readyCount = status.endpoints.filter { $0.enabled && $0.status == "ready" }.count
+                        let failedCount = status.endpoints.filter { $0.enabled && !$0.error.isEmpty }.count
+                        let runningText = status.providerCatalog?.running == true ? "同步中" : "空闲"
+                        let metaText: String = {
+                            guard let meta = status.remoteMetadata else { return "元数据未知" }
+                            if !meta.enabled { return "元数据已关闭" }
+                            if !meta.error.isEmpty { return "元数据异常：\(meta.error)" }
+                            return "元数据 r\(meta.modelsRevision)/c\(meta.codexRevision)"
+                        }()
+                        Text("同步状态：\(runningText) · 就绪入口 \(readyCount) 个\(failedCount > 0 ? "（\(failedCount) 个失败）" : "") · \(metaText)")
+                            .font(.caption)
+                            .foregroundStyle(failedCount > 0 ? palette.danger : .secondary)
+                        if let catalogError = status.providerCatalog?.lastError, !catalogError.isEmpty {
+                            Text("最近错误：\(catalogError)")
+                                .font(.caption2)
+                                .foregroundStyle(palette.danger)
+                        }
+                    } else if model.sidecarState == .running {
+                        Text("目录状态尚未加载，可点击刷新获取。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("代理未运行，启动后可查看并手动刷新模型目录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let error = model.modelCatalogError, !error.isEmpty {
+                        Text(error)
+                            .font(.caption2)
+                            .foregroundStyle(palette.danger)
+                    }
+                }
+                Spacer()
+                Button {
+                    model.triggerModelCatalogRefresh()
+                } label: {
+                    Label(model.modelCatalogBusy ? "刷新中…" : "立即刷新目录", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.modelCatalogBusy || model.sidecarState != .running)
             }
         }
     }

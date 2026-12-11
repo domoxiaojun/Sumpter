@@ -4,6 +4,7 @@ members = [
     "crates/sumpter-core",
     "crates/sumpter-runtime",
     "crates/sumpter-engine",
+    "crates/sumpter-admin",
     "adapters/linux/sumpter-linux-adapter",
     "adapters/macos/sumpter-macos-adapter",
     "apps/linux/sumpterd",
@@ -21,6 +22,7 @@ repository = "https://github.com/domoxiaojun/sumpter"
 sumpter-core = { path = "crates/sumpter-core" }
 sumpter-runtime = { path = "crates/sumpter-runtime" }
 sumpter-engine = { path = "crates/sumpter-engine" }
+sumpter-admin = { path = "crates/sumpter-admin" }
 sumpter-linux-adapter = { path = "adapters/linux/sumpter-linux-adapter" }
 sumpter-macos-adapter = { path = "adapters/macos/sumpter-macos-adapter" }
 serde = { version = "1", features = ["derive"] }

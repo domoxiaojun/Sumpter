@@ -947,7 +947,7 @@ public struct Pool: Codable, Equatable, Sendable, Identifiable {
 
 /// 内建特征路由所识别的 Claude Code 请求类型。
 ///
-/// 详细 wire 指纹集中在 `RequestInspector` 维护；配置只存稳定的语义名，
+/// 详细 wire 指纹集中在 `sumpter-core` Rust 路由引擎维护；配置只存稳定的语义名，
 /// 避免把「任意历史消息含某子串」这类宽泛条件当成内建规则。
 public enum FeatureRequestKind: String, Codable, Equatable, Sendable, CaseIterable {
     case websearch
@@ -1398,4 +1398,49 @@ public enum ModelName {
         parse(model).effort
     }
 
+}
+
+public enum RouteMode: String, Codable, Equatable, Sendable {
+    case native
+    case translated
+}
+
+/// `standard` 表示没有命中已知的 Claude Code 独立子请求形状；不能仅凭模型别名
+/// （例如用户把 Haiku/Sonnet 都映射到 gpt-5.6-luna）推断用途。
+public enum RequestPurpose: String, Codable, CaseIterable, Equatable, Sendable {
+    case standard
+    case sessionTitle = "session_title"
+    case webSearch = "websearch"
+    case webFetch = "webfetch"
+    case classifier
+    case compact
+    case imageGeneration = "image_generation"
+    case imageEdit = "image_edit"
+    case alphaSearch = "alpha_search"
+    case tokenCount = "token_count"
+
+    public var displayName: String {
+        switch self {
+        case .standard:
+            return "主请求"
+        case .sessionTitle:
+            return "会话标题（Claude Code 内部）"
+        case .webSearch:
+            return "WebSearch"
+        case .webFetch:
+            return "WebFetch"
+        case .classifier:
+            return "自动模式分类器"
+        case .compact:
+            return "上下文压缩"
+        case .imageGeneration:
+            return "图片生成"
+        case .imageEdit:
+            return "图片编辑"
+        case .alphaSearch:
+            return "Codex 独立搜索"
+        case .tokenCount:
+            return "Token 计数"
+        }
+    }
 }

@@ -85,7 +85,18 @@ struct RequestPolicySheet: View {
                                 ForEach(model.config.endpoints, id: \.id) { endpoint in Text(endpoint.name.isEmpty ? endpoint.id : endpoint.name).tag(endpoint.id) }
                             }
                             if !endpointID.isEmpty {
-                                limits(Binding(get: { draft.endpoints[endpointID]?.limits ?? RequestLimits() }, set: { draft.endpoints[endpointID, default: EndpointRequestPolicy()].limits = $0 }))
+                                limits(Binding(
+                                    get: { draft.endpoints[endpointID]?.limits ?? RequestLimits() },
+                                    set: { newLimits in
+                                        var endpoint = draft.endpoints[endpointID] ?? EndpointRequestPolicy()
+                                        endpoint.limits = newLimits
+                                        if let cleaned = endpoint.pruned() {
+                                            draft.endpoints[endpointID] = cleaned
+                                        } else {
+                                            draft.endpoints.removeValue(forKey: endpointID)
+                                        }
+                                    }
+                                ))
                                 TextField("上游模型（精确 ID 或 *）", text: $modelID)
                                 Picker("兼容声明适用协议", selection: $protocolName) {
                                     Text("所有协议的默认声明").tag("all")
@@ -118,7 +129,7 @@ struct RequestPolicySheet: View {
                             try draft.websocket.validate()
                             try await model.mutateConfig { config in
                                 guard config.requestPolicy == original else { throw AppModelError.invalidInput("请求策略已被其它操作修改，请关闭后重新打开。") }
-                                config.requestPolicy = draft
+                                config.requestPolicy = draft.pruned()
                             }
                             dismiss()
                         } catch { self.error = error.localizedDescription }
@@ -157,9 +168,23 @@ struct RequestPolicySheet: View {
             var profiles = (protocolName == "all" ? endpoint.models : endpoint.protocolModels[protocolName]) ?? [:]
             var profile = profiles[id] ?? CompatibilityProfile()
             profile[keyPath: key] = value == "unknown" ? nil : value == "true"
-            profiles[id] = profile
-            if protocolName == "all" { endpoint.models = profiles } else { endpoint.protocolModels[protocolName] = profiles }
-            draft.endpoints[endpointID] = endpoint
+            if profile.isEmpty {
+                profiles.removeValue(forKey: id)
+            } else {
+                profiles[id] = profile
+            }
+            if protocolName == "all" {
+                endpoint.models = profiles
+            } else if profiles.isEmpty {
+                endpoint.protocolModels.removeValue(forKey: protocolName)
+            } else {
+                endpoint.protocolModels[protocolName] = profiles
+            }
+            if let cleaned = endpoint.pruned() {
+                draft.endpoints[endpointID] = cleaned
+            } else {
+                draft.endpoints.removeValue(forKey: endpointID)
+            }
         })) {
             Text("未知 / 保持原样").tag("unknown"); Text("支持").tag("true"); Text("不支持").tag("false")
         }.disabled(id.isEmpty)

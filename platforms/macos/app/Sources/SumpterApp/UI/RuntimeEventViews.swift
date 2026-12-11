@@ -139,7 +139,8 @@ enum RuntimeEventDisplay {
     static func requestSummary(_ event: RuntimeEvent) -> String {
         [RuntimeEventPresentation.projectAttribution(
             eventKind: event.kind, metadata: event.codexMetadata, declared: event.clientDeclared,
-            projectedName: event.projectName, projectedSource: event.projectSource, projectedLocalUser: event.localUser
+            projectedName: event.projectName, projectedSource: event.projectSource, projectedLocalUser: event.localUser,
+            attributionScope: event.attributionScope, codexThreadClass: event.codexThreadClass
         ), kind(event.kind), clientKind(event), event.agentSummaryLabel, rowPurpose(event), event.sourceIP].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -1028,7 +1029,8 @@ struct RecentEventsPanel: View {
                     .fixedSize(horizontal: true, vertical: false)
                 if let project = RuntimeEventPresentation.projectAttribution(
                     eventKind: event.kind, metadata: event.codexMetadata, declared: event.clientDeclared,
-                    projectedName: event.projectName, projectedSource: event.projectSource, projectedLocalUser: event.localUser
+                    projectedName: event.projectName, projectedSource: event.projectSource, projectedLocalUser: event.localUser,
+                    attributionScope: event.attributionScope, codexThreadClass: event.codexThreadClass
                 ) {
                     Text(project.replacingOccurrences(of: "项目: ", with: ""))
                         .font(.caption2.weight(.medium))

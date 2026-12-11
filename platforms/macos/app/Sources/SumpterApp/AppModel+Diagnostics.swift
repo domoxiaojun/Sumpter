@@ -7,6 +7,39 @@ import SumpterCore
 
 @MainActor
 extension AppModel {
+    func refreshDiagnostics() {
+        diagnosticsTask?.cancel()
+        diagnosticsRequestGeneration &+= 1
+        let generation = diagnosticsRequestGeneration
+        diagnosticsBusy = true
+        diagnosticsTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if generation == self.diagnosticsRequestGeneration {
+                    self.diagnosticsBusy = false
+                    self.diagnosticsTask = nil
+                }
+            }
+            guard let admin = self.admin else {
+                guard generation == self.diagnosticsRequestGeneration else { return }
+                self.diagnosticWarnings = []
+                self.diagnosticsError = "代理未运行，启动后可查看服务端配置与健康风险检查"
+                return
+            }
+            do {
+                let diag = try await admin.diagnostics()
+                guard !Task.isCancelled, generation == self.diagnosticsRequestGeneration else { return }
+                self.diagnosticWarnings = diag.warnings
+                self.diagnosticsError = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == self.diagnosticsRequestGeneration else { return }
+                self.diagnosticsError = "\(error)"
+            }
+        }
+    }
+
     func refreshDiagnosticCapture() {
         diagnosticCaptureTask?.cancel()
         diagnosticCaptureRequestGeneration &+= 1

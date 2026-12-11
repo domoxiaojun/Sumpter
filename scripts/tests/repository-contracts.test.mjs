@@ -28,7 +28,7 @@ test('safe configuration examples stay equivalent across platforms', () => {
   for (const platform of ['linux', 'macos']) assert.deepEqual(json(`platforms/${platform}/config.example.json`), config);
 });
 test('shared crates do not depend on platform crates and obsolete workflows stay removed', () => {
-  for (const name of ['core', 'runtime', 'engine']) {
+  for (const name of ['core', 'runtime', 'engine', 'admin']) {
     assert.doesNotMatch(text(`crates/sumpter-${name}/Cargo.toml`), /sumpter-(?:linux|macos)-adapter|sumpterd-(?:linux|macos)/);
   }
   for (const name of ['ci', 'release', 'container']) {

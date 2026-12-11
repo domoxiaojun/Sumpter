@@ -8,52 +8,34 @@ use std::convert::Infallible;
 #[path = "../../../../tests/contracts/provider_catalog.rs"]
 mod provider_catalog_contract;
 use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Json, Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::response::Response;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
 use serde::Deserialize;
-use serde::de::{self, Deserializer};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::engine::{Engine, EngineNotice};
 use crate::health;
-use crate::runtime_query::{
-    DimensionKind, DimensionPageQuery, DimensionSort, ErrorPageQuery, EventPageQuery, ExportFormat,
-    ExportPrivacy, ExportQuery, ExportScope, RuntimeFilter, RuntimeQueryError, SortOrder,
-    TrendGranularity, TrendQuery,
+use sumpter_admin::diagnostics::{
+    self, DiagnosticCaptureBody, ProviderModelsBody, ProviderModelsQuery,
 };
-use crate::runtime_store::{
-    AnalyticsFilter, RuntimeModelPriceInput, RuntimePricingUpdate, RuntimeRetentionUpdate,
+use sumpter_admin::http::{
+    JsonPayload, api_error, json_ok, require_json, require_optional_json_object, validate_config,
+};
+use sumpter_admin::runtime::{
+    self, ProjectStickyBody, RuntimeAnalyticsQuery, RuntimeCleanupPayload, RuntimeEventsQuery,
+    RuntimeExportQuery, RuntimeFacetsQuery, RuntimePagedQuery, RuntimePricingPayload,
+    RuntimeRequestChainQuery, RuntimeRetentionPayload, RuntimeSessionQuery, RuntimeTrendQuery,
+    SessionStickyBody, admin_sse_event, sse_notice_payload,
 };
 use sumpter_engine::PlatformNotice;
-
-/// Query parameters arrive from `serde_urlencoded` as strings even when the
-/// target type is numeric. Keep accepting the decimal form emitted by older
-/// macOS clients (for example `809539200.0`) instead of relying on the
-/// extractor's direct `f64` deserializer, which rejects that representation.
-fn deserialize_optional_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Option::<String>::deserialize(deserializer)?;
-    raw.map(|value| {
-        let parsed = value.parse::<f64>().map_err(de::Error::custom)?;
-        if parsed.is_finite() {
-            Ok(parsed)
-        } else {
-            Err(de::Error::custom("必须是有限数字"))
-        }
-    })
-    .transpose()
-}
 
 pub fn admin_router(engine: Engine) -> Router {
     Router::new()
@@ -144,7 +126,7 @@ async fn guard(
     next: axum::middleware::Next,
 ) -> Response {
     if let Some((code, message)) = admin_access_error(&engine, remote, request.headers()) {
-        return error(StatusCode::FORBIDDEN, code, message);
+        return api_error(StatusCode::FORBIDDEN, code, message);
     }
     next.run(request).await
 }
@@ -201,31 +183,15 @@ async fn status(State(engine): State<Engine>) -> Response {
 }
 
 async fn model_catalog_status(State(engine): State<Engine>) -> Response {
-    let status = engine.shared().model_catalog_status().await;
-    let config = engine.shared().config();
-    json_ok(&json!({
-        "providerCatalog": status,
-        "remoteMetadata": status.remote_metadata,
-        "endpoints": config.endpoints.iter().map(|endpoint| json!({
-            "endpointID": endpoint.id,
-            "enabled": endpoint.enabled,
-            "status": endpoint.catalog.as_ref().map(|catalog| catalog.status.clone()).unwrap_or_default(),
-            "modelCount": endpoint.catalog.as_ref().map(|catalog| catalog.models.len()).unwrap_or(0),
-            "source": endpoint.catalog.as_ref().map(|catalog| catalog.source.clone()).unwrap_or_default(),
-            "updatedAt": endpoint.catalog.as_ref().map(|catalog| catalog.updated_at.clone()).unwrap_or_default(),
-            "attemptedAt": engine.shared().endpoint_catalog_attempted_at(&endpoint.id),
-            "error": endpoint.catalog.as_ref().map(|catalog| catalog.error.clone()).unwrap_or_default(),
-        })).collect::<Vec<_>>(),
-    }))
+    diagnostics::model_catalog_status(engine.shared()).await
 }
 
 async fn model_catalog_refresh(State(engine): State<Engine>) -> Response {
-    engine.shared().refresh_model_catalog_now().await;
-    model_catalog_status(State(engine)).await
+    diagnostics::model_catalog_refresh(engine.shared()).await
 }
 
 async fn runtime_summary(State(engine): State<Engine>) -> Response {
-    json_ok(&engine.runtime_summary_value())
+    runtime::runtime_summary(engine.shared()).await
 }
 
 #[derive(Deserialize)]
@@ -237,7 +203,14 @@ struct SaveConfigBody {
 
 /// Running Apps save through the daemon so catalog refresh and UI edits share
 /// one transaction. Offline App saves remain local, before a sidecar exists.
-async fn save_config(State(engine): State<Engine>, Json(body): Json<SaveConfigBody>) -> Response {
+async fn save_config(
+    State(engine): State<Engine>,
+    payload: JsonPayload<SaveConfigBody>,
+) -> Response {
+    let body = match require_json(payload) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     let guard = engine.config_transaction().await;
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
@@ -250,44 +223,11 @@ async fn save_config(State(engine): State<Engine>, Json(body): Json<SaveConfigBo
         }
         let config = body.config;
         let invalid = |message| (StatusCode::BAD_REQUEST, "invalid_config", message);
-        if config.schema_version != sumpter_core::config::SCHEMA_VERSION {
-            return Err(invalid("不支持的配置版本".into()));
-        }
-        config
-            .request_policy
-            .validate_security_limits()
-            .map_err(invalid)?;
-        config.validate_model_groups().map_err(invalid)?;
-        config.listener.validate_cidr_lists().map_err(invalid)?;
-        config.listener.validate_tls().map_err(invalid)?;
+        validate_config(&config).map_err(invalid)?;
         sumpter_engine::inbound_tls::load_listener_tls(&config.listener)
             .map_err(|error| invalid(error.to_string()))?;
-        config
-            .listener
-            .validate_inbound_tokens(true)
-            .map_err(invalid)?;
-        if !(1..=65535).contains(&config.listener.port) {
-            return Err(invalid("代理端口必须在 1...65535".into()));
-        }
-        for endpoint in &config.endpoints {
-            let url = reqwest::Url::parse(&endpoint.base_url)
-                .map_err(|_| invalid("入口地址无效".into()))?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(invalid(
-                    "入口地址必须是无凭据、query 和 fragment 的 HTTP(S) 地址".into(),
-                ));
-            }
-        }
-        config
-            .validate_resolve_ips()
-            .and_then(|_| config.validate_user_agents())
-            .map_err(|message| (StatusCode::BAD_REQUEST, "invalid_config", message))?;
+        let config = config.normalized();
+        validate_config(&config).map_err(invalid)?;
         let dir = engine.config_dir().ok_or_else(|| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -295,7 +235,6 @@ async fn save_config(State(engine): State<Engine>, Json(body): Json<SaveConfigBo
                 "配置目录不可用".into(),
             )
         })?;
-        let config = config.normalized();
         let outcome = dir.save_config(&config).map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -312,8 +251,8 @@ async fn save_config(State(engine): State<Engine>, Json(body): Json<SaveConfigBo
     .await;
     match result {
         Ok(Ok(value)) => json_ok(&value),
-        Ok(Err((status, code, message))) => error(status, code, &message),
-        Err(join) => error(
+        Ok(Err((status, code, message))) => api_error(status, code, &message),
+        Err(join) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "config_write_failed",
             &join.to_string(),
@@ -321,1347 +260,205 @@ async fn save_config(State(engine): State<Engine>, Json(body): Json<SaveConfigBo
     }
 }
 
-async fn reload(State(engine): State<Engine>) -> Response {
-    match engine.reload_config().await {
-        Ok((generation, warnings)) => json_ok(&json!({
-            "generation": generation,
-            "warnings": warnings,
-        })),
-        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, "reload_failed", &message),
+async fn reload(State(engine): State<Engine>, body: Bytes) -> Response {
+    if let Err(response) = require_optional_json_object(&body) {
+        return response;
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProviderModelsBody {
-    #[serde(rename = "endpointID", alias = "endpointId")]
-    endpoint_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ProviderModelsQuery {
-    #[serde(rename = "endpoint", alias = "endpointID", alias = "endpointId")]
-    endpoint_id: String,
+    match engine.reload_config().await {
+        Ok((generation, warnings)) => {
+            engine.set_last_error(None);
+            json_ok(&json!({
+                "generation": generation,
+                "warnings": warnings,
+            }))
+        }
+        Err(message) => {
+            engine.set_last_error(Some(message.clone()));
+            api_error(StatusCode::CONFLICT, "reload_failed", &message)
+        }
+    }
 }
 
 async fn provider_models_get(
     State(engine): State<Engine>,
-    query: Result<Query<ProviderModelsQuery>, axum::extract::rejection::QueryRejection>,
+    query: Result<Query<ProviderModelsQuery>, QueryRejection>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(value) => value,
-        Err(rejection) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_query",
-                &rejection.to_string(),
-            );
-        }
-    };
-    provider_models_for_endpoint(engine, query.endpoint_id).await
+    diagnostics::provider_models_get(engine.shared(), query).await
 }
 
 async fn provider_models(
     State(engine): State<Engine>,
-    payload: Result<Json<ProviderModelsBody>, JsonRejection>,
+    payload: JsonPayload<ProviderModelsBody>,
 ) -> Response {
-    let Json(body) = match payload {
-        Ok(value) => value,
-        Err(rejection) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &rejection.to_string(),
-            );
-        }
-    };
-    provider_models_for_endpoint(engine, body.endpoint_id).await
-}
-
-async fn provider_models_for_endpoint(engine: Engine, endpoint_id: String) -> Response {
-    let config = engine.config();
-    let Some(endpoint) = config.endpoint(&endpoint_id).cloned() else {
-        return error(StatusCode::NOT_FOUND, "endpoint_not_found", &endpoint_id);
-    };
-    let snapshot = sumpter_engine::model_catalog::ProviderCatalogFetcher::fetch(&endpoint).await;
-    engine.publish_endpoint_capabilities(&snapshot);
-    match snapshot
-        .error
-        .map_or_else(|| Ok((snapshot.models, snapshot.source)), Err)
-    {
-        Ok((models, source)) => json_ok(&json!({
-            "endpointID": endpoint.id,
-            "models": models,
-            "source": source,
-            "updatedAt": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs().to_string())
-                .unwrap_or_default(),
-        })),
-        Err(message) => error(StatusCode::BAD_GATEWAY, "models_fetch_failed", &message),
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeEventsQuery {
-    view: Option<String>,
-    page: Option<usize>,
-    #[serde(rename = "pageSize", alias = "page_size")]
-    page_size: Option<usize>,
-    #[serde(rename = "snapshotSeq", alias = "snapshot_seq")]
-    snapshot_seq: Option<i64>,
-    #[serde(rename = "snapshotChangeSeq", alias = "snapshot_change_seq")]
-    snapshot_change_seq: Option<i64>,
-    #[serde(rename = "historyGeneration", alias = "history_generation")]
-    history_generation: Option<i64>,
-    before_seq: Option<i64>,
-    after_change_seq: Option<i64>,
-    limit: Option<usize>,
-    kind: Option<String>,
-    #[serde(rename = "requestID", alias = "requestId")]
-    request_id: Option<String>,
-    outcome: Option<String>,
-    #[serde(rename = "clientKind", alias = "client_kind")]
-    client_kind: Option<String>,
-    #[serde(rename = "requestKind", alias = "request_kind")]
-    request_kind: Option<String>,
-    #[serde(rename = "inboundTokenID", alias = "inbound_token_id")]
-    inbound_token_id: Option<String>,
-    #[serde(rename = "clientVariant", alias = "client_variant")]
-    client_variant: Option<String>,
-    #[serde(rename = "agentRole", alias = "agent_role")]
-    agent_role: Option<String>,
-    #[serde(rename = "agentName", alias = "agent_name")]
-    agent_name: Option<String>,
-    #[serde(
-        rename = "parentThreadID",
-        alias = "parent_thread_id",
-        alias = "parentThreadId"
-    )]
-    parent_thread_id: Option<String>,
-    #[serde(
-        rename = "parentTurnID",
-        alias = "parent_turn_id",
-        alias = "parentTurnId"
-    )]
-    parent_turn_id: Option<String>,
-    #[serde(rename = "rootTurnID", alias = "root_turn_id", alias = "rootTurnId")]
-    root_turn_id: Option<String>,
-    #[serde(rename = "requestPurpose", alias = "request_purpose")]
-    request_purpose: Option<String>,
-    #[serde(rename = "endpointID", alias = "endpoint_id")]
-    endpoint_id: Option<String>,
-    model: Option<String>,
-    #[serde(rename = "projectID", alias = "project_id")]
-    project_id: Option<String>,
-    /// Human-readable project name filter. Keep projectID/project_id as the
-    /// stable identity filter; `project` is an additive compatibility alias
-    /// used by the WebUI selector.
-    project: Option<String>,
-    #[serde(rename = "sessionID", alias = "session_id")]
-    session_id: Option<String>,
-    #[serde(rename = "failureKind", alias = "failure_kind")]
-    failure_kind: Option<String>,
-    #[serde(rename = "failurePhase", alias = "failure_phase")]
-    failure_phase: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_f64")]
-    from: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_optional_f64")]
-    to: Option<f64>,
+    diagnostics::provider_models_post(engine.shared(), payload).await
 }
 
 async fn runtime_events(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeEventsQuery>,
 ) -> Response {
-    if query.view.as_deref() == Some("page") {
-        if query.before_seq.is_some() || query.after_change_seq.is_some() {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_runtime_query",
-                "view=page 不能与 beforeSeq/afterChangeSeq 同时使用",
-            );
-        }
-        let request = EventPageQuery {
-            page: query.page.unwrap_or(1),
-            page_size: query.page_size.unwrap_or(10),
-            snapshot_seq: query.snapshot_seq,
-            snapshot_change_seq: query.snapshot_change_seq,
-            history_generation: query.history_generation,
-            filter: runtime_filter_from_events_query(&query),
-        };
-        return match engine.runtime_events_page_async(&request).await {
-            Ok(value) => json_ok(&value),
-            Err(error) => runtime_query_error_response(error),
-        };
-    }
-    if query.view.is_some() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_runtime_query",
-            "view 只支持 page",
-        );
-    }
-    match engine
-        .runtime_events_async(
-            query.before_seq,
-            query.after_change_seq,
-            query.limit.unwrap_or(10),
-            query.kind.as_deref(),
-            query.request_id.as_deref(),
-            query.outcome.as_deref(),
-            query.from,
-            query.to,
-        )
-        .await
-    {
-        Ok(value) => json_ok(&value),
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_query_failed",
-            &message,
-        ),
-    }
-}
-
-fn runtime_filter_from_events_query(query: &RuntimeEventsQuery) -> RuntimeFilter {
-    RuntimeFilter {
-        reporting_aliases: Default::default(),
-        kind: query.kind.clone(),
-        outcome: query.outcome.clone(),
-        client_kind: query.client_kind.clone(),
-        request_kind: query.request_kind.clone(),
-        inbound_token_id: query.inbound_token_id.clone(),
-        client_variant: query.client_variant.clone(),
-        agent_role: query.agent_role.clone(),
-        agent_name: query.agent_name.clone(),
-        parent_thread_id: query.parent_thread_id.clone(),
-        parent_turn_id: query.parent_turn_id.clone(),
-        root_turn_id: query.root_turn_id.clone(),
-        request_purpose: query.request_purpose.clone(),
-        request_id: query.request_id.clone(),
-        endpoint_id: query.endpoint_id.clone(),
-        model: query.model.clone(),
-        project_id: query.project_id.clone(),
-        project_name: query.project.clone(),
-        session_id: query.session_id.clone(),
-        failure_kind: query.failure_kind.clone(),
-        failure_phase: query.failure_phase.clone(),
-        from: query.from,
-        to: query.to,
-    }
+    runtime::runtime_events(engine.shared(), query).await
 }
 
 async fn runtime_event_detail(State(engine): State<Engine>, Path(id): Path<String>) -> Response {
-    match engine.runtime_event_async(&id).await {
-        Ok(Some(value)) => json_ok(&value),
-        Ok(None) => error(
-            StatusCode::NOT_FOUND,
-            "runtime_event_not_found",
-            "运行事件不存在",
-        ),
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_query_failed",
-            &message,
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct RuntimeRequestChainQuery {
-    #[serde(rename = "requestID", alias = "requestId")]
-    request_id: Option<String>,
+    runtime::runtime_event_detail(engine.shared(), &id).await
 }
 
 async fn runtime_request_chain(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeRequestChainQuery>,
 ) -> Response {
-    let Some(request_id) = query
-        .request_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "request_id_required",
-            "必须提供 requestID",
-        );
-    };
-    match engine.runtime_request_chain_async(request_id).await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeFilterQuery {
-    kind: Option<String>,
-    outcome: Option<String>,
-    client_kind: Option<String>,
-    #[serde(rename = "requestKind", alias = "request_kind")]
-    request_kind: Option<String>,
-    #[serde(rename = "inboundTokenID", alias = "inbound_token_id")]
-    inbound_token_id: Option<String>,
-    #[serde(rename = "clientVariant", alias = "client_variant")]
-    client_variant: Option<String>,
-    #[serde(rename = "agentRole", alias = "agent_role")]
-    agent_role: Option<String>,
-    #[serde(rename = "agentName", alias = "agent_name")]
-    agent_name: Option<String>,
-    #[serde(
-        rename = "parentThreadID",
-        alias = "parent_thread_id",
-        alias = "parentThreadId"
-    )]
-    parent_thread_id: Option<String>,
-    #[serde(
-        rename = "parentTurnID",
-        alias = "parent_turn_id",
-        alias = "parentTurnId"
-    )]
-    parent_turn_id: Option<String>,
-    #[serde(rename = "rootTurnID", alias = "root_turn_id", alias = "rootTurnId")]
-    root_turn_id: Option<String>,
-    request_purpose: Option<String>,
-    #[serde(rename = "requestID", alias = "requestId")]
-    request_id: Option<String>,
-    #[serde(rename = "endpointID", alias = "endpointId")]
-    endpoint_id: Option<String>,
-    model: Option<String>,
-    #[serde(rename = "projectID", alias = "projectId")]
-    project_id: Option<String>,
-    /// Human-readable project name filter; projectID remains the stable ID.
-    project: Option<String>,
-    #[serde(rename = "sessionID", alias = "sessionId")]
-    session_id: Option<String>,
-    failure_kind: Option<String>,
-    failure_phase: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_f64")]
-    from: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_optional_f64")]
-    to: Option<f64>,
-}
-
-impl From<RuntimeFilterQuery> for RuntimeFilter {
-    fn from(query: RuntimeFilterQuery) -> Self {
-        Self {
-            reporting_aliases: Default::default(),
-            kind: query.kind,
-            outcome: query.outcome,
-            client_kind: query.client_kind,
-            request_kind: query.request_kind,
-            inbound_token_id: query.inbound_token_id,
-            client_variant: query.client_variant,
-            agent_role: query.agent_role,
-            agent_name: query.agent_name,
-            parent_thread_id: query.parent_thread_id,
-            parent_turn_id: query.parent_turn_id,
-            root_turn_id: query.root_turn_id,
-            request_purpose: query.request_purpose,
-            request_id: query.request_id,
-            endpoint_id: query.endpoint_id,
-            model: query.model,
-            project_id: query.project_id,
-            project_name: query.project,
-            session_id: query.session_id,
-            failure_kind: query.failure_kind,
-            failure_phase: query.failure_phase,
-            from: query.from,
-            to: query.to,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeTrendQuery {
-    range: Option<String>,
-    granularity: Option<String>,
-    snapshot_seq: Option<i64>,
-    #[serde(rename = "snapshotChangeSeq", alias = "snapshot_change_seq")]
-    snapshot_change_seq: Option<i64>,
-    history_generation: Option<i64>,
-    #[serde(flatten)]
-    filters: RuntimeFilterQuery,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeFacetsQuery {
-    range: Option<String>,
-    #[serde(flatten)]
-    filters: RuntimeFilterQuery,
+    runtime::runtime_request_chain(engine.shared(), query).await
 }
 
 async fn runtime_facets(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeFacetsQuery>,
 ) -> Response {
-    let now = admin_apple_timestamp();
-    let range = query.range.as_deref().unwrap_or("24h");
-    let range_from = match range {
-        "1h" => Some(now - 3_600.0),
-        "24h" => Some(now - 86_400.0),
-        // The UI supplies the user's local midnight as `from`. The UTC
-        // fallback keeps API callers deterministic instead of silently
-        // treating an omitted boundary as "all".
-        "today" => Some(utc_today_start(now)),
-        "7d" => Some(now - 7.0 * 86_400.0),
-        "30d" => Some(now - 30.0 * 86_400.0),
-        "all" => None,
-        _ => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_range",
-                "range 必须是 today、1h、24h、7d、30d 或 all",
-            );
-        }
-    };
-    let mut filter: RuntimeFilter = query.filters.into();
-    filter.from = crate::runtime_query::merge_range_lower_bound(range, filter.from, range_from);
-    filter.to = Some(filter.to.map_or(now, |value| value.min(now)));
-    match engine.runtime_facets_async(&filter).await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
+    runtime::runtime_facets(engine.shared(), query).await
 }
 
 async fn runtime_trends(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeTrendQuery>,
 ) -> Response {
-    let now = admin_apple_timestamp();
-    let (default_from, default_to) = match query.range.as_deref().unwrap_or("24h") {
-        "1h" => (now - 3_600.0, now),
-        "24h" => (now - 86_400.0, now),
-        // The client-provided local midnight wins when present; otherwise use
-        // a deterministic UTC calendar-day fallback.
-        "today" => (utc_today_start(now), now),
-        "7d" => (now - 7.0 * 86_400.0, now),
-        "30d" => (now - 30.0 * 86_400.0, now),
-        "all" => (0.0, now),
-        _ => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_range",
-                "range 必须是 today、1h、24h、7d、30d 或 all",
-            );
-        }
-    };
-    let granularity = match query.granularity.as_deref().unwrap_or("auto") {
-        "auto" => TrendGranularity::Auto,
-        "hour" => TrendGranularity::Hour,
-        "day" => TrendGranularity::Day,
-        _ => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_granularity",
-                "granularity 必须是 auto、hour 或 day",
-            );
-        }
-    };
-    let filters = RuntimeFilter::from(query.filters);
-    let request = TrendQuery {
-        from: filters.from.unwrap_or(default_from),
-        to: filters.to.unwrap_or(default_to),
-        granularity,
-        snapshot_seq: query.snapshot_seq,
-        snapshot_change_seq: query.snapshot_change_seq,
-        history_generation: query.history_generation,
-        filter: filters,
-    };
-    match engine.runtime_trends_async(&request).await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimePagedQuery {
-    page: Option<usize>,
-    page_size: Option<usize>,
-    snapshot_seq: Option<i64>,
-    #[serde(rename = "snapshotChangeSeq", alias = "snapshot_change_seq")]
-    snapshot_change_seq: Option<i64>,
-    history_generation: Option<i64>,
-    search: Option<String>,
-    sort: Option<String>,
-    order: Option<String>,
-    #[serde(flatten)]
-    filters: RuntimeFilterQuery,
+    runtime::runtime_trends(engine.shared(), query).await
 }
 
 async fn runtime_errors(
     State(engine): State<Engine>,
     Query(query): Query<RuntimePagedQuery>,
 ) -> Response {
-    let request = ErrorPageQuery {
-        page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(10),
-        snapshot_seq: query.snapshot_seq,
-        snapshot_change_seq: query.snapshot_change_seq,
-        history_generation: query.history_generation,
-        filter: query.filters.into(),
-    };
-    match engine.runtime_error_groups_async(&request).await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
+    runtime::runtime_errors(engine.shared(), query).await
 }
 
 async fn runtime_projects(
     State(engine): State<Engine>,
     Query(query): Query<RuntimePagedQuery>,
 ) -> Response {
-    runtime_dimension_response(engine, DimensionKind::Project, query).await
+    runtime::runtime_projects(engine.shared(), query).await
 }
 
 async fn runtime_sessions(
     State(engine): State<Engine>,
     Query(query): Query<RuntimePagedQuery>,
 ) -> Response {
-    runtime_dimension_response(engine, DimensionKind::Session, query).await
+    runtime::runtime_sessions(engine.shared(), query).await
 }
 
 async fn runtime_dimensions(
     State(engine): State<Engine>,
     Query(query): Query<RuntimePagedQuery>,
 ) -> Response {
-    let Some(kind) = parse_dimension_kind(query.filters.kind.as_deref()) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_dimension_kind",
-            "kind 必须是 endpoint、model、clientKind、purpose、failureKind、failurePhase、protocol、streamTerminal、project 或 session",
-        );
-    };
-    let mut query = query;
-    query.filters.kind = None;
-    runtime_dimension_response(engine, kind, query).await
-}
-
-fn parse_dimension_kind(value: Option<&str>) -> Option<DimensionKind> {
-    match value? {
-        "endpoint" => Some(DimensionKind::Endpoint),
-        "model" => Some(DimensionKind::Model),
-        "clientKind" | "client_kind" => Some(DimensionKind::ClientKind),
-        "requestKind" | "request_kind" => Some(DimensionKind::RequestKind),
-        "clientVariant" | "client_variant" => Some(DimensionKind::ClientVariant),
-        "agentRole" | "agent_role" => Some(DimensionKind::AgentRole),
-        "agentName" | "agent_name" => Some(DimensionKind::AgentName),
-        "parentThread" | "parent_thread_id" => Some(DimensionKind::ParentThread),
-        "parentTurn" | "parent_turn_id" => Some(DimensionKind::ParentTurn),
-        "rootTurn" | "root_turn_id" => Some(DimensionKind::RootTurn),
-        "purpose" | "requestPurpose" | "request_purpose" => Some(DimensionKind::Purpose),
-        "failureKind" | "failure_kind" => Some(DimensionKind::FailureKind),
-        "failurePhase" | "failure_phase" => Some(DimensionKind::FailurePhase),
-        "protocol" => Some(DimensionKind::Protocol),
-        "streamTerminal" | "stream_terminal" => Some(DimensionKind::StreamTerminal),
-        "project" => Some(DimensionKind::Project),
-        "session" => Some(DimensionKind::Session),
-        _ => None,
-    }
-}
-
-async fn runtime_dimension_response(
-    engine: Engine,
-    kind: DimensionKind,
-    query: RuntimePagedQuery,
-) -> Response {
-    let sort = match query.sort.as_deref().unwrap_or("last_seen") {
-        "name" => DimensionSort::Name,
-        "requests" => DimensionSort::Requests,
-        "success_rate" | "successRate" => DimensionSort::SuccessRate,
-        "failures" => DimensionSort::Failures,
-        "input_tokens" | "inputTokens" => DimensionSort::InputTokens,
-        "output_tokens" | "outputTokens" => DimensionSort::OutputTokens,
-        "cache_read" | "cacheRead" => DimensionSort::CacheReadTokens,
-        "cache_write" | "cacheWrite" => DimensionSort::CacheWriteTokens,
-        "tokens" => DimensionSort::Tokens,
-        "average_duration" | "averageDuration" => DimensionSort::AverageDuration,
-        "output_tokens_per_second" | "outputTokensPerSecond" => {
-            DimensionSort::OutputTokensPerSecond
-        }
-        "last_seen" | "lastSeen" => DimensionSort::LastSeen,
-        _ => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_sort",
-                "sort 必须是 name、requests、success_rate、failures、input_tokens、output_tokens、cache_read、cache_write、tokens、average_duration、output_tokens_per_second 或 last_seen",
-            );
-        }
-    };
-    let order = match query.order.as_deref().unwrap_or("desc") {
-        "asc" => SortOrder::Asc,
-        "desc" => SortOrder::Desc,
-        _ => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_order",
-                "order 必须是 asc 或 desc",
-            );
-        }
-    };
-    let request = DimensionPageQuery {
-        page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(10),
-        search: query.search,
-        sort,
-        order,
-        snapshot_seq: query.snapshot_seq,
-        snapshot_change_seq: query.snapshot_change_seq,
-        history_generation: query.history_generation,
-        filter: query.filters.into(),
-    };
-    match engine.runtime_dimension_page_async(kind, &request).await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
+    runtime::runtime_dimensions(engine.shared(), query).await
 }
 
 async fn runtime_storage(State(engine): State<Engine>) -> Response {
-    match engine.runtime_storage_details_async().await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
+    runtime::runtime_storage(engine.shared()).await
 }
 
 async fn runtime_retention(State(engine): State<Engine>) -> Response {
-    match engine.runtime_storage_details_async().await {
-        Ok(value) => json_ok(&value["retention"]),
-        Err(error) => runtime_query_error_response(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RuntimeRetentionPayload {
-    expected_revision: i64,
-    #[serde(default)]
-    max_age_days: Option<i64>,
-    #[serde(default)]
-    storage_limit_bytes: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RuntimeCleanupPayload {
-    older_than: f64,
+    runtime::runtime_retention(engine.shared()).await
 }
 
 async fn runtime_cleanup_preview(
     State(engine): State<Engine>,
     payload: JsonPayload<RuntimeCleanupPayload>,
 ) -> Response {
-    let payload = match require_json(payload) {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
-    match engine
-        .runtime_cleanup_preview_async(payload.older_than)
-        .await
-    {
-        Ok(value) => json_ok(&value),
-        Err(message) if message.contains("olderThan") => {
-            error(StatusCode::BAD_REQUEST, "invalid_cleanup", &message)
-        }
-        Err(message) => error(StatusCode::CONFLICT, "runtime_cleanup_failed", &message),
-    }
+    runtime::runtime_cleanup_preview(engine.shared(), payload).await
 }
 
 async fn runtime_cleanup(
     State(engine): State<Engine>,
     payload: JsonPayload<RuntimeCleanupPayload>,
 ) -> Response {
-    let payload = match require_json(payload) {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
-    match engine.runtime_cleanup_async(payload.older_than).await {
-        Ok(value) => json_ok(&value),
-        Err(message) if message.contains("olderThan") => {
-            error(StatusCode::BAD_REQUEST, "invalid_cleanup", &message)
-        }
-        Err(message) => error(StatusCode::CONFLICT, "runtime_cleanup_failed", &message),
-    }
+    runtime::runtime_cleanup(engine.shared(), payload).await
 }
 
 async fn runtime_retention_update(
     State(engine): State<Engine>,
     payload: JsonPayload<RuntimeRetentionPayload>,
 ) -> Response {
-    let payload = match require_json(payload) {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
-    match engine
-        .runtime_set_retention_async(RuntimeRetentionUpdate {
-            expected_revision: payload.expected_revision,
-            max_age_days: payload.max_age_days,
-            storage_limit_bytes: payload.storage_limit_bytes,
-        })
-        .await
-    {
-        Ok(value) => json_ok(&value),
-        Err(message) if message.contains("revision") => {
-            error(StatusCode::CONFLICT, "runtime_revision_conflict", &message)
-        }
-        Err(message) if message.contains("必须") || message.contains("must") => {
-            error(StatusCode::BAD_REQUEST, "invalid_retention", &message)
-        }
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_retention_failed",
-            &message,
-        ),
-    }
+    runtime::runtime_retention_update(engine.shared(), payload).await
 }
 
 async fn runtime_pricing(State(engine): State<Engine>) -> Response {
-    match engine.runtime_pricing_async().await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeModelPricePayload {
-    #[serde(default, alias = "endpointID")]
-    endpoint_id: Option<String>,
-    model_key: String,
-    effective_from: f64,
-    effective_to: Option<f64>,
-    input_per_million_micros: Option<i64>,
-    output_per_million_micros: Option<i64>,
-    cache_read_per_million_micros: Option<i64>,
-    cache_creation_per_million_micros: Option<i64>,
-    #[serde(default)]
-    tiers: Vec<sumpter_engine::runtime::ModelPriceTier>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimePricingPayload {
-    expected_revision: i64,
-    currency: String,
-    prices: Vec<RuntimeModelPricePayload>,
+    runtime::runtime_pricing(engine.shared()).await
 }
 
 async fn runtime_pricing_update(
     State(engine): State<Engine>,
     payload: JsonPayload<RuntimePricingPayload>,
 ) -> Response {
-    let payload = match require_json(payload) {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
-    let prices = payload
-        .prices
-        .into_iter()
-        .map(|price| RuntimeModelPriceInput {
-            endpoint_id: price.endpoint_id,
-            model_key: price.model_key,
-            effective_from: price.effective_from,
-            effective_to: price.effective_to,
-            input_per_million_micros: price.input_per_million_micros,
-            output_per_million_micros: price.output_per_million_micros,
-            cache_read_per_million_micros: price.cache_read_per_million_micros,
-            cache_creation_per_million_micros: price.cache_creation_per_million_micros,
-            tiers: price.tiers,
-        })
-        .collect();
-    match engine
-        .runtime_replace_pricing_async(RuntimePricingUpdate {
-            expected_revision: payload.expected_revision,
-            currency: payload.currency,
-            prices,
-        })
-        .await
-    {
-        Ok(value) => json_ok(&value),
-        Err(message) if message.contains("revision") => {
-            error(StatusCode::CONFLICT, "runtime_revision_conflict", &message)
-        }
-        Err(message) if message.contains("必须") || message.contains("must") => {
-            error(StatusCode::BAD_REQUEST, "invalid_pricing", &message)
-        }
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_pricing_failed",
-            &message,
-        ),
-    }
+    runtime::runtime_pricing_update(engine.shared(), payload).await
 }
 
 async fn runtime_pricing_sync(State(engine): State<Engine>) -> Response {
-    match engine.runtime_sync_official_pricing_async().await {
-        Ok(value) => json_ok(&value),
-        Err(message) => error(
-            StatusCode::BAD_GATEWAY,
-            "official_pricing_sync_failed",
-            &message,
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeExportQuery {
-    scope: Option<String>,
-    format: Option<String>,
-    privacy: Option<String>,
-    confirm_stored: Option<bool>,
-    snapshot_seq: Option<i64>,
-    #[serde(rename = "snapshotChangeSeq", alias = "snapshot_change_seq")]
-    snapshot_change_seq: Option<i64>,
-    history_generation: Option<i64>,
-    #[serde(flatten)]
-    filters: RuntimeFilterQuery,
-}
-
-// Err 侧是已构造好的 axum Response,直接返回给调用方;装箱只会多一次堆分配。
-#[allow(clippy::result_large_err)]
-fn parse_runtime_export_query(query: RuntimeExportQuery) -> Result<ExportQuery, Response> {
-    let scope = match query.scope.as_deref().unwrap_or("events") {
-        "events" => ExportScope::Events,
-        "projects" => ExportScope::Projects,
-        "sessions" => ExportScope::Sessions,
-        _ => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                "invalid_export_scope",
-                "scope 必须是 events、projects 或 sessions",
-            ));
-        }
-    };
-    let format = match query.format.as_deref().unwrap_or("jsonl") {
-        "csv" => ExportFormat::Csv,
-        "jsonl" => ExportFormat::Jsonl,
-        _ => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                "invalid_export_format",
-                "format 必须是 csv 或 jsonl",
-            ));
-        }
-    };
-    let privacy = match query.privacy.as_deref().unwrap_or("stored") {
-        "redacted" => ExportPrivacy::Redacted,
-        "stored" => ExportPrivacy::Stored,
-        _ => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                "invalid_export_privacy",
-                "privacy 必须是 redacted 或 stored",
-            ));
-        }
-    };
-    Ok(ExportQuery {
-        scope,
-        format,
-        privacy,
-        confirm_stored: query.confirm_stored == Some(true),
-        snapshot_seq: query.snapshot_seq,
-        snapshot_change_seq: query.snapshot_change_seq,
-        history_generation: query.history_generation,
-        filter: query.filters.into(),
-    })
+    runtime::runtime_pricing_sync(engine.shared()).await
 }
 
 async fn runtime_export_estimate(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeExportQuery>,
 ) -> Response {
-    let query = match parse_runtime_export_query(query) {
-        Ok(query) => query,
-        Err(response) => return response,
-    };
-    match engine.runtime_export_estimate_async(&query).await {
-        Ok(value) => json_ok(&value),
-        Err(error) => runtime_query_error_response(error),
-    }
+    runtime::runtime_export_estimate(engine.shared(), query).await
 }
 
 async fn runtime_export(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeExportQuery>,
 ) -> Response {
-    let query = match parse_runtime_export_query(query) {
-        Ok(query) => query,
-        Err(response) => return response,
-    };
-    if query.privacy == ExportPrivacy::Stored && !query.confirm_stored {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "stored_export_confirmation_required",
-            "privacy=stored 必须同时提供 confirmStored=true",
-        );
-    }
-    // Resolve and validate the exact snapshot before response headers are
-    // committed. The streaming worker reuses these values, so estimate and
-    // export cannot drift to a newer history window.
-    let estimate = match engine.runtime_export_estimate_async(&query).await {
-        Ok(value) => value,
-        Err(error) => return runtime_query_error_response(error),
-    };
-    let snapshot_seq = estimate["snapshotSeq"].as_i64().unwrap_or(0);
-    let snapshot_change_seq = estimate["snapshotChangeSeq"].as_i64().unwrap_or(0);
-    let history_generation = estimate["historyGeneration"].as_i64().unwrap_or(0);
-    let row_count = estimate["rowCount"].as_i64().unwrap_or(0);
-    let mut stream_query = query.clone();
-    stream_query.snapshot_seq = Some(snapshot_seq);
-    stream_query.snapshot_change_seq = Some(snapshot_change_seq);
-    stream_query.history_generation = Some(history_generation);
-
-    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-    let engine = engine.clone();
-    tokio::spawn(async move {
-        let worker_sender = sender.clone();
-        let result = tokio::select! {
-            biased;
-            _ = sender.closed() => return,
-            result = engine.runtime_stream_export_async(&stream_query, move |chunk| {
-                worker_sender.blocking_send(Ok(Bytes::from(chunk)))
-                    .map_err(|_| "export client disconnected".to_string())
-            }) => result,
-        };
-        if let Err(error) = result {
-            let _ = sender
-                .send(Err(std::io::Error::other(error.to_string())))
-                .await;
-        }
-    });
-    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|item| (item, receiver))
-    });
-    let filename = format!(
-        "sumpter-runtime-{}-{}.{}",
-        match query.scope {
-            ExportScope::Events => "events",
-            ExportScope::Projects => "projects",
-            ExportScope::Sessions => "sessions",
-        },
-        match query.privacy {
-            ExportPrivacy::Redacted => "redacted",
-            ExportPrivacy::Stored => "stored",
-        },
-        query.format.extension(),
-    );
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = StatusCode::OK;
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(query.format.content_type()),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
-    headers.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
-    for (name, value) in [
-        ("x-sumpter-snapshot-seq", snapshot_seq.to_string()),
-        (
-            "x-sumpter-snapshot-change-seq",
-            snapshot_change_seq.to_string(),
-        ),
-        (
-            "x-sumpter-history-generation",
-            history_generation.to_string(),
-        ),
-        ("x-sumpter-row-count", row_count.to_string()),
-        (
-            "x-sumpter-privacy",
-            match query.privacy {
-                ExportPrivacy::Redacted => "redacted".into(),
-                ExportPrivacy::Stored => "stored".into(),
-            },
-        ),
-    ] {
-        if let Ok(value) = HeaderValue::from_str(&value) {
-            headers.insert(HeaderName::from_static(name), value);
-        }
-    }
-    response
-}
-
-fn admin_apple_timestamp() -> f64 {
-    const APPLE_EPOCH_OFFSET_SECS: f64 = 978_307_200.0;
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs_f64() - APPLE_EPOCH_OFFSET_SECS)
-        .unwrap_or(0.0)
-}
-
-fn utc_today_start(now: f64) -> f64 {
-    const APPLE_EPOCH_OFFSET_SECS: f64 = 978_307_200.0;
-    const DAY_SECS: f64 = 86_400.0;
-    let unix = now + APPLE_EPOCH_OFFSET_SECS;
-    unix - unix.rem_euclid(DAY_SECS) - APPLE_EPOCH_OFFSET_SECS
-}
-
-fn runtime_query_error_response(query_error: RuntimeQueryError) -> Response {
-    match query_error {
-        RuntimeQueryError::InvalidInput(message) => {
-            error(StatusCode::BAD_REQUEST, "invalid_runtime_query", &message)
-        }
-        RuntimeQueryError::SnapshotExpired { requested, current } => crate::engine::json_response(
-            StatusCode::CONFLICT,
-            &json!({
-                "error": "runtime_snapshot_expired",
-                "message": format!("历史快照 {requested} 已失效"),
-                "currentHistoryGeneration": current,
-            }),
-        ),
-        RuntimeQueryError::SnapshotTrimmed {
-            snapshot_seq,
-            retained_from_seq,
-        } => crate::engine::json_response(
-            StatusCode::CONFLICT,
-            &json!({
-                "error": "runtime_snapshot_trimmed",
-                "message": format!("快照 {snapshot_seq} 涉及已被手动删除的历史记录"),
-                "retainedFromSeq": retained_from_seq,
-            }),
-        ),
-        RuntimeQueryError::NotFound(message) => {
-            error(StatusCode::NOT_FOUND, "runtime_not_found", &message)
-        }
-        RuntimeQueryError::ProjectionNotReady { backfill_cursor } => crate::engine::json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({
-                "error": "runtime_projection_not_ready",
-                "message": "历史数据索引正在后台补齐，请稍后重试",
-                "backfillCursor": backfill_cursor,
-            }),
-        ),
-        RuntimeQueryError::CorruptPayload { event_id, detail } => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_payload_corrupt",
-            &format!("事件 {event_id} 无法读取: {detail}"),
-        ),
-        RuntimeQueryError::Output(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_export_failed",
-            &message,
-        ),
-        RuntimeQueryError::Sql(sql_error) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_query_failed",
-            &sql_error.to_string(),
-        ),
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct RuntimeAnalyticsQuery {
-    view: Option<String>,
-    range: Option<String>,
-    #[serde(rename = "clientKind", alias = "client_kind")]
-    client_kind: Option<String>,
-    #[serde(rename = "requestKind", alias = "request_kind")]
-    request_kind: Option<String>,
-    #[serde(rename = "inboundTokenID", alias = "inbound_token_id")]
-    inbound_token_id: Option<String>,
-    #[serde(rename = "clientVariant", alias = "client_variant")]
-    client_variant: Option<String>,
-    #[serde(rename = "agentRole", alias = "agent_role")]
-    agent_role: Option<String>,
-    #[serde(rename = "agentName", alias = "agent_name")]
-    agent_name: Option<String>,
-    #[serde(
-        rename = "parentThreadID",
-        alias = "parent_thread_id",
-        alias = "parentThreadId"
-    )]
-    parent_thread_id: Option<String>,
-    #[serde(
-        rename = "parentTurnID",
-        alias = "parent_turn_id",
-        alias = "parentTurnId"
-    )]
-    parent_turn_id: Option<String>,
-    #[serde(rename = "rootTurnID", alias = "root_turn_id", alias = "rootTurnId")]
-    root_turn_id: Option<String>,
-    #[serde(rename = "endpointID", alias = "endpoint_id")]
-    endpoint_id: Option<String>,
-    #[serde(rename = "projectID", alias = "project_id")]
-    project_id: Option<String>,
-    project: Option<String>,
-    #[serde(rename = "sessionID", alias = "session_id")]
-    session_id: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_f64")]
-    from: Option<f64>,
-    #[serde(default, deserialize_with = "deserialize_optional_f64")]
-    to: Option<f64>,
-}
-
-fn analytics_filter_value(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    runtime::runtime_export(engine.shared(), query).await
 }
 
 async fn runtime_analytics(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeAnalyticsQuery>,
 ) -> Response {
-    let diagnostics_only = query.view.as_deref() == Some("diagnostics");
-    let range = query.range.as_deref().unwrap_or("24h");
-    if !matches!(range, "today" | "1h" | "24h" | "7d" | "30d" | "all") {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_range",
-            "range 必须是 today、1h、24h、7d、30d 或 all",
-        );
-    }
-    let filter = AnalyticsFilter {
-        inbound_token_id: analytics_filter_value(query.inbound_token_id),
-        client_kind: analytics_filter_value(query.client_kind),
-        request_kind: analytics_filter_value(query.request_kind),
-        client_variant: analytics_filter_value(query.client_variant),
-        agent_role: analytics_filter_value(query.agent_role),
-        agent_name: analytics_filter_value(query.agent_name),
-        parent_thread_id: analytics_filter_value(query.parent_thread_id),
-        parent_turn_id: analytics_filter_value(query.parent_turn_id),
-        root_turn_id: analytics_filter_value(query.root_turn_id),
-        endpoint_id: analytics_filter_value(query.endpoint_id),
-        project_id: analytics_filter_value(query.project_id),
-        project: analytics_filter_value(query.project),
-        session_id: analytics_filter_value(query.session_id),
-        from: query
-            .from
-            .or_else(|| (range == "today").then(|| utc_today_start(admin_apple_timestamp()))),
-        to: query.to,
-    };
-    match engine
-        .runtime_analytics_view_async(range, &filter, diagnostics_only)
-        .await
-    {
-        Ok(value) => json_ok(&value),
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_query_failed",
-            &message,
-        ),
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct RuntimeSessionQuery {
-    #[serde(rename = "sessionID", alias = "session_id")]
-    session_id: Option<String>,
-    #[serde(rename = "confirmUnidentified", alias = "confirm_unidentified")]
-    confirm_unidentified: Option<bool>,
-}
-
-fn session_query_value(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    runtime::runtime_analytics(engine.shared(), query).await
 }
 
 async fn delete_runtime_session(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeSessionQuery>,
 ) -> Response {
-    let Some(session_id) = session_query_value(query.session_id) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "session_id_required",
-            "必须提供完整 sessionID",
-        );
-    };
-    match engine
-        .delete_runtime_session_confirmed_async(
-            &session_id,
-            query.confirm_unidentified == Some(true),
-        )
-        .await
-    {
-        Ok(value) => json_ok(&value),
-        Err(message) if message.contains("不能删除未识别会话") => {
-            error(StatusCode::BAD_REQUEST, "session_not_deletable", &message)
-        }
-        Err(message) if message.contains("Query returned no rows") => {
-            error(StatusCode::NOT_FOUND, "session_not_found", "会话不存在")
-        }
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session_delete_failed",
-            &message,
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ProjectStickyBody {
-    #[serde(rename = "projectID", alias = "project_id")]
-    project_id: String,
-}
-
-async fn clear_project_sticky(
-    State(engine): State<Engine>,
-    payload: Result<Json<ProjectStickyBody>, JsonRejection>,
-) -> Response {
-    let Json(body) = match payload {
-        Ok(value) => value,
-        Err(rejection) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &rejection.to_string(),
-            );
-        }
-    };
-    let project_id = body.project_id.trim().to_owned();
-    if project_id.is_empty() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "project_id_required",
-            "必须提供 projectID",
-        );
-    }
-    match tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.clear_project_sticky_async(&project_id).await }
-    })
-    .await
-    {
-        Ok(Ok(value)) => json_ok(&value),
-        Ok(Err(message)) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "sticky_clear_failed",
-            &message,
-        ),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "sticky_clear_failed",
-            "粘性清除后台任务失败",
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct SessionStickyBody {
-    #[serde(rename = "sessionID", alias = "session_id")]
-    session_id: String,
-}
-
-async fn clear_runtime_session_sticky(
-    State(engine): State<Engine>,
-    payload: Result<Json<SessionStickyBody>, JsonRejection>,
-) -> Response {
-    let Json(body) = match payload {
-        Ok(value) => value,
-        Err(rejection) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &rejection.to_string(),
-            );
-        }
-    };
-    let session_id = body.session_id.trim().to_owned();
-    if session_id.is_empty() || session_id == "unidentified_session" {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "session_id_required",
-            "必须提供已识别会话的完整 sessionID/threadID",
-        );
-    }
-    match tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.clear_runtime_session_sticky_async(&session_id).await }
-    })
-    .await
-    {
-        Ok(Ok(value)) => json_ok(&value),
-        Ok(Err(message)) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "sticky_clear_failed",
-            &message,
-        ),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "sticky_clear_failed",
-            "粘性清除后台任务失败",
-        ),
-    }
+    runtime::delete_runtime_session(engine.shared(), query).await
 }
 
 async fn export_runtime_session(
     State(engine): State<Engine>,
     Query(query): Query<RuntimeSessionQuery>,
 ) -> Response {
-    let Some(session_id) = session_query_value(query.session_id) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "session_id_required",
-            "必须提供完整 sessionID",
-        );
-    };
-    match engine.export_runtime_session_async(&session_id).await {
-        Ok(value) => json_ok(&value),
-        Err(message) if message.contains("会话不存在") => {
-            error(StatusCode::NOT_FOUND, "session_not_found", "会话不存在")
-        }
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session_export_failed",
-            &message,
-        ),
-    }
+    runtime::export_runtime_session(engine.shared(), query).await
+}
+
+async fn clear_project_sticky(
+    State(engine): State<Engine>,
+    payload: JsonPayload<ProjectStickyBody>,
+) -> Response {
+    runtime::clear_project_sticky(engine.shared(), payload).await
+}
+
+async fn clear_runtime_session_sticky(
+    State(engine): State<Engine>,
+    payload: JsonPayload<SessionStickyBody>,
+) -> Response {
+    runtime::clear_runtime_session_sticky(engine.shared(), payload).await
 }
 
 async fn reset_runtime(State(engine): State<Engine>) -> Response {
-    match engine.reset_runtime_async().await {
-        Ok(_) => json_ok(
-            &json!({"reset": true, "resetGeneration": engine.runtime_summary_value()["resetGeneration"]}),
-        ),
-        Err(message) => error(StatusCode::CONFLICT, "stats_protected", &message),
-    }
+    runtime::reset_runtime(engine.shared()).await
 }
 
 async fn recreate_runtime(State(engine): State<Engine>) -> Response {
-    match engine.recreate_runtime_async().await {
-        Ok(generation) => json_ok(&json!({
-            "reset": true,
-            "recreated": true,
-            "resetGeneration": generation,
-        })),
-        Err(message) => error(StatusCode::CONFLICT, "stats_recreate_failed", &message),
-    }
+    runtime::recreate_runtime(engine.shared()).await
 }
 
 #[cfg(test)]
 #[path = "../../../../tests/contracts/runtime_sse.rs"]
 mod runtime_sse_contract;
 
-fn admin_sse_event(name: &str, mut data: Value) -> SseEvent {
-    if name == "runtime-change" {
-        crate::runtime_query::decorate_runtime_change_value(&mut data);
-    }
-    let event = SseEvent::default().event(name).data(data.to_string());
-    if name == "runtime-change" {
-        event.id(data["changeSeq"].as_i64().unwrap_or_default().to_string())
-    } else {
-        event
-    }
-}
-
-/// SSE 事件流:runtime_event / notify / config_reloaded / stats_reset。
+/// SSE 事件流: runtime-change / notify / config-reloaded / stats-reset / config-migrated。
 async fn events(
     State(engine): State<Engine>,
 ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
@@ -1676,7 +473,7 @@ async fn events(
             async move {
                 if let Some(notice) = initial_migration_notice.take() {
                     let event = SseEvent::default()
-                        .event("migration_notice")
+                        .event("config-migrated")
                         .data(serde_json::to_string(&notice).unwrap_or_else(|_| "null".into()));
                     return Some((
                         Ok::<_, Infallible>(event),
@@ -1689,15 +486,6 @@ async fn events(
                         result = rx.recv() => match result {
                             Ok(notice) => {
                                 let (name, data) = match notice {
-                                    EngineNotice::Event(_) => continue,
-                                    EngineNotice::RuntimeChange {
-                                        seq,
-                                        change_seq,
-                                        event,
-                                    } => (
-                                        "runtime-change",
-                                        json!({"seq": seq, "changeSeq": change_seq, "event": event}),
-                                    ),
                                     EngineNotice::PlatformNotice(PlatformNotice::Notify {
                                         hook_event,
                                         client_kind,
@@ -1726,33 +514,13 @@ async fn events(
                                             "cwd": cwd,
                                         }),
                                     ),
-                                    EngineNotice::PlatformNotice(PlatformNotice::Migration(_)) => {
-                                        continue;
-                                    }
-                                    EngineNotice::ConfigReloaded { generation } => {
-                                        ("config_reloaded", json!({"generation": generation}))
-                                    }
-                                    EngineNotice::StatsReset => (
-                                        "stats-reset",
-                                        json!({"resetGeneration": engine.runtime_summary_value()["resetGeneration"]}),
-                                    ),
                                     EngineNotice::ProxyState { .. } => continue,
-                                    EngineNotice::ModelCatalogUpdated {
-                                        endpoint_id,
-                                        model_count,
-                                        generation,
-                                    } => (
-                                        "model-catalog-updated",
-                                        json!({
-                                            "endpointID": endpoint_id,
-                                            "modelCount": model_count,
-                                            "generation": generation,
-                                        }),
-                                    ),
-                                    EngineNotice::ModelMetadataUpdated { catalog, revision } => (
-                                        "model-metadata-updated",
-                                        json!({"catalog": catalog, "revision": revision}),
-                                    ),
+                                    other => {
+                                        let Some((name, data)) = sse_notice_payload(engine.shared(), other) else {
+                                            continue;
+                                        };
+                                        (name, data)
+                                    }
                                 };
                                 let event = admin_sse_event(name, data);
                                 return Some((
@@ -1775,7 +543,7 @@ async fn events(
                             had_active_streams = has_active;
                             let event = admin_sse_event(
                                 "live-telemetry",
-                                serde_json::to_value(&snapshot).unwrap_or(Value::Null),
+                                serde_json::to_value(&snapshot).unwrap_or_default(),
                             );
                             return Some((
                                 Ok::<_, Infallible>(event),
@@ -1792,7 +560,7 @@ async fn events(
 
 async fn diagnostics(State(engine): State<Engine>) -> Response {
     let config = engine.config();
-    let warnings = sumpter_core::warnings::evaluate(&config);
+    let warnings = diagnostics::structured_warnings(&config);
     json_ok(&json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptimeSeconds": engine.uptime_seconds(),
@@ -1802,13 +570,6 @@ async fn diagnostics(State(engine): State<Engine>) -> Response {
         "generation": engine.generation(),
         "warnings": warnings,
     }))
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct DiagnosticCaptureBody {
-    enabled: bool,
-    #[serde(rename = "maxBytes")]
-    max_bytes: Option<usize>,
 }
 
 use sumpter_engine::diagnostic_export::DiagnosticCaptureExportQuery;
@@ -1832,37 +593,14 @@ fn diagnostic_test_state(dir: sumpter_core::config_store::ConfigDir) -> Engine {
 }
 
 async fn diagnostic_capture(State(engine): State<Engine>) -> Response {
-    json_ok(&engine.diagnostic_capture_index())
+    diagnostics::diagnostic_capture(engine.shared()).await
 }
+
 async fn diagnostic_capture_detail(
     State(engine): State<Engine>,
     Path(request_id): Path<String>,
 ) -> Response {
-    // A selected record can approach the configured capture limit. Keep the
-    // lock/read and serde allocation off the async runtime worker so one large
-    // detail request cannot stall index refreshes or other Admin endpoints.
-    match tokio::task::spawn_blocking(move || engine.diagnostic_capture_detail_json(&request_id))
-        .await
-    {
-        Ok(Ok(Some(body))) => crate::engine::json_bytes_response(StatusCode::OK, body),
-        Ok(Ok(None)) => error(StatusCode::NOT_FOUND, "capture_not_found", "未找到抓包请求"),
-        Ok(Err(encode_error)) => {
-            tracing::error!(%encode_error, "诊断捕获详情 JSON 编码失败");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "capture_detail_encode_failed",
-                "诊断捕获详情编码失败",
-            )
-        }
-        Err(join_error) => {
-            tracing::error!(%join_error, "诊断捕获详情读取任务异常");
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "capture_detail_unavailable",
-                "诊断捕获详情读取任务未能完成，请稍后重试",
-            )
-        }
-    }
+    diagnostics::diagnostic_capture_detail(engine.shared(), &request_id).await
 }
 
 /// 按记录流式编码并使用有界 channel 背压。默认是源数据；只有调用方主动
@@ -1871,56 +609,22 @@ async fn diagnostic_capture_export(
     State(engine): State<Engine>,
     Query(query): Query<DiagnosticCaptureExportQuery>,
 ) -> Response {
-    sumpter_engine::diagnostic_export::export(engine.shared().clone(), query).await
+    diagnostics::diagnostic_capture_export(engine.shared(), query).await
 }
+
 async fn set_diagnostic_capture(
     State(engine): State<Engine>,
-    axum::Json(body): axum::Json<DiagnosticCaptureBody>,
+    payload: JsonPayload<DiagnosticCaptureBody>,
 ) -> Response {
-    if body.enabled && body.max_bytes == Some(0) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_capture_capacity",
-            "maxBytes 必须大于 0",
-        );
-    };
-    engine.set_diagnostic_capture(body.enabled, body.max_bytes);
-    json_ok(&engine.diagnostic_capture_index())
+    diagnostics::set_diagnostic_capture(engine.shared(), payload).await
 }
+
 async fn clear_diagnostic_capture(State(engine): State<Engine>) -> Response {
-    match engine.clear_diagnostic_capture() {
-        Ok(()) => json_ok(&json!({"cleared":true})),
-        Err(message) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "diagnostic_capture_clear_failed",
-            &message,
-        ),
-    }
+    diagnostics::clear_diagnostic_capture(engine.shared()).await
 }
 
 async fn not_found() -> Response {
-    error(StatusCode::NOT_FOUND, "not_found", "unknown admin endpoint")
-}
-
-fn json_ok(body: &Value) -> Response {
-    crate::engine::json_response(StatusCode::OK, body)
-}
-
-type JsonPayload<T> = Result<Json<T>, JsonRejection>;
-
-#[allow(clippy::result_large_err)]
-fn require_json<T>(payload: JsonPayload<T>) -> Result<T, Response> {
-    payload.map(|Json(value)| value).map_err(|rejection| {
-        error(
-            StatusCode::BAD_REQUEST,
-            "invalid_json",
-            &rejection.to_string(),
-        )
-    })
-}
-
-fn error(status: StatusCode, code: &str, message: &str) -> Response {
-    crate::engine::error_response(status, &[("error", code), ("message", message)]).into_response()
+    api_error(StatusCode::NOT_FOUND, "not_found", "unknown admin endpoint")
 }
 
 #[cfg(test)]
@@ -1931,6 +635,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use serde_json::Value;
     use sumpter_core::config::AppConfig;
     use sumpter_core::config_store::ConfigDir;
     use sumpter_core::events::ClientKind;
@@ -2699,6 +1404,175 @@ mod tests {
         assert_eq!(recreate["reset"], true);
         assert_eq!(recreate["recreated"], true);
         assert_eq!(recreate["resetGeneration"], 2);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn admin_contract_alignment_validates_config_diagnostics_reload_and_sse_events() {
+        use sumpter_core::config::{FeatureRule, FeatureRuleMatch, FeatureRuleTarget};
+
+        let root = std::env::temp_dir().join(format!(
+            "sumpter-macos-admin-contract-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let dir = ConfigDir::new(root.clone());
+        let mut config = AppConfig::bootstrap().normalized();
+        config.listener.port = 18080;
+        let _ = dir.save_config(&config).unwrap();
+        let engine = Engine::new(
+            config.clone(),
+            Some(dir.clone()),
+            Arc::new(crate::outbound::ReqwestTransport::new()),
+            "contract-control-token".into(),
+        );
+        let generation = engine.generation();
+        let (address, server) = crate::server::serve_router(
+            admin_router(engine.clone()),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{address}");
+
+        let mut invalid_config = config.clone();
+        invalid_config.feature_rules.push(FeatureRule {
+            enabled: true,
+            id: "dangling-rule".into(),
+            match_: FeatureRuleMatch::default(),
+            name: "悬空分流测试".into(),
+            target: FeatureRuleTarget {
+                endpoint_id: Some("missing-endpoint".into()),
+                effort: None,
+                model: String::new(),
+                protocol_override: None,
+            },
+        });
+        let bad_save = client
+            .put(format!("{base}/admin/config"))
+            .header("x-control-token", "contract-control-token")
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_string(
+                    &json!({"expectedGeneration": generation, "config": invalid_config}),
+                )
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_save.status(), StatusCode::BAD_REQUEST);
+        let bad_save_json: Value =
+            serde_json::from_slice(&bad_save.bytes().await.unwrap()).unwrap();
+        assert_eq!(bad_save_json["error"], "invalid_config");
+
+        let bad_capture = client
+            .put(format!("{base}/admin/diagnostic-capture"))
+            .header("x-control-token", "contract-control-token")
+            .header("content-type", "application/json")
+            .body("{invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_capture.status(), StatusCode::BAD_REQUEST);
+        let bad_capture_json: Value =
+            serde_json::from_slice(&bad_capture.bytes().await.unwrap()).unwrap();
+        assert_eq!(bad_capture_json["error"], "invalid_json");
+
+        let diag_res = client
+            .get(format!("{base}/admin/diagnostics"))
+            .header("x-control-token", "contract-control-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diag_res.status(), StatusCode::OK);
+        let diag_json: Value = serde_json::from_slice(&diag_res.bytes().await.unwrap()).unwrap();
+        let warnings = diag_json["warnings"].as_array().expect("warnings array");
+        assert!(!warnings.is_empty());
+        assert_eq!(warnings[0]["level"], "warning");
+        assert!(
+            warnings[0]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        let sse_response = client
+            .get(format!("{base}/admin/events"))
+            .header("x-control-token", "contract-control-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        let mut sse_stream = sse_response.bytes_stream();
+
+        let reload_bad = client
+            .post(format!("{base}/admin/reload"))
+            .header("x-control-token", "contract-control-token")
+            .header("content-type", "application/json")
+            .body("[]")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload_bad.status(), StatusCode::BAD_REQUEST);
+        let reload_bad_json: Value =
+            serde_json::from_slice(&reload_bad.bytes().await.unwrap()).unwrap();
+        assert_eq!(reload_bad_json["error"], "invalid_json");
+
+        let reload_empty = client
+            .post(format!("{base}/admin/reload"))
+            .header("x-control-token", "contract-control-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload_empty.status(), StatusCode::OK);
+
+        let sse_chunk = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+            .await
+            .expect("SSE config-reloaded should arrive")
+            .expect("SSE stream open")
+            .expect("SSE chunk readable");
+        let sse_text = String::from_utf8_lossy(&sse_chunk);
+        assert!(sse_text.contains("event: config-reloaded"), "{sse_text}");
+
+        let reload_obj = client
+            .post(format!("{base}/admin/reload"))
+            .header("x-control-token", "contract-control-token")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload_obj.status(), StatusCode::OK);
+
+        std::fs::write(dir.config_path(), "{corrupt-json").unwrap();
+        let reload_corrupt = client
+            .post(format!("{base}/admin/reload"))
+            .header("x-control-token", "contract-control-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload_corrupt.status(), StatusCode::CONFLICT);
+        let reload_corrupt_json: Value =
+            serde_json::from_slice(&reload_corrupt.bytes().await.unwrap()).unwrap();
+        assert_eq!(reload_corrupt_json["error"], "reload_failed");
+
+        let status_res = client
+            .get(format!("{base}/admin/status"))
+            .header("x-control-token", "contract-control-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK);
+        let status_json: Value =
+            serde_json::from_slice(&status_res.bytes().await.unwrap()).unwrap();
+        assert!(
+            status_json["lastError"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(root);

@@ -10,6 +10,7 @@ const table = await read('../src/components/DataTable.jsx');
 const workspace = await read('../src/components/AnalyticsV2Workspace.jsx');
 const paginate = await read('../src/components/PaginationBar.jsx');
 const rust = await read('../../../../crates/sumpter-runtime/src/runtime_query.rs');
+const sharedAdmin = await read('../../../../crates/sumpter-admin/src/runtime.rs');
 const adapters = await Promise.all([
   '../../../../adapters/linux/sumpter-linux-adapter/src/admin_runtime.rs',
   '../../../../adapters/macos/sumpter-macos-adapter/src/admin.rs',
@@ -27,14 +28,17 @@ test('every sortable usage column round-trips through both adapters and Rust ser
   for (const match of body.matchAll(/(?:#\[serde\(rename = "([^"]+)"\)\]\s*)?(\w+),/g)) {
     variants.set(match[2], match[1] || match[2].replace(/[A-Z]/g, (letter, index) => `${index ? '_' : ''}${letter.toLowerCase()}`));
   }
+  const parser = sharedAdmin.slice(sharedAdmin.indexOf('let sort = match query.sort'), sharedAdmin.indexOf('let order = match query.order'));
+  for (const key of keys) {
+    const entry = [...parser.matchAll(/((?:"[^"]+"\s*(?:\|\s*)?)+)=>\s*\{?\s*DimensionSort::(\w+)/g)]
+      .find(match => match[1].includes(`"${key}"`));
+    assert.ok(entry, `shared admin accepts ${key}`);
+    assert.equal(variants.get(entry[2]), key, `${key} must serialize back to the table key`);
+  }
   for (const adapter of adapters) {
-    const parser = adapter.slice(adapter.indexOf('let sort = match query.sort'), adapter.indexOf('let order = match query.order'));
-    for (const key of keys) {
-      const entry = [...parser.matchAll(/((?:"[^"]+"\s*(?:\|\s*)?)+)=>\s*\{?\s*DimensionSort::(\w+)/g)]
-        .find(match => match[1].includes(`"${key}"`));
-      assert.ok(entry, `adapter accepts ${key}`);
-      assert.equal(variants.get(entry[2]), key, `${key} must serialize back to the table key`);
-    }
+    assert.ok(adapter.includes('runtime::runtime_dimensions('), 'adapter delegates dimension queries to sumpter-admin');
+    assert.ok(adapter.includes('runtime::runtime_projects('), 'adapter delegates project queries to sumpter-admin');
+    assert.ok(adapter.includes('runtime::runtime_sessions('), 'adapter delegates session queries to sumpter-admin');
   }
 });
 

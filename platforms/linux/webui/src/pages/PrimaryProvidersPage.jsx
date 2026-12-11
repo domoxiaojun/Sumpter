@@ -23,7 +23,7 @@ import { api, isValidResolveIP, normalizeResolveIP } from '../services/api.js';
 import { UserAgentEditor } from '../components/UserAgentEditor.jsx';
 import { normalizeUserAgentSettings, userAgentSummary } from '../utils/userAgent.js';
 import { addEndpointModelsToGroups, addEndpointToLibrary } from '../utils/modelGroups.js';
-import { clone, formatTimestamp } from '../utils/helpers.js';
+import { clone, formatRetryMaxRounds, formatTimestamp } from '../utils/helpers.js';
 import { ENDPOINT_PROTOCOL_MODES, endpointProtocolLabel, normalizeEndpointProtocol } from '../utils/protocols.js';
 import { Badge } from '../components/ui/badge.jsx';
 import { Button } from '../components/ui/button.jsx';
@@ -1149,7 +1149,7 @@ export function PrimaryProvidersPage() {
     let responseTimeout = retry.responseTimeoutSeconds ?? '';
     let streamIdleTimeout = retry.streamIdleTimeoutSeconds ?? '';
     let stickyRetries = retry.sessionStickyRetries ?? 2;
-    let maxRounds = retry.maxDeferredRounds ?? retry.crossRoundRetries ?? 3;
+    let maxRounds = retry.maxDeferredRounds ?? retry.crossRoundRetries ?? 0;
     let maxDuration = retry.maxRetryDurationSeconds ?? 0;
     let maxStreamErrorRetries = retry.maxStreamErrorRetries ?? 0;
     let failoverOnStreamError = retry.failoverOnStreamError ?? false;
@@ -2002,7 +2002,7 @@ export function PrimaryProvidersPage() {
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">retry_delay 透传</span><strong className="mt-0.5 block font-mono text-foreground">{(retry.passThroughRetryDelay ?? true) ? (retry.retryDelaySeconds ? `${retry.retryDelaySeconds}s` : '未配置') : '关闭'}</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">粘性入口重试</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{retry.sessionStickyRetries ?? 2} 次</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">会话粘性时长</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{stickyTTLEffective > 0 ? `${stickyTTLEffective}h` : '永不过期'}</strong></div>
-              <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">故障重试最大轮数</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{retry.maxDeferredRounds ?? retry.crossRoundRetries ?? 3} 轮</strong></div>
+              <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">故障重试最大轮数</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{formatRetryMaxRounds(retry.maxDeferredRounds ?? retry.crossRoundRetries ?? 0)}</strong></div>
               <div className="col-span-2 rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">跨轮最长时长</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{retry.maxRetryDurationSeconds ? `${retry.maxRetryDurationSeconds}s` : '不限时长'}</strong></div>
             </div>
           </CardContent>
