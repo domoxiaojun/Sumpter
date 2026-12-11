@@ -2006,8 +2006,7 @@ mod tests {
             .unwrap();
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
         assert_eq!(dir.load_config().unwrap(), changed);
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
         drop(engine);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2036,8 +2035,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         assert_eq!(body["enabled"], false);
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
     }
 
     /// sticky-clear:loopback + token 门禁之下的运维动作;空库走 200 空计数,
@@ -2100,7 +2098,7 @@ mod tests {
         assert_eq!(body["cleared"], 0);
         assert_eq!(body["matched"], 0);
 
-        server.abort();
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2178,7 +2176,7 @@ mod tests {
         assert_eq!(body["cleared"], 0);
         assert_eq!(body["matched"], 0);
 
-        server.abort();
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2272,7 +2270,7 @@ mod tests {
         assert!(text.contains("\"hookEvent\":\"Stop\""), "{text}");
         assert!(text.contains("Codex CLI 主回合已完成"), "{text}");
 
-        server.abort();
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2702,7 +2700,7 @@ mod tests {
         assert_eq!(recreate["recreated"], true);
         assert_eq!(recreate["resetGeneration"], 2);
 
-        server.abort();
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 }

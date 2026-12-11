@@ -1117,7 +1117,7 @@ async fn tcp_client_disconnect_during_retry_backoff_records_499_and_stops() {
     tokio::time::sleep(Duration::from_millis(550)).await;
     assert_eq!(fake.requests().len(), 2, "客户端断开后不得继续下一轮");
 
-    server.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]

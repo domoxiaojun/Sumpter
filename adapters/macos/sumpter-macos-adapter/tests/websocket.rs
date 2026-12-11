@@ -127,7 +127,7 @@ async fn legacy_fixed_ips_do_not_duplicate_live_posts_and_new_captures_omit_ip()
     assert!(attempt.get("pinnedIP").is_none());
     assert!(attempt.get("pinnedIp").is_none());
 
-    handle.abort();
+    handle.shutdown().await;
     upstream.abort();
 }
 
@@ -170,7 +170,7 @@ async fn responses_websocket_rejects_missing_listener_auth_before_101() {
         other => panic!("unexpected websocket error: {other}"),
     }
 
-    server.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -218,7 +218,7 @@ async fn realtime_upstream_handshake_error_is_returned_before_101() {
         }
         other => panic!("unexpected websocket error: {other}"),
     }
-    server.abort();
+    server.shutdown().await;
     upstream_task.await.expect("upstream task");
 }
 
@@ -255,7 +255,7 @@ async fn websocket_paths_keep_http_methods_on_the_engine_fallback() {
     assert_eq!(calls[0].method, "POST");
     assert_eq!(calls[0].path_and_query, "/v1/live");
     assert_eq!(calls[0].body.as_ref(), b"v=0\r\n");
-    server.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -316,7 +316,7 @@ async fn cpa_resource_paths_preserve_dynamic_suffix_and_http_method() {
     assert_eq!(calls[0].method, "DELETE");
     assert_eq!(calls[0].path_and_query, "/v1/files/file_123");
 
-    server.abort();
+    server.shutdown().await;
 }
 
 fn pi_test_engine(config: AppConfig) -> Engine {
@@ -328,8 +328,8 @@ fn pi_test_engine(config: AppConfig) -> Engine {
     )
 }
 
-async fn pi_test_shutdown(handle: tokio::task::JoinHandle<()>) {
-    handle.abort();
+async fn pi_test_shutdown(handle: server::ServerHandle) {
+    handle.shutdown().await;
 }
 
 fn http_only_test_engine(config: AppConfig, transport: Arc<ReplayTransport>) -> Engine {

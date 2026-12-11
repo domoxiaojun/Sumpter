@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
@@ -56,7 +56,8 @@ impl Drop for WebSocketTaskGuard {
 
 /// 同时控制 accept loop 与已接入请求/响应体的服务句柄。
 pub struct ServerHandle {
-    shutdown: CancellationToken,
+    accept_shutdown: CancellationToken,
+    force_shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     websockets: WebSocketShutdown,
 }
@@ -66,18 +67,40 @@ impl ServerHandle {
         self.task.is_finished()
     }
 
-    /// 停止接入并等待所有连接任务观察到取消；流式响应的 Body 会先被 drop，
-    /// 因而 Engine 的 CompletionGuard 会在本 future 返回前完成 499 记账。
+    /// 立即停止接入并中止已接入流/WebSocket；适用于热切端口或确定性测试收尾，
+    /// 流式响应的 Body 会先被 drop，Engine 会在本 future 返回前完成 499 记账。
     pub async fn shutdown(mut self) {
-        self.shutdown.cancel();
+        self.accept_shutdown.cancel();
+        self.force_shutdown.cancel();
         let _ = (&mut self.task).await;
         self.websockets.wait().await;
+    }
+
+    /// 优雅排空停机：先仅停止接入新连接并在 `drain_timeout` 内等待在途请求和
+    /// WebSocket 自然完成；超时后再强制取消剩余在途连接并收尾。
+    pub async fn shutdown_graceful(mut self, drain_timeout: std::time::Duration) {
+        self.accept_shutdown.cancel();
+        let mut task_done = false;
+        let drained = tokio::time::timeout(drain_timeout, async {
+            let _ = (&mut self.task).await;
+            task_done = true;
+            self.websockets.wait().await;
+        })
+        .await;
+        if drained.is_err() {
+            self.force_shutdown.cancel();
+            if !task_done {
+                let _ = (&mut self.task).await;
+            }
+            self.websockets.wait().await;
+        }
     }
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        self.shutdown.cancel();
+        self.accept_shutdown.cancel();
+        self.force_shutdown.cancel();
         self.task.abort();
     }
 }
@@ -295,9 +318,10 @@ pub fn serve_bound_proxy(
     app: Router,
     listeners: sumpter_engine::inbound_tls::BoundProxyListeners,
 ) -> ServerHandle {
-    let shutdown = CancellationToken::new();
+    let accept_shutdown = CancellationToken::new();
+    let force_shutdown = CancellationToken::new();
     let websockets = WebSocketShutdown {
-        cancellation: shutdown.clone(),
+        cancellation: force_shutdown.clone(),
         active: Arc::new(AtomicUsize::new(0)),
         drained: Arc::new(tokio::sync::Notify::new()),
     };
@@ -305,13 +329,14 @@ pub fn serve_bound_proxy(
     let app = app.layer(middleware::from_fn(move |request, next| {
         shutdown_aware(request_shutdown.clone(), request, next)
     }));
-    let serve_shutdown = shutdown.clone();
+    let serve_shutdown = accept_shutdown.clone();
     let task = tokio::spawn(async move {
         let _ =
             sumpter_engine::inbound_tls::serve_proxy_bound(app, listeners, serve_shutdown).await;
     });
     ServerHandle {
-        shutdown,
+        accept_shutdown,
+        force_shutdown,
         task,
         websockets,
     }
@@ -322,11 +347,11 @@ async fn shutdown_aware(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    let shutdown = lifecycle.cancellation.clone();
+    let force_shutdown = lifecycle.cancellation.clone();
     request.extensions_mut().insert(lifecycle);
-    let body_shutdown = shutdown.clone();
+    let body_shutdown = force_shutdown.clone();
     let response = tokio::select! {
-        _ = shutdown.cancelled() => {
+        _ = force_shutdown.cancelled() => {
             return Response::builder()
                 .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
                 .body(Body::empty())
@@ -334,6 +359,9 @@ async fn shutdown_aware(
         }
         response = next.run(request) => response,
     };
+    if response.body().size_hint().exact().is_some() {
+        return response;
+    }
     let (mut parts, body) = response.into_parts();
     // Body::from_stream 没有原 Body 的精确 size hint；删除 Content-Length，避免
     // shutdown 恰好截断响应时留下与实际帧数不一致的长度。
@@ -343,4 +371,81 @@ async fn shutdown_aware(
             .take_until(body_shutdown.cancelled_owned()),
     );
     Response::from_parts(parts, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn shutdown_aware_preserves_content_length_and_graceful_drains_inflight_requests() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
+        let app = Router::new()
+            .route(
+                "/fixed",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"ok":true}"#))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/slow",
+                get({
+                    let entered_tx = entered_tx.clone();
+                    move || async move {
+                        if let Some(tx) = entered_tx.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .body(Body::from("drained-ok"))
+                            .unwrap()
+                    }
+                }),
+            );
+        let (address, handle) = serve_router(app, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let fixed = client
+            .get(format!("http://{address}/fixed"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fixed.status(), StatusCode::OK);
+        assert_eq!(
+            fixed
+                .headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("11")
+        );
+        assert_eq!(fixed.text().await.unwrap(), r#"{"ok":true}"#);
+
+        let inflight = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .get(format!("http://{address}/slow"))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        });
+        entered_rx.await.unwrap();
+        handle.shutdown_graceful(Duration::from_secs(2)).await;
+
+        let resp = inflight.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "drained-ok");
+    }
 }

@@ -394,21 +394,14 @@ async fn run(options: Options) -> ExitCode {
         }
     }
 
-    // 先停止 Admin 接入，避免关停途中又收到 start/PUT；再停止数据面并落盘。
-    admin_task.shutdown().await;
-    let _ = proxy.stop().await;
-    if let Err(error) = engine.flush_stats() {
-        tracing::warn!("关停统计落盘失败: {error}");
-    }
-    if let Err(error) = engine.flush_diagnostic_capture() {
-        tracing::warn!("关停诊断捕获落盘失败: {error}");
-    }
-    if let Err(error) = engine.flush_session_affinity() {
-        tracing::warn!("关停会话粘性落盘失败: {error}");
-    }
-    if let Err(error) = engine.flush_resource_bindings() {
-        tracing::warn!("关停资源绑定落盘失败: {error}");
-    }
+    // 先停止 Admin 接入，避免关停途中又收到 start/PUT；再优雅排空数据面并停机持久化。
+    admin_task
+        .shutdown_graceful(std::time::Duration::from_secs(3))
+        .await;
+    let _ = proxy
+        .stop_graceful(std::time::Duration::from_secs(10))
+        .await;
+    engine.shutdown().await;
     let _ = std::fs::remove_file(config_dir.pid_path());
     ExitCode::SUCCESS
 }

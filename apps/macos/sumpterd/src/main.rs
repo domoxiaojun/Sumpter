@@ -144,13 +144,13 @@ async fn run(
     engine.spawn_stats_flusher();
     let _model_catalog_task = engine.shared().spawn_model_catalog_scheduler();
 
-    let proxy_local = if let Some(issue) = engine.runtime_database_issue() {
+    let (proxy_local, proxy_task) = if let Some(issue) = engine.runtime_database_issue() {
         tracing::error!("{message}", message = issue.message);
-        SocketAddr::from(([127, 0, 0, 1], 0))
+        (SocketAddr::from(([127, 0, 0, 1], 0)), None)
     } else {
         let proxy_addr = server::bind_address(&host, port);
         match server::serve(engine.clone(), proxy_addr).await {
-            Ok((local, _task)) => local,
+            Ok((local, task)) => (local, Some(task)),
             Err(e) => {
                 eprintln!("proxy 监听失败 {proxy_addr}: {e}");
                 return ExitCode::FAILURE;
@@ -160,7 +160,7 @@ async fn run(
 
     let admin_router = sumpter_macos_adapter::admin::admin_router(engine.clone());
     let admin_addr = server::bind_address("127.0.0.1", 0);
-    let (admin_local, _admin_task) = match server::serve_router(admin_router, admin_addr).await {
+    let (admin_local, admin_task) = match server::serve_router(admin_router, admin_addr).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("admin 监听失败: {e}");
@@ -201,18 +201,15 @@ async fn run(
         }
     }
 
-    if let Err(error) = engine.flush_stats() {
-        tracing::warn!("统计落盘失败: {error}");
+    admin_task
+        .shutdown_graceful(std::time::Duration::from_secs(3))
+        .await;
+    if let Some(proxy_task) = proxy_task {
+        proxy_task
+            .shutdown_graceful(std::time::Duration::from_secs(10))
+            .await;
     }
-    if let Err(error) = engine.flush_diagnostic_capture() {
-        tracing::warn!("诊断捕获落盘失败: {error}");
-    }
-    if let Err(error) = engine.flush_session_affinity() {
-        tracing::warn!("会话粘性落盘失败: {error}");
-    }
-    if let Err(error) = engine.flush_resource_bindings() {
-        tracing::warn!("资源绑定落盘失败: {error}");
-    }
+    engine.shutdown().await;
     let pid_path = dir.pid_path();
     if std::fs::read_to_string(&pid_path).is_ok_and(|value| value.trim() == pid.to_string()) {
         let _ = std::fs::remove_file(pid_path);

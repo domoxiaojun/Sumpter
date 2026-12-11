@@ -280,10 +280,22 @@ impl ProxySupervisor {
         if let Some(task) = runtime.task.take() {
             task.shutdown().await;
         }
+        self.clear_runtime_and_publish(&mut runtime)
+    }
+
+    pub async fn stop_graceful(&self, drain_timeout: std::time::Duration) -> ProxyStatus {
+        let mut runtime = self.runtime.lock().await;
+        if let Some(task) = runtime.task.take() {
+            task.shutdown_graceful(drain_timeout).await;
+        }
+        self.clear_runtime_and_publish(&mut runtime)
+    }
+
+    fn clear_runtime_and_publish(&self, runtime: &mut ProxyRuntime) -> ProxyStatus {
         runtime.local = None;
         runtime.https_local = None;
         runtime.tls = None;
-        let status = Self::snapshot(&runtime);
+        let status = Self::snapshot(runtime);
         self.publish(&status);
         status
     }
