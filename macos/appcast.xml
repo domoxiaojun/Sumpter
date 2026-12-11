@@ -3,13 +3,13 @@
     <channel>
         <title>Sumpter</title>
         <item>
-            <title>0.4.96</title>
-            <pubDate>Fri, 11 Dec 2026 07:35:56 +0000</pubDate>
-            <sparkle:version>108</sparkle:version>
-            <sparkle:shortVersionString>0.4.96</sparkle:shortVersionString>
+            <title>0.4.97</title>
+            <pubDate>Fri, 11 Dec 2026 11:12:26 +0000</pubDate>
+            <sparkle:version>109</sparkle:version>
+            <sparkle:shortVersionString>0.4.97</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/domoxiaojun/Sumpter/releases/download/v0.4.96/sumpter-macos-0.4.96.zip" length="15537286" type="application/octet-stream" sparkle:edSignature="9+dMbdXnneaRPWQmnNhIZCuIpna44DIdGjcmWFrij8kpKn391M8Ffm8sY/FFzz2+S4H4n+6G1LgmoPXLHdgpBA=="/>
+            <enclosure url="https://github.com/domoxiaojun/Sumpter/releases/download/v0.4.97/sumpter-macos-0.4.97.zip" length="15942742" type="application/octet-stream" sparkle:edSignature="6DwhK95q+gJs/yKIGETy0KuwDVYS8/0E3LGHQOTnYFc1IkatBrI5VXeNi+veWvzdvfNfbvXUk0cjAG/R4HrNDA=="/>
         </item>
     </channel>
 </rss>
