@@ -4,6 +4,27 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.97] - 2026-12-11
+
+### 新增特性
+
+- 支持按入口配置出站代理（`proxyURL`，兼容 `http://`、`https://`、`socks5://`、`socks5h://`）与自定义请求头（`customHeaders`），覆盖 HTTP/SSE、WebSocket（`http://` CONNECT 与 `socks5://`/`socks5h://` 隧道）与模型目录探测，并同步至 Linux WebUI 与 macOS App。
+- 新增跨供应商思考签名隔离与本地 JSON Schema 归一化（`thinking_compat`、`schema_normalize`）：隔离 Gemini `thoughtSignature` 防止故障转移到原生 Anthropic 触发 400；支持 `#/$defs` 本地引用展开、节点预算防 DAG 膨胀与 `OpenAIStrict` 可选字段自动可空化。
+- 新增协议高保真增强与治理防护：支持 `/v1/responses/compact`（及 Codex 路径）与持久化 compaction 密文亲和、跨轮次工具调用死循环熔断（`toolLoop`）、上传停顿超时守卫（`uploadStallTimeoutSeconds`）、客户端 `Retry-After` 上限（`maxClientRetryAfterSeconds`）、入站 Token 与入口级 RPM/日请求/日 Token 配额及模型白名单、可选 OTLP HTTP/JSON 链路导出，以及原子重命名感知的 `config.json` 热监听（含自写抑制与 Linux 监听重绑）。
+- 抽出共享 `crates/sumpter-admin` 控制面与统一 `ServerHandle` 优雅停机框架，补齐 macOS 诊断/模型目录状态面板并清理已废弃的 Swift 代理旧代码。
+
+### 问题修复与安全加固
+
+- 加固凭据脱敏与头校验：Linux `GET /admin/api/config` 对 `proxyURL` 凭据、`customHeaders`、`requestPolicy.otlp.endpoint`/`headers` 脱敏并在保存前绑定目标地址安全还原（修改 `baseURL`/`otlp.endpoint` 时禁止复用旧占位符防外泄）；统一禁止覆写 `Authorization`/`x-api-key`/`x-goog-api-key`/`Content-Type`/`Accept-Encoding`/`Expect`/`X-Forwarded-*` 等关键头并校验 RFC 7230 可见 ASCII 值；清理模型目录、出站传输与 OTLP 日志中的 URL 凭据。
+- 修复 macOS `RequestPolicy.swift` 与 WebUI `requestPolicy.js` 保存配置时丢失阶段 3B 治理字段的问题，并同步重建 `platforms/linux/web/` 静态产物。
+- 修复高并发与长连接边界：`admission` 队列防丢唤醒；`session_affinity` 与 `resource_bindings` 独立刷新信号量；`http_relay` 剥离 `retry-after-ms` 与终态后有界排空；SQLite 只读连接池在任务取消/abort 后永不复用脏连接，写入退避支持 `Condvar` 毫秒级停机唤醒；双端 Admin SSE 监听 `accept_shutdown` 消除停机 3 秒卡顿。
+- 修复多协议桥接与流终态边界：Gemini 零参 `functionCall` 回放、缓存读取与思考 Token 记账、`FINISH_REASON_UNSPECIFIED`/`BLOCK_REASON_UNSPECIFIED` 过滤、非字符串 `tool_result.content` 兼容、Responses `response.done` 三处补齐及 `error: null`/`incompleteDetails` 兼容。
+
+### 验证与边界
+
+- 本机已完成全量 `./scripts/check.sh all` 与 `./scripts/check.sh docker`（文档与元数据契约 12 项、Rust 全工作区格式/编译/测试/Clippy 0 警告、WebUI 254 项测试与构建产物一致性、macOS App 编译与 262 项 Swift 测试、Docker 模板契约）。
+- 跨平台发布包、macOS 签名公证与 Linux 容器镜像构建交由 GitHub Actions `CI` 与 `Release` 工作流执行。
+
 ## [0.4.96] - 2026-12-11
 
 ### 优化改进
