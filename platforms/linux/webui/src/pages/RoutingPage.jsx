@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { GitBranch, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { GitBranch, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useAppControls } from '../context/AppContext.jsx';
 import { DataTable } from '../components/DataTable.jsx';
 import { QuickToggle } from '../components/QuickToggle.jsx';
@@ -8,10 +8,9 @@ import { sourceFormatLabel } from '../utils/protocols.js';
 import { FeatureRuleEditor } from '../components/FeatureRuleEditor.jsx';
 import { createRouteCatalogLoader, isBuiltinRule } from '../utils/featureRoutes.js';
 import { api } from '../services/api.js';
-import { RequestPolicyEditor } from '../components/RequestPolicyEditor.jsx';
 import { Badge } from '../components/ui/badge.jsx';
 import { Button } from '../components/ui/button.jsx';
-import { Card, CardDescription, CardHeader, CardTitle } from '../components/ui/card.jsx';
+import { Card, CardHeader, CardTitle } from '../components/ui/card.jsx';
 import { PageHeader } from '../components/ui/page-header.jsx';
 
 const catalogLoaderFactory = (fetchModels) => createRouteCatalogLoader(fetchModels);
@@ -164,29 +163,6 @@ export function RoutingPage() {
           </Button>
         )}
       />
-
-      <Card aria-label="全客户端请求策略">
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
-          <div className="space-y-1">
-            <CardTitle className="flex items-center gap-2 text-base font-semibold">
-              <SlidersHorizontal className="size-4 text-primary" aria-hidden="true" />
-              <span>全客户端请求策略</span>
-            </CardTitle>
-            <CardDescription className="text-xs">
-              设置全局并发上限、排队等待、重试预算、Responses 流保护和入口兼容声明。
-            </CardDescription>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => openModal({ title: '请求策略', maxWidth: '760px', content: <RequestPolicyEditor /> })}
-          >
-            <SlidersHorizontal className="size-3.5" />
-            <span>配置请求策略</span>
-          </Button>
-        </CardHeader>
-      </Card>
 
       <Card className="gap-0 overflow-hidden py-0">
         <CardHeader className="border-b border-border/75 py-4">

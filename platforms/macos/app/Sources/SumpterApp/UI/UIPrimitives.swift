@@ -106,7 +106,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .providers: "共享上游入口、凭据、模型目录及模型参数。"
         case .modelGroups: "统一地址下的模型范围、组优先级和入口故障切换。"
         case .routing: "Claude Code 内部子请求分流与 effort 覆盖。"
-        case .security: "监听、入站认证、入站方言和登录项。"
+        case .security: "监听、入站认证、请求策略、客户端识别和登录项。"
         case .notifications: "Claude Code、Codex CLI 与 Grok Build hook 统一系统通知。"
         case .statistics: "按请求用途、入口和模型看成功率、延迟与成本。"
         case .diagnostics: "配置路径、最近请求和诊断捕获。"

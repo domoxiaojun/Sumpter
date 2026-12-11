@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Check, ChevronRight, KeyRound, RefreshCw, ShieldCheck, Wrench } from 'lucide-react';
+import { Activity, Check, ChevronRight, KeyRound, RefreshCw, ShieldCheck, SlidersHorizontal, Wrench } from 'lucide-react';
 import { ClientIdentityPanel } from '../components/ClientIdentityPanel.jsx';
 import { InboundTokensPanel } from '../components/InboundTokensPanel.jsx';
 import { QuickToggle } from '../components/QuickToggle.jsx';
+import { RequestPolicyEditor } from '../components/RequestPolicyEditor.jsx';
 import { Button } from '../components/ui/button.jsx';
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card.jsx';
 import { Input } from '../components/ui/input.jsx';
@@ -16,7 +17,7 @@ import { api } from '../services/api.js';
 import { clone, isLoopback, parseList } from '../utils/helpers.js';
 
 export function SecurityPage() {
-  const { config, configDoc, secretStatus, saveConfig, addToast, auth } = useAppControls();
+  const { config, configDoc, secretStatus, saveConfig, openModal, addToast, auth } = useAppControls();
   const listenerSource = useRef(configDoc);
   const { pending, run } = usePendingActions();
 
@@ -197,11 +198,34 @@ export function SecurityPage() {
         icon={ShieldCheck}
         iconClassName="border-status-good/25 from-status-good/15 via-status-good/8 to-transparent text-status-good"
         title={<span>安全</span>}
-        description="管理客户端访问凭据、监听与控制台登录。"
+        description="管理客户端访问凭据、全客户端请求策略、监听与控制台登录。"
       />
 
       <InboundTokensPanel />
       <ClientIdentityPanel />
+
+      <Card aria-label="全客户端请求策略">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
+          <div className="space-y-1">
+            <CardTitle className="flex items-center gap-2 text-base font-semibold">
+              <SlidersHorizontal className="size-4 text-primary" aria-hidden="true" />
+              <span>全客户端请求策略</span>
+            </CardTitle>
+            <CardDescription className="text-xs">
+              设置 HTTP/WebSocket 入站保护、全局并发上限、排队等待、重试预算、Responses 流保护和入口兼容声明。
+            </CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => openModal({ title: '请求策略', maxWidth: '760px', content: <RequestPolicyEditor /> })}
+          >
+            <SlidersHorizontal className="size-3.5" />
+            <span>配置请求策略</span>
+          </Button>
+        </CardHeader>
+      </Card>
 
       <details className="surface-card group overflow-hidden rounded-2xl border border-border/85 bg-card text-card-foreground">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-5 py-4 text-sm font-semibold text-foreground select-none transition-colors hover:bg-muted/30">

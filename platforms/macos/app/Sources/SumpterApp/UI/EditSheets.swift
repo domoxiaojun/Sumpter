@@ -122,7 +122,7 @@ struct RetryPolicySheet: View {
                         .toggleStyle(.switch)
                         .accessibilityLabel("流内暂时性错误重试耗尽后切换入口")
                 }
-                Text("仅处理 Responses 流在输出前的限流、服务器内部错误和服务暂不可用（默认前奏保护）；如需中途断流恢复，可在「全客户端请求策略」中切换为完整缓冲。0 表示不在当前入口额外重试；切换开关独立控制耗尽后是否尝试下一个入口。")
+                Text("仅处理 Responses 流在输出前的限流、服务器内部错误和服务暂不可用（默认前奏保护）；如需中途断流恢复，可在「安全 → 全客户端请求策略」中切换为完整缓冲。0 表示不在当前入口额外重试；切换开关独立控制耗尽后是否尝试下一个入口。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -8,7 +8,7 @@ Admin 登录正文独立限制为 2 MiB，密码计算前还执行全局和真�
 
 Responses 流式重试只适用于可证明可重放的请求：支持 `function`、`custom`、`local_shell`、`file_search`、`tool_search`、`web_search*` 以及内部全部为上述安全工具的 `namespace` 工具，并兼容显式 `null` 的 `background`/`tools` 字段与只读 `GET`/`HEAD`/`OPTIONS` 空正文。含 `mcp`、`shell`、`computer_use_preview` 或未知服务端工具的请求、`background: true` 以及写资源请求不会进入流式重放，也不会在 HTTP 500/502/503/504/52x/530、连接失败或超时上重发；仅明确属于执行前拒绝的 HTTP 401/402/403/429 仍允许按原策略重试或切换候选入口。
 
-WebUI 和 macOS 的“Claude Code 路由”页面提供“全客户端请求策略”，此面板对所有客户端生效。策略应用于普通 HTTP/SSE 的实际上游尝试；模型目录刷新、健康探测和 WebSocket 连接不计入 HTTP 上游尝试额度；WS 使用单独的连接配额。路由授权仍由模型组及入口映射决定。无需迁移或清空运行数据库。
+WebUI 和 macOS 的“安全”页面提供“全客户端请求策略”，此面板对所有客户端生效。策略应用于普通 HTTP/SSE 的实际上游尝试；模型目录刷新、健康探测和 WebSocket 连接不计入 HTTP 上游尝试额度；WS 使用单独的连接配额。路由授权仍由模型组及入口映射决定。无需迁移或清空运行数据库。
 
 ## 入站安全额度
 

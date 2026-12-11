@@ -1266,7 +1266,7 @@ export function PrimaryProvidersPage() {
                 onChange={(e) => { maxStreamErrorRetries = Number(e.target.value); }}
               />
               <span className="block text-[11px] text-muted-foreground">
-                仅在 Responses 流出现首个业务输出前缓冲并按此次数重试暂时性错误（默认前奏保护）；可在「全客户端请求策略」中切换为完整缓冲以支持中途断流恢复。达到缓冲额度后恢复透传；0 表示关闭。
+                仅在 Responses 流出现首个业务输出前缓冲并按此次数重试暂时性错误（默认前奏保护）；可在「安全 → 全客户端请求策略」中切换为完整缓冲以支持中途断流恢复。达到缓冲额度后恢复透传；0 表示关闭。
               </span>
             </div>
             <div className="space-y-1.5">

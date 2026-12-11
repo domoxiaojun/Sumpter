@@ -141,15 +141,18 @@ struct SecurityPane: View {
     @State private var draftLoaded = false
     @State private var listenerError: String?
     @State private var confirmRestartListener = false
+    @State private var editingRequestPolicy = false
 
 
     var body: some View {
         SettingsPage(title: SettingsSection.security.title, subtitle: SettingsSection.security.subtitle) {
             InboundTokensPanel(model: model)
             ClientIdentityPanel(model: model)
+            requestPolicyPanel
             listenerPanel
             launchPanel
         }
+        .sheet(isPresented: $editingRequestPolicy) { RequestPolicySheet(model: model) }
         .onAppear { loadDraftIfNeeded() }
         // 外部变更(/__reload 或手改文件)后同步草稿,避免拿旧值覆盖。
         .onChange(of: model.config.listener) { _, _ in
@@ -163,6 +166,12 @@ struct SecurityPane: View {
             Button("取消", role: .cancel) {}
         }
 
+    }
+
+    private var requestPolicyPanel: some View {
+        SectionPanel(title: "全客户端请求策略", hint: "HTTP/WebSocket 入站保护、并发、排队、重试预算、Responses 流保护与入口兼容声明。") {
+            Button("配置请求策略") { editingRequestPolicy = true }
+        }
     }
 
     private var listenerPanel: some View {
