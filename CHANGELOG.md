@@ -4,6 +4,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.96] - 2026-12-11
+
+### 优化改进
+
+- 调整「全客户端请求策略」入口位置：从「Claude Code 路由」迁移至「安全」页面，覆盖 macOS App、Linux WebUI 及对应说明文档，使跨客户端、全协议的入站配额与流保护设置归位。
+- 优化引擎热路径与存储并发性能：诊断捕获热路径改为原子快速判断并在互斥锁外执行编码；缓存配置 `generation` 避免每次请求全量序列化哈希；共享默认出站 HTTP 客户端并对固定 IP 客户端增加 LRU 容量上限；为终态后仍在排空的流增加有界后台排空，并使 `BufferLease` 在已缓冲前缀排空后立即归还额度；模型目录支持内存态预热与纯时间戳刷新免写盘。
+- 增强 SQLite 只读连接池与查询取消能力：新增同文件身份代际校验与进度回调取消机制，优化聚合定价缓存与维护路径；同调度组本地拥塞排队不再跨入口阻塞其他入口。
+
+### 问题修复
+
+- 修复协议转换与流终态边界：支持 Responses `response.done`、`response.incomplete`（区分 `max_output_tokens` 与失败原因）以及 Chat 流 `"error": null` 不误判为错误；完善 Gemini 多轮 `thoughtSignature` 历史回放配对。
+- 修复本地拥塞准入默认值与分组边界：为未显式配置限流的入口恢复默认 `maxQueued = 128` / `queueTimeoutSeconds = 30`，并限定本地准入拒绝仅在同调度组内回退，不跨调度组启用后备。
+
+### 验证与边界
+
+- 本机已完成 `./scripts/check.sh all`（包含文档与元数据契约检查、Rust 1.88.0 / 当前工具链格式/编译/测试/Clippy、WebUI 250 项测试与构建、macOS App 编译及 284 项 Swift 测试）。
+- 跨平台发布包、macOS 签名公证与 Linux 容器镜像构建交由 GitHub Actions `CI` 与 `Release` 工作流执行。
+
 ## [0.4.95] - 2026-12-11
 
 ### 问题修复
