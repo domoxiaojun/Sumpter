@@ -11,6 +11,8 @@ struct ProviderAccountEditorSheet: View {
     @State private var name: String
     @State private var baseURL: String
     @State private var resolveIP: String
+    @State private var proxyURL: String
+    @State private var customHeadersText: String
     @State private var protocolName: String
     @State private var enabled: Bool
     @State private var apiKey: String
@@ -41,6 +43,8 @@ struct ProviderAccountEditorSheet: View {
         _name = State(initialValue: row?.name ?? "")
         _baseURL = State(initialValue: row?.baseURL ?? "https://")
         _resolveIP = State(initialValue: row?.resolveIP ?? "")
+        _proxyURL = State(initialValue: row?.proxyURL ?? "")
+        _customHeadersText = State(initialValue: row?.customHeadersEditorText ?? "")
         _protocolName = State(initialValue: row?.protocolName ?? EndpointProtocolMode.auto.rawValue)
         _enabled = State(initialValue: row?.enabled ?? true)
         _apiKey = State(initialValue: row?.apiKey ?? "")
@@ -99,6 +103,30 @@ struct ProviderAccountEditorSheet: View {
                         Text("连接固定 IPv4/IPv6 地址；Host、HTTPS SNI、证书校验和 WebSocket 握手仍使用 API 地址中的域名。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+                FormLine(title: "出站代理 URL") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        TextField("留空直连（支持 http://、https://、socks5://、socks5h://）", text: $proxyURL)
+                        Text("按入口设置出站代理，同时应用于上游转发与模型目录拉取；可包含用户名和密码，摘要视图会自动脱敏。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                FormLine(title: "自定义请求头") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextEditor(text: $customHeadersText)
+                            .font(.body.monospaced())
+                            .frame(minHeight: 70)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                            )
+                        Text("每行一条（Header-Name: value），注入该入口的上游请求与模型目录拉取，按名称覆盖默认请求头。禁止覆写 host、content-length、transfer-encoding、connection、keep-alive、te、trailer、upgrade、proxy-connection、proxy-authorization。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 FormLine(title: "API Key") {
@@ -221,7 +249,9 @@ struct ProviderAccountEditorSheet: View {
                         stickyGroup: stickyGroup,
                         keepAlive: keepAlive,
                         livePassthrough: livePassthrough,
-                        userAgent: userAgentSettings
+                        userAgent: userAgentSettings,
+                        proxyURLText: proxyURL,
+                        customHeadersText: customHeadersText
                     )
                 } else {
                     try await model.addProviderAccount(
@@ -236,7 +266,9 @@ struct ProviderAccountEditorSheet: View {
                         stickyGroup: stickyGroup,
                         keepAlive: keepAlive,
                         livePassthrough: livePassthrough,
-                        userAgent: userAgentSettings
+                        userAgent: userAgentSettings,
+                        proxyURLText: proxyURL,
+                        customHeadersText: customHeadersText
                     )
                 }
                 submission.succeed()

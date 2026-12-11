@@ -339,7 +339,7 @@ impl Engine {
             let loaded = dir
                 .load_config_with_notice()
                 .map_err(|error| error.to_string())?;
-            loaded.config.validate_resolve_ips()?;
+            loaded.config.validate_endpoint_network_settings()?;
             let (generation, warnings) = engine.replace_config(loaded.config.normalized());
             if let Some(notice) = loaded.migration_notice {
                 engine.publish_platform_notice(PlatformNotice::Migration(notice));

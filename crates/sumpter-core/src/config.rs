@@ -201,6 +201,17 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn validate_endpoint_network_settings(&self) -> Result<(), String> {
+        self.validate_resolve_ips()?;
+        for (index, endpoint) in self.endpoints.iter().enumerate() {
+            validate_proxy_url(&endpoint.proxy_url)
+                .map_err(|err| format!("endpoints[{index}].{err}"))?;
+            validate_custom_headers(&endpoint.custom_headers)
+                .map_err(|err| format!("endpoints[{index}].{err}"))?;
+        }
+        Ok(())
+    }
+
     /// 磁盘保真解码,不做任何归一化(golden round-trip 用)。
     pub fn from_json(data: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(data)
@@ -242,7 +253,16 @@ impl AppConfig {
                 endpoint.name = endpoint.id.clone();
             }
             endpoint.priority = endpoint.priority.max(0);
+            endpoint.proxy_url = endpoint.proxy_url.trim().to_string();
             endpoint.resolve_ip = endpoint.resolve_ip.trim().to_string();
+            let cleaned_headers = std::mem::take(&mut endpoint.custom_headers)
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim().to_string();
+                    (!key.is_empty()).then(|| (key, v.trim().to_string()))
+                })
+                .collect();
+            endpoint.custom_headers = cleaned_headers;
             endpoint.sticky_group = normalized_group(endpoint.sticky_group.take());
             endpoint
                 .capabilities
@@ -972,6 +992,13 @@ pub struct Endpoint {
     /// 「获取模型」拉回的目录,纯展示,不参与路由;空目录不落盘。
     #[serde(default, skip_serializing_if = "is_none")]
     pub catalog: Option<EndpointCatalog>,
+    /// 每入口附加的出站 HTTP 请求头（不允许覆盖 Hop-by-hop / Host 等传输关键头）。
+    #[serde(
+        rename = "customHeaders",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub custom_headers: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 唯一标识;用量统计按它聚合,改 id 历史会断代。
@@ -991,6 +1018,9 @@ pub struct Endpoint {
     pub priority: i64,
     #[serde(default)]
     pub protocol: EndpointProtocolMode,
+    /// 可选每入口出站代理 URL（支持 http://、https://、socks5://、socks5h://）。
+    #[serde(rename = "proxyURL", default, skip_serializing_if = "String::is_empty")]
+    pub proxy_url: String,
     /// 非空时连接到此 IP，但 HTTP Host、TLS SNI 与证书校验仍使用 baseURL 域名。
     #[serde(
         rename = "resolveIP",
@@ -1008,6 +1038,132 @@ pub struct Endpoint {
         skip_serializing_if = "UserAgentSettings::is_empty"
     )]
     pub user_agent: UserAgentSettings,
+}
+
+pub fn is_forbidden_custom_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-connection"
+            | "proxy-authorization"
+    )
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && b.is_ascii()
+                && !matches!(
+                    b,
+                    b':' | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+pub fn validate_proxy_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("proxyURL 长度超限或包含控制或空白字符".into());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("proxyURL 必须包含协议头 (http/https/socks5/socks5h)".into());
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks5" | "socks5h"
+    ) {
+        return Err("proxyURL 仅支持 http、https、socks5 或 socks5h 协议".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return Err("proxyURL 缺少代理主机名".into());
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_open.split_once(']') else {
+            return Err("proxyURL 的 IPv6 主机格式无效".into());
+        };
+        if ipv6.trim().is_empty() || ipv6.trim().parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("proxyURL 的 IPv6 地址无效".into());
+        }
+        if !suffix.is_empty() {
+            let Some(port_str) = suffix.strip_prefix(':') else {
+                return Err("proxyURL 的端口格式无效".into());
+            };
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "proxyURL 端口必须是 1-65535 整数".to_string())?;
+        }
+        return Ok(());
+    }
+    let host = if let Some((h, port_str)) = host_port.rsplit_once(':') {
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "proxyURL 端口必须是 1-65535 整数".to_string())?;
+        h
+    } else {
+        host_port
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) || host.contains(':') {
+        return Err("proxyURL 缺少有效主机名".into());
+    }
+    Ok(())
+}
+
+pub fn validate_custom_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    if headers.len() > 64 {
+        return Err("customHeaders 数量不得超过 64 条".into());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(headers.len());
+    for (name, value) in headers {
+        if !is_valid_http_header_name(name) {
+            return Err(format!("customHeaders 包含非法请求头名称 `{name}`"));
+        }
+        if is_forbidden_custom_header(name) {
+            return Err(format!("customHeaders 不允许覆盖传输关键头 `{name}`"));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("customHeaders 包含重复请求头名称 `{name}`"));
+        }
+        if value.len() > 8192 || value.chars().any(char::is_control) {
+            return Err(format!("customHeaders `{name}` 的值长度超限或包含控制字符"));
+        }
+    }
+    Ok(())
 }
 
 impl Endpoint {
@@ -1396,5 +1552,32 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn proxy_url_and_custom_headers_validate_and_omit_when_empty() {
+        assert!(validate_proxy_url("").is_ok());
+        assert!(validate_proxy_url("socks5h://user:pass@127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("http://[::1]:8080").is_ok());
+        assert!(validate_proxy_url("ftp://proxy.invalid:21").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:1080/a\r\nb").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:1080/a b").is_err());
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("X-Org-Id".into(), "team-1".into());
+        assert!(validate_custom_headers(&headers).is_ok());
+
+        let mut dup_headers = std::collections::BTreeMap::new();
+        dup_headers.insert("X-Test".into(), "1".into());
+        dup_headers.insert("x-test".into(), "2".into());
+        assert!(validate_custom_headers(&dup_headers).is_err());
+
+        let mut bad_host = std::collections::BTreeMap::new();
+        bad_host.insert("Host".into(), "evil.invalid".into());
+        assert!(validate_custom_headers(&bad_host).is_err());
+
+        let mut bad_val = std::collections::BTreeMap::new();
+        bad_val.insert("X-Test".into(), "v\nnewline".into());
+        assert!(validate_custom_headers(&bad_val).is_err());
     }
 }

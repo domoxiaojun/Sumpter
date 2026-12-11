@@ -47,6 +47,8 @@ pub struct OutboundRequest {
     pub method: String,
     /// endpoint.baseURL(scheme/host/port/根路径来源)。
     pub base_url: String,
+    /// 可选每入口出站代理 URL（支持 http/https/socks5/socks5h）。
+    pub proxy_url: String,
     /// Optional fixed upstream address. The request URL remains on the base URL hostname.
     pub resolve_ip: String,
     /// 拼接好的路径+query(base path 与入站路径已去重斜杠)。
@@ -146,7 +148,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const POOL_MAX_IDLE_PER_HOST: usize = 32;
 
-type ResolveClientKey = (String, u16, bool, String);
+type ResolveClientKey = (String, u16, bool, String, String);
 
 #[derive(Default)]
 struct ResolveClientCache {
@@ -195,6 +197,7 @@ impl ReqwestTransport {
     fn build_client(
         resolve: Option<(&str, u16, IpAddr)>,
         keep_alive: bool,
+        proxy_url: Option<&str>,
     ) -> Result<reqwest::Client, TransportError> {
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
@@ -208,8 +211,14 @@ impl ReqwestTransport {
             // provider response after a caller explicitly requested it.
             .no_gzip()
             .no_brotli()
-            .no_zstd()
-            .no_proxy();
+            .no_zstd();
+        if let Some(proxy_url) = proxy_url {
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|_| TransportError::InvalidResponse("invalid endpoint proxyURL".into()))?;
+            builder = builder.proxy(proxy);
+        } else {
+            builder = builder.no_proxy();
+        }
         if let Some((host, port, ip)) = resolve {
             builder = builder.resolve(host, SocketAddr::new(ip, port));
         }
@@ -231,9 +240,11 @@ impl ReqwestTransport {
         port: u16,
         keep_alive: bool,
         resolve_ip: &str,
+        proxy_url: &str,
     ) -> Result<reqwest::Client, TransportError> {
         let trimmed_ip = resolve_ip.trim();
-        if trimmed_ip.is_empty() {
+        let trimmed_proxy = proxy_url.trim();
+        if trimmed_ip.is_empty() && trimmed_proxy.is_empty() {
             let slot = if keep_alive {
                 &self.pooled_client
             } else {
@@ -243,19 +254,31 @@ impl ReqwestTransport {
             if let Some(client) = guard.as_ref() {
                 return Ok(client.clone());
             }
-            let client = Self::build_client(None, keep_alive)?;
+            let client = Self::build_client(None, keep_alive, None)?;
             *guard = Some(client.clone());
             return Ok(client);
         }
 
-        let key: ResolveClientKey = (host.to_string(), port, keep_alive, trimmed_ip.to_string());
+        let key: ResolveClientKey = (
+            host.to_string(),
+            port,
+            keep_alive,
+            trimmed_ip.to_string(),
+            trimmed_proxy.to_string(),
+        );
         if let Some(client) = self.clients.lock().unwrap().get_or_touch(&key) {
             return Ok(client);
         }
-        let ip = trimmed_ip.parse::<IpAddr>().map_err(|_| {
-            TransportError::InvalidResponse(format!("invalid resolve IP {resolve_ip}"))
-        })?;
-        let client = Self::build_client(Some((host, port, ip)), keep_alive)?;
+        let resolved = if trimmed_ip.is_empty() {
+            None
+        } else {
+            let ip = trimmed_ip.parse::<IpAddr>().map_err(|_| {
+                TransportError::InvalidResponse(format!("invalid resolve IP {resolve_ip}"))
+            })?;
+            Some((host, port, ip))
+        };
+        let proxy = (!trimmed_proxy.is_empty()).then_some(trimmed_proxy);
+        let client = Self::build_client(resolved, keep_alive, proxy)?;
         self.clients.lock().unwrap().insert(key, client.clone());
         Ok(client)
     }
@@ -371,6 +394,7 @@ impl ReqwestTransport {
             target.port,
             request.keep_alive,
             &request.resolve_ip,
+            &request.proxy_url,
         )?;
 
         let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| {
@@ -579,6 +603,7 @@ mod tests {
                 OutboundRequest {
                     method: "GET".into(),
                     base_url: format!("http://provider.test:{port}"),
+                    proxy_url: String::new(),
                     resolve_ip: "127.0.0.1".into(),
                     path_and_query: "/v1/models".into(),
                     headers: Vec::new(),
@@ -602,13 +627,13 @@ mod tests {
     fn transport_shares_default_clients_and_caps_resolve_ip_cache_lru() {
         let transport = ReqwestTransport::new();
         let _ = transport
-            .client_for("a.example", 443, true, "")
+            .client_for("a.example", 443, true, "", "")
             .expect("pooled a");
         let _ = transport
-            .client_for("b.example", 443, true, "   ")
+            .client_for("b.example", 443, true, "   ", "")
             .expect("pooled b");
         let _ = transport
-            .client_for("c.example", 443, false, "")
+            .client_for("c.example", 443, false, "", "")
             .expect("unpooled c");
         assert!(transport.pooled_client.lock().unwrap().is_some());
         assert!(transport.unpooled_client.lock().unwrap().is_some());
@@ -618,12 +643,12 @@ mod tests {
             let host = format!("ep-{idx}.example");
             let ip = format!("127.0.0.{}", (idx % 250) + 1);
             transport
-                .client_for(&host, 443, true, &ip)
+                .client_for(&host, 443, true, &ip, "")
                 .expect("resolve client");
             if idx == 10 {
                 // 刷新 ep-0.example 的 LRU 新近度，确保满容淘汰先逐出 ep-1。
                 let _ = transport
-                    .client_for("ep-0.example", 443, true, "127.0.0.1")
+                    .client_for("ep-0.example", 443, true, "127.0.0.1", "")
                     .expect("touch ep-0");
             }
         }
@@ -633,13 +658,38 @@ mod tests {
             "ep-0.example".into(),
             443,
             true,
-            "127.0.0.1".into()
+            "127.0.0.1".into(),
+            String::new(),
         )));
         assert!(!cache.entries.contains_key(&(
             "ep-1.example".into(),
             443,
             true,
-            "127.0.0.2".into()
+            "127.0.0.2".into(),
+            String::new(),
+        )));
+        drop(cache);
+
+        // SOCKS5H 与 HTTP 代理按 proxy_url 独立缓存且允许构造。
+        let _ = transport
+            .client_for(
+                "api.example",
+                443,
+                true,
+                "",
+                "socks5h://user:pass@127.0.0.1:1080",
+            )
+            .expect("socks5h client");
+        let _ = transport
+            .client_for("api.example", 443, true, "", "http://127.0.0.1:8080")
+            .expect("http proxy client");
+        let cache = transport.clients.lock().unwrap();
+        assert!(cache.entries.contains_key(&(
+            "api.example".into(),
+            443,
+            true,
+            String::new(),
+            "socks5h://user:pass@127.0.0.1:1080".into(),
         )));
     }
 

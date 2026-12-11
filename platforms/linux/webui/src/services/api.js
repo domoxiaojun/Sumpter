@@ -38,6 +38,118 @@ export function isValidResolveIP(value) {
   }
 }
 
+export function normalizeProxyURL(value) {
+  return String(value ?? '').trim();
+}
+
+export function isValidProxyURL(value) {
+  const candidate = normalizeProxyURL(value);
+  if (!candidate) return true;
+  if (candidate.length > 2048 || /[\x00-\x1f\x7f\s]/.test(candidate)) return false;
+  const match = /^(https?|socks5h?):\/\/(.+)$/i.exec(candidate);
+  if (!match) return false;
+  const [, scheme, rest] = match;
+  try {
+    const parsed = new URL(`${scheme.toLowerCase().startsWith('socks5') ? 'http' : scheme}://${rest}`);
+    if (!parsed.hostname) return false;
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function maskProxyURL(value) {
+  const candidate = normalizeProxyURL(value);
+  if (!candidate) return '';
+  return candidate.replace(/^((?:https?|socks5h?):\/\/)[^/@\s]+@/i, '$1***@');
+}
+
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'te',
+  'trailer',
+  'upgrade',
+  'proxy-connection',
+  'proxy-authorization',
+]);
+
+export function isForbiddenCustomHeader(name) {
+  return FORBIDDEN_CUSTOM_HEADERS.has(String(name ?? '').trim().toLowerCase());
+}
+
+function isValidHeaderName(name) {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(name);
+}
+
+export function normalizeCustomHeaders(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  const seenLower = new Set();
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    const key = String(rawKey ?? '').trim();
+    const val = String(rawVal ?? '').trim();
+    if (!key) continue;
+    if (!isValidHeaderName(key)) {
+      throw new TypeError(`自定义请求头名称无效: ${key}`);
+    }
+    if (isForbiddenCustomHeader(key)) {
+      throw new TypeError(`不允许覆盖传输关键请求头: ${key}`);
+    }
+    const lower = key.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new TypeError(`自定义请求头名称重复: ${key}`);
+    }
+    seenLower.add(lower);
+    if (val.length > 8192 || /[\x00-\x1f\x7f]/.test(val)) {
+      throw new TypeError(`请求头 ${key} 的值长度超限或包含控制字符`);
+    }
+    entries.push([key, val]);
+  }
+  if (entries.length > 64) {
+    throw new TypeError('customHeaders 数量不得超过 64 条');
+  }
+  return Object.fromEntries(entries);
+}
+
+export function parseCustomHeadersText(text) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const map = {};
+  const seenLower = new Set();
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon <= 0) {
+      throw new TypeError(`请求头格式无效，应为 Key: Value（收到: ${line}）`);
+    }
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    const lower = key.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new TypeError(`自定义请求头名称重复: ${key}`);
+    }
+    seenLower.add(lower);
+    map[key] = val;
+  }
+  return normalizeCustomHeaders(map);
+}
+
+export function formatCustomHeadersText(headers) {
+  if (!headers || typeof headers !== 'object') return '';
+  return Object.keys(headers)
+    .sort()
+    .map((key) => `${key}: ${headers[key] ?? ''}`)
+    .join('\n');
+}
+
 
 
 let csrfToken = '';
@@ -197,6 +309,13 @@ export function fromWireConfig(document) {
       )];
       delete endpoint.searchDialect;
       endpoint.baseURL = endpoint.baseURL || '';
+      endpoint.proxyURL = normalizeProxyURL(endpoint.proxyURL);
+      if (endpoint.proxyURL && !isValidProxyURL(endpoint.proxyURL)) {
+        throw new TypeError(`入口 ${endpoint.id || '(unknown)'} 的 proxyURL 格式无效`);
+      }
+      if (!endpoint.proxyURL) delete endpoint.proxyURL;
+      endpoint.customHeaders = normalizeCustomHeaders(endpoint.customHeaders);
+      if (Object.keys(endpoint.customHeaders).length === 0) delete endpoint.customHeaders;
       endpoint.resolveIP = normalizeResolveIP(endpoint.resolveIP);
       if (endpoint.resolveIP && !isValidResolveIP(endpoint.resolveIP)) {
         throw new TypeError(`入口 ${endpoint.id || '(unknown)'} 的 resolveIP 不是合法 IPv4/IPv6 地址`);
@@ -230,6 +349,13 @@ export function toWireConfig(document) {
         throw new TypeError(`入口 ${endpoint.id || '(unknown)'} 的 protocol 非法: ${rawProtocol}`);
       }
       endpoint.protocol = rawProtocol || 'auto';
+      endpoint.proxyURL = normalizeProxyURL(endpoint.proxyURL);
+      if (endpoint.proxyURL && !isValidProxyURL(endpoint.proxyURL)) {
+        throw new TypeError(`入口 ${endpoint.id || '(unknown)'} 的 proxyURL 格式无效`);
+      }
+      if (!endpoint.proxyURL) delete endpoint.proxyURL;
+      endpoint.customHeaders = normalizeCustomHeaders(endpoint.customHeaders);
+      if (Object.keys(endpoint.customHeaders).length === 0) delete endpoint.customHeaders;
       endpoint.resolveIP = normalizeResolveIP(endpoint.resolveIP);
       if (endpoint.resolveIP && !isValidResolveIP(endpoint.resolveIP)) {
         throw new TypeError(`入口 ${endpoint.id || '(unknown)'} 的 resolveIP 不是合法 IPv4/IPv6 地址`);

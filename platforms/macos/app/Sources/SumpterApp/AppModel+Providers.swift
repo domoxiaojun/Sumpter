@@ -20,7 +20,9 @@ extension AppModel {
         stickyGroup: String = "",
         keepAlive: Bool = true,
         livePassthrough: Bool = false,
-        userAgent: UserAgentSettings = UserAgentSettings()
+        userAgent: UserAgentSettings = UserAgentSettings(),
+        proxyURLText: String = "",
+        customHeadersText: String = ""
     ) async throws {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         // 空 Key 合法:= 无鉴权转发(不发鉴权头,本地/内网 llama.cpp 等上游用),
@@ -31,6 +33,8 @@ extension AppModel {
         }
         let url = try validatedURLString(baseURLText, field: "API 地址")
         let resolveIP = try validatedResolveIP(resolveIPText)
+        let proxyURL = try validatedProxyURL(proxyURLText)
+        let customHeaders = try validatedCustomHeaders(customHeadersText)
         guard let baseURL = URL(string: url) else {
             throw AppModelError.invalidInput("API 地址无效")
         }
@@ -57,7 +61,9 @@ extension AppModel {
                 apiKey: cleanKey,
                 priority: priority,
                 stickyGroup: group.isEmpty ? nil : group,
-                keepAlive: keepAlive
+                keepAlive: keepAlive,
+                proxyURL: proxyURL,
+                customHeaders: customHeaders
             ))
 
         }
@@ -75,7 +81,9 @@ extension AppModel {
         stickyGroup: String = "",
         keepAlive: Bool = false,
         livePassthrough: Bool = false,
-        userAgent: UserAgentSettings = UserAgentSettings()
+        userAgent: UserAgentSettings = UserAgentSettings(),
+        proxyURLText: String = "",
+        customHeadersText: String = ""
     ) async throws {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         // 空 Key 合法(无鉴权转发),同 addProviderAccount。
@@ -85,6 +93,8 @@ extension AppModel {
         }
         let url = try validatedURLString(baseURLText, field: "API 地址")
         let resolveIP = try validatedResolveIP(resolveIPText)
+        let proxyURL = try validatedProxyURL(proxyURLText)
+        let customHeaders = try validatedCustomHeaders(customHeadersText)
         guard let baseURL = URL(string: url) else {
             throw AppModelError.invalidInput("API 地址无效")
         }
@@ -98,6 +108,8 @@ extension AppModel {
             config.endpoints[location.endpoint].name = cleanName
             config.endpoints[location.endpoint].baseURL = baseURL
             config.endpoints[location.endpoint].resolveIP = resolveIP
+            config.endpoints[location.endpoint].proxyURL = proxyURL
+            config.endpoints[location.endpoint].customHeaders = customHeaders
             config.endpoints[location.endpoint].apiKey = cleanKey
             config.endpoints[location.endpoint].protocolMode =
                 try Self.endpointProtocolMode(protocolName)
@@ -119,6 +131,22 @@ extension AppModel {
             throw AppModelError.invalidInput("指定解析 IP 必须是合法的 IPv4 或 IPv6 地址")
         }
         return value
+    }
+
+    private func validatedProxyURL(_ raw: String) throws -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let message = Endpoint.proxyURLValidationError(value) {
+            throw AppModelError.invalidInput(message)
+        }
+        return value
+    }
+
+    private func validatedCustomHeaders(_ raw: String) throws -> [String: String] {
+        do {
+            return try Endpoint.parseCustomHeadersText(raw)
+        } catch {
+            throw AppModelError.invalidInput(error.localizedDescription)
+        }
     }
 
     /// 快捷启停只改一个字段，并在落盘/reload 任一步失败时恢复原状态。

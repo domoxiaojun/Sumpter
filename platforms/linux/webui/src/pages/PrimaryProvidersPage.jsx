@@ -19,7 +19,17 @@ import { DataTable } from '../components/DataTable.jsx';
 import { PricingPanel } from '../components/AnalyticsV2Workspace.jsx';
 import { QuickToggle } from '../components/QuickToggle.jsx';
 import { StatusBadge } from '../components/StatusBadge.jsx';
-import { api, isValidResolveIP, normalizeResolveIP } from '../services/api.js';
+import {
+  api,
+  formatCustomHeadersText,
+  isValidProxyURL,
+  isValidResolveIP,
+  maskProxyURL,
+  normalizeProxyURL,
+  normalizeResolveIP,
+  parseCustomHeadersText,
+} from '../services/api.js';
+import { Textarea } from '../components/ui/textarea.jsx';
 import { UserAgentEditor } from '../components/UserAgentEditor.jsx';
 import { normalizeUserAgentSettings, userAgentSummary } from '../utils/userAgent.js';
 import { addEndpointModelsToGroups, addEndpointToLibrary } from '../utils/modelGroups.js';
@@ -1414,6 +1424,8 @@ export function PrimaryProvidersPage() {
     let endpointID = endpoint?.id || '';
     let name = endpoint?.name || '';
     let baseURL = endpoint?.baseURL || '';
+    let proxyURL = endpoint?.proxyURL || '';
+    let customHeadersText = formatCustomHeadersText(endpoint?.customHeaders);
     let resolveIP = endpoint?.resolveIP || '';
     let protocol = normalizeEndpointProtocol(endpoint?.protocol, 'auto');
     let userAgent = {
@@ -1535,6 +1547,40 @@ export function PrimaryProvidersPage() {
             />
             <span className="block text-[11px] text-muted-foreground">
               连接固定地址，Host、HTTPS SNI、证书校验和 WebSocket 握手仍使用 API 地址中的域名。
+            </span>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="provider-proxy-url" className="text-xs font-medium text-muted-foreground">
+              出站代理 URL
+            </Label>
+            <Input
+              id="provider-proxy-url"
+              type="text"
+              className="h-9 font-mono text-xs"
+              defaultValue={proxyURL}
+              placeholder="留空直连，支持 http://、https://、socks5://、socks5h://"
+              onChange={(e) => { proxyURL = e.target.value; }}
+            />
+            <span className="block text-[11px] text-muted-foreground">
+              仅用于该入口 HTTP/SSE 与模型目录探测流量；可包含代理用户名和密码。
+            </span>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="provider-custom-headers" className="text-xs font-medium text-muted-foreground">
+              自定义请求头
+            </Label>
+            <Textarea
+              id="provider-custom-headers"
+              rows={3}
+              className="font-mono text-xs"
+              defaultValue={customHeadersText}
+              placeholder={'每行一条，如 X-Org-Id: team-a；留空不额外注入'}
+              onChange={(e) => { customHeadersText = e.target.value; }}
+            />
+            <span className="block text-[11px] text-muted-foreground">
+              按 Key: Value 每行填写一条，禁止覆盖 Host、Content-Length 等传输关键头。
             </span>
           </div>
 
@@ -1689,6 +1735,18 @@ export function PrimaryProvidersPage() {
               addToast('指定解析 IP 必须是合法的 IPv4 或 IPv6 地址', 'warning');
               return true;
             }
+            proxyURL = normalizeProxyURL(proxyURL);
+            if (proxyURL && !isValidProxyURL(proxyURL)) {
+              addToast('出站代理 URL 仅支持 http://、https://、socks5:// 或 socks5h:// 有效地址', 'warning');
+              return true;
+            }
+            let customHeaders = {};
+            try {
+              customHeaders = parseCustomHeadersText(customHeadersText);
+            } catch (error) {
+              addToast(error.message, 'warning');
+              return true;
+            }
 
             const nextConfig = clone(config);
             const secretUpdates = {};
@@ -1710,6 +1768,8 @@ export function PrimaryProvidersPage() {
                 id: newId,
                 name: name.trim(),
                 baseURL: baseURL.trim(),
+                ...(proxyURL ? { proxyURL } : {}),
+                ...(Object.keys(customHeaders).length > 0 ? { customHeaders } : {}),
                 ...(resolveIP ? { resolveIP } : {}),
                 protocol: normalizeEndpointProtocol(protocol, 'auto'),
                 capabilities: livePassthrough ? ['live'] : [],
@@ -1726,6 +1786,10 @@ export function PrimaryProvidersPage() {
               if (target) {
                 target.name = name.trim();
                 target.baseURL = baseURL.trim();
+                if (proxyURL) target.proxyURL = proxyURL;
+                else delete target.proxyURL;
+                if (Object.keys(customHeaders).length > 0) target.customHeaders = customHeaders;
+                else delete target.customHeaders;
                 if (resolveIP) target.resolveIP = resolveIP;
                 else delete target.resolveIP;
                 target.protocol = normalizeEndpointProtocol(protocol, 'auto');
@@ -2192,6 +2256,14 @@ export function PrimaryProvidersPage() {
                       <dd className="font-mono">{endpoint.resolveIP || '系统 DNS'}</dd>
                     </div>
                     <div>
+                      <dt className="text-[11px] text-muted-foreground">出站代理</dt>
+                      <dd className="truncate font-mono">{endpoint.proxyURL ? maskProxyURL(endpoint.proxyURL) : '直连'}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">自定义请求头</dt>
+                      <dd className="font-mono">{Object.keys(endpoint.customHeaders || {}).length ? `已配置 ${Object.keys(endpoint.customHeaders).length} 项` : '无'}</dd>
+                    </div>
+                    <div>
                       <dt className="text-[11px] text-muted-foreground">模型目录</dt>
                       <dd className={endpoint.catalog?.status === '获取失败' ? 'text-status-critical' : undefined}>
                         {endpoint.catalog?.status || '未获取'}{models.length ? ` · ${models.length} 个` : ''}
@@ -2323,6 +2395,8 @@ export function PrimaryProvidersPage() {
               <div className="rounded-xl bg-muted/45 px-3.5 py-2.5"><span className="block text-[11px] text-muted-foreground">入口 ID</span><span className="mt-0.5 block break-all font-mono font-medium text-foreground">{selectedEndpoint.id}</span></div>
               <div className="rounded-xl bg-muted/45 px-3.5 py-2.5"><span className="block text-[11px] text-muted-foreground">API 地址</span><span className="mt-0.5 block break-all font-mono font-medium text-foreground">{selectedEndpoint.baseURL}</span></div>
               <div className="rounded-xl bg-muted/45 px-3.5 py-2.5"><span className="block text-[11px] text-muted-foreground">指定解析 IP</span><span className="mt-0.5 block font-mono font-medium text-foreground">{selectedEndpoint.resolveIP || '系统 DNS'}</span></div>
+              <div className="rounded-xl bg-muted/45 px-3.5 py-2.5"><span className="block text-[11px] text-muted-foreground">出站代理</span><span className="mt-0.5 block truncate font-mono font-medium text-foreground" title={selectedEndpoint.proxyURL ? maskProxyURL(selectedEndpoint.proxyURL) : '直连'}>{selectedEndpoint.proxyURL ? maskProxyURL(selectedEndpoint.proxyURL) : '直连'}</span></div>
+              <div className="rounded-xl bg-muted/45 px-3.5 py-2.5"><span className="block text-[11px] text-muted-foreground">自定义请求头</span><span className="mt-0.5 block font-mono font-medium text-foreground">{Object.keys(selectedEndpoint.customHeaders || {}).length ? `已配置 ${Object.keys(selectedEndpoint.customHeaders).length} 项` : '无'}</span></div>
               <div className="rounded-xl bg-muted/45 px-3.5 py-2.5">
                 <span className="block text-[11px] text-muted-foreground">API Key</span>
                 <span className={cn('mt-0.5 block font-mono font-medium', secretStatus?.endpoints?.[selectedEndpoint.id]?.configured ? 'text-status-good' : 'text-status-warning')}>

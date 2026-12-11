@@ -608,10 +608,12 @@ pub(crate) fn build_outbound_with_history_and_json(
         } else {
             openai_resource_path(&base_path, inbound_path_and_query)
         };
+        apply_endpoint_custom_headers(&mut headers, &endpoint.custom_headers);
         return OutboundBuild {
             request: OutboundRequest {
                 method: inbound_method.to_string(),
                 base_url: endpoint.base_url.clone(),
+                proxy_url: endpoint.proxy_url.clone(),
                 resolve_ip: endpoint.resolve_ip.clone(),
                 path_and_query,
                 headers,
@@ -729,10 +731,12 @@ pub(crate) fn build_outbound_with_history_and_json(
         }
     };
 
+    apply_endpoint_custom_headers(&mut headers, &endpoint.custom_headers);
     OutboundBuild {
         request: OutboundRequest {
             method: inbound_method.to_string(),
             base_url: endpoint.base_url.clone(),
+            proxy_url: endpoint.proxy_url.clone(),
             resolve_ip: endpoint.resolve_ip.clone(),
             path_and_query: path,
             headers,
@@ -939,6 +943,24 @@ fn rewrite_passthrough_model(
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
     headers.push((name.to_string(), value.to_string()));
+}
+
+fn apply_endpoint_custom_headers(
+    headers: &mut Vec<(String, String)>,
+    custom_headers: &std::collections::BTreeMap<String, String>,
+) {
+    for (name, value) in custom_headers {
+        let key = name.trim();
+        let val = value.trim();
+        if key.is_empty()
+            || key.chars().any(char::is_control)
+            || val.chars().any(char::is_control)
+            || sumpter_core::config::is_forbidden_custom_header(key)
+        {
+            continue;
+        }
+        set_header(headers, key, val);
+    }
 }
 
 fn set_default_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
@@ -1531,6 +1553,8 @@ mod tests {
             model_group_rank: 0,
             scheduling_strategy: sumpter_core::ModelGroupSchedulingStrategy::Priority,
             base_url: "https://up.example.com".into(),
+            proxy_url: String::new(),
+            custom_headers: Default::default(),
             resolve_ip: String::new(),
             configured_protocol: match protocol {
                 ProviderProtocol::Anthropic => EndpointProtocolMode::Anthropic,
@@ -3193,5 +3217,56 @@ mod tests {
         );
         let forwarded_only: Value = serde_json::from_slice(&build_only.request.body).unwrap();
         assert!(forwarded_only.get("output_config").is_none());
+    }
+
+    #[test]
+    fn endpoint_proxy_url_and_custom_headers_propagate_safely() {
+        let mut ep = endpoint(
+            ProviderProtocol::Anthropic,
+            ContextMode::Standard,
+            ThinkingMode::Passthrough,
+        );
+        ep.proxy_url = "socks5h://127.0.0.1:1080".into();
+        ep.custom_headers
+            .insert("X-Org-Id".into(), "team-42".into());
+        ep.custom_headers
+            .insert("Host".into(), "hijack.invalid".into());
+        ep.custom_headers
+            .insert("X-Bad".into(), "line\nbreak".into());
+
+        let build = build_outbound(
+            &ep,
+            &request("claude-sonnet-4-6"),
+            &[("x-org-id".into(), "stale".into())],
+            "POST",
+            "/v1/messages",
+            "k",
+            RequestPurpose::Standard,
+            None,
+            None,
+        );
+        assert_eq!(build.request.proxy_url, "socks5h://127.0.0.1:1080");
+        let org_headers: Vec<&str> = build
+            .request
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("x-org-id"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(org_headers, vec!["team-42"]);
+        assert!(
+            !build
+                .request
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("host"))
+        );
+        assert!(
+            !build
+                .request
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-bad"))
+        );
     }
 }

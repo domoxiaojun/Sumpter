@@ -216,7 +216,9 @@ pub fn endpoint_fingerprint(endpoint: &Endpoint) -> String {
     let input = serde_json::json!([
         endpoint.id,
         endpoint.base_url,
+        endpoint.proxy_url,
         endpoint.resolve_ip,
+        endpoint.custom_headers,
         endpoint.protocol,
         endpoint.enabled,
         endpoint.api_key,
@@ -1336,10 +1338,16 @@ async fn fetch_inner(
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .tcp_nodelay(true)
-        .no_proxy()
         .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3));
+    if !endpoint.proxy_url.trim().is_empty() {
+        let proxy = reqwest::Proxy::all(endpoint.proxy_url.trim())
+            .map_err(|_| "proxyURL 无效".to_string())?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
     if !endpoint.resolve_ip.trim().is_empty() {
         let ip = endpoint
             .resolve_ip
@@ -1388,6 +1396,7 @@ async fn fetch_inner(
                 for (header, value) in &auth {
                     request = request.header(*header, value.as_str());
                 }
+                request = apply_catalog_custom_headers(request, &endpoint.custom_headers);
                 request = request.timeout(remaining.min(Duration::from_secs(3)));
                 match send_catalog_request(&client, request, &cache_scope).await {
                     Ok(response) if response.status() == StatusCode::OK => {
@@ -1409,6 +1418,7 @@ async fn fetch_inner(
                                         &client,
                                         &url,
                                         &auth,
+                                        &endpoint.custom_headers,
                                         probe,
                                         &cache_scope,
                                         probe_deadline,
@@ -1567,11 +1577,31 @@ pub fn model_catalog_paths_for_protocol(
 
 // Page tokens are opaque values, never URLs. Keep the same endpoint, headers,
 // deadline and response/item bounds for every page; never return a partial list.
+fn apply_catalog_custom_headers(
+    mut request: reqwest::RequestBuilder,
+    custom_headers: &std::collections::BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (name, value) in custom_headers {
+        let key = name.trim();
+        let val = value.trim();
+        if key.is_empty()
+            || key.chars().any(char::is_control)
+            || val.chars().any(char::is_control)
+            || sumpter_core::config::is_forbidden_custom_header(key)
+        {
+            continue;
+        }
+        request = request.header(key, val);
+    }
+    request
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_catalog_pages(
     client: &reqwest::Client,
     url: &reqwest::Url,
     auth: &[(&'static str, String)],
+    custom_headers: &std::collections::BTreeMap<String, String>,
     probe: &crate::request_build::ModelCatalogProbe,
     cache_scope: &str,
     deadline: Instant,
@@ -1614,6 +1644,7 @@ async fn read_catalog_pages(
         for (name, value) in auth {
             request = request.header(*name, value);
         }
+        request = apply_catalog_custom_headers(request, custom_headers);
         let response = send_catalog_request(client, request, cache_scope)
             .await
             .map_err(|_| "Gemini 模型目录分页请求失败".to_string())?;

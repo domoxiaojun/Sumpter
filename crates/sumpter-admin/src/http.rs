@@ -183,6 +183,10 @@ pub fn validate_config(config: &AppConfig) -> Result<(), String> {
                 endpoint.id
             ));
         }
+        sumpter_core::config::validate_proxy_url(&endpoint.proxy_url)
+            .map_err(|err| format!("Endpoint {} 的 {err}", endpoint.id))?;
+        sumpter_core::config::validate_custom_headers(&endpoint.custom_headers)
+            .map_err(|err| format!("Endpoint {} 的 {err}", endpoint.id))?;
         let mut mapping_patterns = HashSet::new();
         for mapping in &endpoint.mappings {
             let pattern = mapping.client_pattern.trim();

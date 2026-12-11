@@ -55,7 +55,7 @@ fn main() -> ExitCode {
     let (config, migration_notice) = match dir.load_config_with_notice() {
         Ok(loaded) => {
             let original = loaded.config;
-            if let Err(error) = original.validate_resolve_ips() {
+            if let Err(error) = original.validate_endpoint_network_settings() {
                 eprintln!("config.json 校验失败: {error}");
                 return ExitCode::FAILURE;
             }

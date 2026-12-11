@@ -975,6 +975,10 @@ pub struct PlannedEndpoint {
     pub model_group_rank: usize,
     pub scheduling_strategy: ModelGroupSchedulingStrategy,
     pub base_url: String,
+    /// 可选每入口出站代理 URL。
+    pub proxy_url: String,
+    /// 可选每入口自定义出站请求头。
+    pub custom_headers: std::collections::BTreeMap<String, String>,
     /// 非空时连接到该固定 IP，URL/Host/TLS SNI 仍使用 base_url 域名。
     pub resolve_ip: String,
     /// 配置中声明的四态入口模式。
@@ -1553,6 +1557,8 @@ impl RoutePlanner {
                     model_group_rank: scoped.group_rank,
                     scheduling_strategy: scoped.scheduling_strategy,
                     base_url: endpoint.base_url.clone(),
+                    proxy_url: endpoint.proxy_url.clone(),
+                    custom_headers: endpoint.custom_headers.clone(),
                     resolve_ip: endpoint.resolve_ip.clone(),
                     configured_protocol,
                     source_format,

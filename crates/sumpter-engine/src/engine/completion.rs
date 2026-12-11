@@ -787,6 +787,8 @@ mod tests {
                 model_group_rank: 0,
                 scheduling_strategy: sumpter_core::ModelGroupSchedulingStrategy::Priority,
                 base_url: "https://upstream.invalid".into(),
+                proxy_url: String::new(),
+                custom_headers: Default::default(),
                 resolve_ip: String::new(),
                 configured_protocol: EndpointProtocolMode::Anthropic,
                 source_format: ProviderProtocol::Anthropic,

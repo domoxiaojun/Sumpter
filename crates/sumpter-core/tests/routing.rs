@@ -49,6 +49,8 @@ fn endpoint(id: &str, mappings: Vec<ModelMapping>) -> Endpoint {
     Endpoint {
         api_key: "sk-test".into(),
         base_url: format!("https://{id}.example.com"),
+        proxy_url: String::new(),
+        custom_headers: Default::default(),
         resolve_ip: String::new(),
         capabilities: vec![],
         catalog: None,

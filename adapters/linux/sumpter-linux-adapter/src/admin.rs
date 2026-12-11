@@ -1283,6 +1283,8 @@ mod tests {
         config.endpoints.push(Endpoint {
             api_key: SYNTHETIC_KEY.into(),
             base_url: "https://api.example.com".into(),
+            proxy_url: String::new(),
+            custom_headers: Default::default(),
             resolve_ip: String::new(),
             capabilities: vec![],
             catalog: None,

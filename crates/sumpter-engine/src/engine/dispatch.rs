@@ -2641,6 +2641,8 @@ mod random_sticky_tests {
             model_group_rank: 0,
             scheduling_strategy: strategy,
             base_url: "https://example.invalid".into(),
+            proxy_url: String::new(),
+            custom_headers: Default::default(),
             resolve_ip: String::new(),
             configured_protocol: EndpointProtocolMode::OpenAI,
             source_format: ProviderProtocol::OpenAI,

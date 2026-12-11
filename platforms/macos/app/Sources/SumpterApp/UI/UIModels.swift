@@ -7,6 +7,8 @@ struct EndpointDisplayRow: Identifiable, Hashable {
     let name: String
     let baseURL: String
     let resolveIP: String
+    let proxyURL: String
+    let customHeaders: [String: String]
     let capabilities: [String]
     let protocolName: String
     let enabled: Bool
@@ -23,6 +25,8 @@ struct EndpointDisplayRow: Identifiable, Hashable {
         name = endpoint.name
         baseURL = endpoint.baseURL.absoluteString
         resolveIP = endpoint.resolveIP
+        proxyURL = endpoint.proxyURL
+        customHeaders = endpoint.customHeaders
         capabilities = endpoint.capabilities
         protocolName = endpoint.protocolMode.rawValue
         enabled = endpoint.enabled
@@ -42,6 +46,15 @@ struct EndpointDisplayRow: Identifiable, Hashable {
     var stickyGroupText: String { stickyGroup ?? "入口 ID（独立组）" }
     var keepAliveText: String { keepAlive ? "启用" : "关闭" }
     var resolveIPText: String { resolveIP.isEmpty ? "系统 DNS" : resolveIP }
+    var proxyURLText: String {
+        proxyURL.isEmpty ? "直连" : Endpoint.maskedProxyURL(proxyURL)
+    }
+    var customHeadersText: String {
+        customHeaders.isEmpty ? "无" : "已配置 \(customHeaders.count) 项"
+    }
+    var customHeadersEditorText: String {
+        Endpoint.formatCustomHeadersText(customHeaders)
+    }
     var livePassthrough: Bool { capabilities.contains("live") }
     var userAgentText: String { userAgent.summary }
     var protocolDisplayName: String {

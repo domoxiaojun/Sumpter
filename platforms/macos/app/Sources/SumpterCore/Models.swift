@@ -106,6 +106,18 @@ public enum UserAgentValidationError: Error, LocalizedError {
     }
 }
 
+public enum EndpointNetworkValidationError: Error, LocalizedError, Sendable {
+    case invalidProxyURL(String)
+    case invalidCustomHeaders(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidProxyURL(let message), .invalidCustomHeaders(let message):
+            return message
+        }
+    }
+}
+
 public struct UserAgentSettings: Codable, Equatable, Sendable, Hashable {
     public var anthropic: UserAgentRule
     public var openai: UserAgentRule
@@ -707,6 +719,10 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
     public var baseURL: URL
     /// Optional fixed upstream address; URL hostname remains the Host/TLS SNI name.
     public var resolveIP: String
+    /// Optional per-endpoint outbound proxy URL (`http`, `https`, `socks5`, `socks5h`).
+    public var proxyURL: String
+    /// Optional per-endpoint custom upstream HTTP request headers.
+    public var customHeaders: [String: String]
     /// Provider-level native passthrough capabilities, independent of model mappings.
     public var capabilities: [String]
     public var protocolMode: EndpointProtocolMode
@@ -729,6 +745,8 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
         case name
         case baseURL
         case resolveIP
+        case proxyURL
+        case customHeaders
         case capabilities
         case protocolMode = "protocol"
         case userAgent
@@ -755,12 +773,16 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
         stickyGroup: String? = nil,
         catalog: ModelCatalog = ModelCatalog(),
         mappings: [ModelMapping] = [],
-        keepAlive: Bool = true
+        keepAlive: Bool = true,
+        proxyURL: String = "",
+        customHeaders: [String: String] = [:]
     ) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.resolveIP = resolveIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.proxyURL = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.customHeaders = Self.sanitizedCustomHeaders(customHeaders)
         self.capabilities = capabilities
         self.protocolMode = protocolMode
         self.userAgent = userAgent
@@ -787,6 +809,25 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
                 debugDescription: "resolveIP must be a valid IPv4 or IPv6 address"
             )
         }
+        proxyURL = (try keyed.decodeIfPresent(String.self, forKey: .proxyURL) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let message = Self.proxyURLValidationError(proxyURL) {
+            throw DecodingError.dataCorruptedError(
+                forKey: .proxyURL,
+                in: keyed,
+                debugDescription: message
+            )
+        }
+        let rawCustomHeaders = try keyed.decodeIfPresent([String: String].self, forKey: .customHeaders) ?? [:]
+        do {
+            customHeaders = try Self.validatedCustomHeaders(rawCustomHeaders)
+        } catch {
+            throw DecodingError.dataCorruptedError(
+                forKey: .customHeaders,
+                in: keyed,
+                debugDescription: error.localizedDescription
+            )
+        }
         capabilities = try keyed.decodeIfPresent([String].self, forKey: .capabilities) ?? []
         protocolMode = try keyed.decodeIfPresent(EndpointProtocolMode.self, forKey: .protocolMode) ?? .auto
         userAgent = try keyed.decodeIfPresent(UserAgentSettings.self, forKey: .userAgent) ?? UserAgentSettings()
@@ -809,12 +850,40 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
                 )
             )
         }
+        let cleanProxyURL = proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let message = Self.proxyURLValidationError(cleanProxyURL) {
+            throw EncodingError.invalidValue(
+                proxyURL,
+                EncodingError.Context(
+                    codingPath: encoder.codingPath,
+                    debugDescription: message
+                )
+            )
+        }
+        let validatedHeaders: [String: String]
+        do {
+            validatedHeaders = try Self.validatedCustomHeaders(customHeaders)
+        } catch {
+            throw EncodingError.invalidValue(
+                customHeaders,
+                EncodingError.Context(
+                    codingPath: encoder.codingPath,
+                    debugDescription: error.localizedDescription
+                )
+            )
+        }
         var keyed = encoder.container(keyedBy: CodingKeys.self)
         try keyed.encode(id, forKey: .id)
         try keyed.encode(name, forKey: .name)
         try keyed.encode(baseURL, forKey: .baseURL)
         if !resolveIP.isEmpty {
             try keyed.encode(resolveIP, forKey: .resolveIP)
+        }
+        if !cleanProxyURL.isEmpty {
+            try keyed.encode(cleanProxyURL, forKey: .proxyURL)
+        }
+        if !validatedHeaders.isEmpty {
+            try keyed.encode(validatedHeaders, forKey: .customHeaders)
         }
         if !capabilities.isEmpty {
             try keyed.encode(capabilities, forKey: .capabilities)
@@ -879,6 +948,211 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
             return nil
         }
         return trimmed
+    }
+
+    private static let forbiddenCustomHeaderNames: Set<String> = [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+        "proxy-connection",
+        "proxy-authorization"
+    ]
+
+    public static func isForbiddenCustomHeader(_ name: String) -> Bool {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return forbiddenCustomHeaderNames.contains(normalized)
+    }
+
+    public static func isValidHeaderName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        guard !bytes.isEmpty, bytes.count <= 128 else { return false }
+        return bytes.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) ||
+            (byte >= 0x41 && byte <= 0x5A) ||
+            (byte >= 0x61 && byte <= 0x7A) ||
+            byte == 0x21 || byte == 0x23 || byte == 0x24 || byte == 0x25 || byte == 0x26 ||
+            byte == 0x27 || byte == 0x2A || byte == 0x2B || byte == 0x2D || byte == 0x2E ||
+            byte == 0x5E || byte == 0x5F || byte == 0x60 || byte == 0x7C || byte == 0x7E
+        }
+    }
+
+    public static func proxyURLValidationError(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        guard value.utf8.count <= 2048 else {
+            return "出站代理 URL 长度不能超过 2048 字节"
+        }
+        guard !value.unicodeScalars.contains(where: {
+            $0.value < 0x20 || $0.value == 0x7f || CharacterSet.whitespacesAndNewlines.contains($0)
+        }) else {
+            return "出站代理 URL 不能包含空白或控制字符"
+        }
+        guard let schemeRange = value.range(of: "://") else {
+            return "出站代理 URL 必须包含协议头（http、https、socks5 或 socks5h）"
+        }
+        let scheme = value[..<schemeRange.lowerBound].lowercased()
+        guard ["http", "https", "socks5", "socks5h"].contains(scheme) else {
+            return "出站代理协议仅支持 http、https、socks5 或 socks5h"
+        }
+        let afterScheme = value[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        guard !authority.isEmpty else {
+            return "出站代理 URL 必须包含有效主机名"
+        }
+        let hostPort: Substring
+        if let atIndex = authority.lastIndex(of: "@") {
+            hostPort = authority[authority.index(after: atIndex)...]
+        } else {
+            hostPort = authority
+        }
+        guard !hostPort.isEmpty else {
+            return "出站代理 URL 必须包含有效主机名"
+        }
+        if hostPort.hasPrefix("[") {
+            guard let closeBracket = hostPort.firstIndex(of: "]") else {
+                return "出站代理 IPv6 主机缺少右括号"
+            }
+            let ipv6Text = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closeBracket])
+            guard !ipv6Text.isEmpty, IPv6Address(ipv6Text) != nil else {
+                return "出站代理 IPv6 主机无效"
+            }
+            let rest = hostPort[hostPort.index(after: closeBracket)...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":"),
+                      let port = parseValidPort(String(rest.dropFirst())) else {
+                    return "出站代理端口必须是 1 到 65535 的整数"
+                }
+                _ = port
+            }
+        } else if let colonIndex = hostPort.firstIndex(of: ":") {
+            let host = hostPort[..<colonIndex]
+            let portPart = hostPort[hostPort.index(after: colonIndex)...]
+            guard !host.isEmpty else {
+                return "出站代理 URL 必须包含有效主机名"
+            }
+            guard !portPart.contains(":"),
+                  let port = parseValidPort(String(portPart)) else {
+                return "出站代理端口必须是 1 到 65535 的整数"
+            }
+            _ = port
+        }
+        guard URLComponents(string: value) != nil else {
+            return "出站代理 URL 格式无效"
+        }
+        return nil
+    }
+
+    public static func isValidProxyURL(_ raw: String) -> Bool {
+        proxyURLValidationError(raw) == nil
+    }
+
+    public static func maskedProxyURL(_ raw: String) -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty,
+              let schemeRange = value.range(of: "://") else {
+            return value
+        }
+        let afterScheme = value[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        guard let atIndex = authority.lastIndex(of: "@") else {
+            return value
+        }
+        let hostAndRest = value[atIndex...]
+        return String(value[..<schemeRange.upperBound]) + "***" + String(hostAndRest)
+    }
+
+    public static func sanitizedCustomHeaders(_ headers: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for (rawKey, rawValue) in headers {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            result[key] = value
+        }
+        return result
+    }
+
+    public static func validatedCustomHeaders(_ headers: [String: String]) throws -> [String: String] {
+        var cleaned: [String: String] = [:]
+        var seenLowerKeys: Set<String> = []
+        for (rawKey, rawValue) in headers {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidHeaderName(key) else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头名称无效: \(key)")
+            }
+            guard !isForbiddenCustomHeader(key) else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders("禁止覆写系统保留请求头: \(key)")
+            }
+            let lower = key.lowercased()
+            guard seenLowerKeys.insert(lower).inserted else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头名称重复: \(key)")
+            }
+            guard value.utf8.count <= 8192 else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头 \(key) 的值长度不能超过 8192 字节")
+            }
+            guard !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头 \(key) 的值不能包含控制字符")
+            }
+            cleaned[key] = value
+        }
+        guard cleaned.count <= 64 else {
+            throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头数量不能超过 64 项")
+        }
+        return cleaned
+    }
+
+    public static func parseCustomHeadersText(_ raw: String) throws -> [String: String] {
+        var headers: [String: String] = [:]
+        var seenLowerKeys: Set<String> = []
+        let lines = raw.components(separatedBy: .newlines)
+        for (index, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let colonIndex = trimmed.firstIndex(of: ":") else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders(
+                    "自定义请求头第 \(index + 1) 行格式无效，请使用“Header-Name: value”"
+                )
+            }
+            let key = trimmed[..<colonIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = trimmed[trimmed.index(after: colonIndex)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders(
+                    "自定义请求头第 \(index + 1) 行名称不能为空"
+                )
+            }
+            guard seenLowerKeys.insert(key.lowercased()).inserted else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders(
+                    "自定义请求头名称重复: \(key)"
+                )
+            }
+            headers[key] = value
+        }
+        return try validatedCustomHeaders(headers)
+    }
+
+    public static func formatCustomHeadersText(_ headers: [String: String]) -> String {
+        headers
+            .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: "\n")
+    }
+
+    private static func parseValidPort(_ text: String) -> Int? {
+        guard !text.isEmpty, text.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) else {
+            return nil
+        }
+        guard let port = Int(text), (1...65535).contains(port) else {
+            return nil
+        }
+        return port
     }
 }
 
