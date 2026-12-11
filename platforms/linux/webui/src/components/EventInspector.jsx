@@ -188,6 +188,7 @@ function RequestChain({ event, chain, onSelect, truncated }) {
 
 export function EventInspector({
   event,
+  liveStream = null,
   chain = [],
   chainTruncated = false,
   requestSummary,
@@ -201,6 +202,8 @@ export function EventInspector({
   const notify = event.kind === 'notify';
   const cache = eventCacheRead(event);
   const usage = eventUsage(event);
+  const trace = eventStreamTrace(event);
+  const speed = eventOutputSpeed(event, liveStream);
   const cacheRatio = eventCacheTokenRatio(event);
   const metadata = event.codexMetadata || {};
   const fields = (pairs) => (
@@ -236,14 +239,20 @@ export function EventInspector({
       );
     }
     if (key === 'usage') {
+      const liveOutputTokens = eventIsInFlight(event) && usage?.outputTokens == null && Number(liveStream?.outputTokens) > 0
+        ? `${liveStream.isEstimated ? '≈ ' : ''}${liveStream.outputTokens}`
+        : undefined;
       return fields([
         ['缓存读状态', eventCacheStatusLabel(event)],
         ['缓存证据', eventCacheReason(event)],
         ['缓存读计数', ({ confirmed: '已确认', provisional: '暂定，可能增加', unknown: '未知' })[cache.finality] || '未知'],
         ['缓存读占比', cacheRatio == null ? '—' : `${(cacheRatio * 100).toFixed(1)}%`],
         ['输入 token', usage?.inputTokens],
-        ['输出 token', usage?.outputTokens],
-        ['输出速度', eventOutputSpeed(event)?.text ?? '—'],
+        ['输出 token', usage?.outputTokens ?? liveOutputTokens],
+        ['输出速度', speed ? <span title={speed.help}>{speed.text}</span> : '—'],
+        ...(speed?.help ? [['速度说明', speed.help]] : []),
+        ['有效输出窗口', trace?.outputSpanMS != null ? formatDuration(trace.outputSpanMS) : '—'],
+        ...(Number(trace?.serverToolPauseMS) > 0 ? [['服务端工具暂停', formatDuration(trace.serverToolPauseMS)]] : []),
         ['缓存读 token', usage?.cacheReadInputTokens],
         ['缓存写 token', usage?.cacheCreationInputTokens],
         ['推理 token（输出子集）', usage?.reasoningTokens],

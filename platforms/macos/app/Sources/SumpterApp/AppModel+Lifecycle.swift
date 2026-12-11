@@ -53,6 +53,7 @@ extension AppModel {
         // mid-stream, that row can otherwise keep counting forever even though
         // the new daemon has already normalized it on startup.
         runtimePage = nil
+        liveTelemetry = .empty
         runtimeChangeSeq = 0
         runtimeEventDetails.removeAll()
         runHistoryRequestGeneration &+= 1
@@ -148,6 +149,7 @@ extension AppModel {
         clearRuntimeV2Snapshot()
         runtimeHistoryError = nil
         runtimeV2Error = nil
+        liveTelemetry = .empty
         runtimeExportEstimateError = nil
         isProxyRunning = false
         engineGeneration = nil
@@ -177,6 +179,9 @@ extension AppModel {
                     }
                 } catch {
                     if Task.isCancelled { return }
+                }
+                if let model = self {
+                    model.liveTelemetry = .empty
                 }
                 try? await Task.sleep(nanoseconds: retryNanoseconds)
                 retryNanoseconds = min(retryNanoseconds * 2, 15_000_000_000)
@@ -243,6 +248,9 @@ extension AppModel {
             }
         }
         guard changed else { return }
+        for item in incoming where item.phase != .inFlight {
+            liveTelemetry = liveTelemetry.removing(requestID: item.requestID)
+        }
         if autoRefreshEnabled, let chain = runtimeRequestChain {
             let changes = incoming.filter { $0.requestID == chain.requestID }
             if !changes.isEmpty {
@@ -288,6 +296,9 @@ extension AppModel {
 
     func handleAdminEvent(_ event: AdminWire.Event) async {
         switch event {
+        case .liveTelemetry(let frame):
+            guard autoRefreshEnabled, runtimeDataVisible else { return }
+            liveTelemetry = frame
         case .notify(let clientKind, let title, let message, _, let kind, let category, _, _, let sessionID, let cwd):
             guard notificationsEnabled else { return }
             if clientKind == "codex" {
@@ -374,6 +385,7 @@ extension AppModel {
             presentMigrationNoticeIfNeeded(notice)
         case .statsReset:
             guard autoRefreshEnabled else { return }
+            liveTelemetry = .empty
             runtimeChangeSeq = 0
             stopRuntimeRequestChainRefresh()
             runtimeRequestChain = nil
@@ -386,7 +398,10 @@ extension AppModel {
             runtime.recentEvents = []
             await refreshStatus(loadLatestEvents: true)
         case .runtimeChange(let change):
-            if !change.event.isInFlight { runtimeFacetsDirty = true }
+            if !change.event.isInFlight {
+                runtimeFacetsDirty = true
+                liveTelemetry = liveTelemetry.removing(requestID: change.event.requestID)
+            }
             guard autoRefreshEnabled, runtimeDataVisible else { return }
             guard change.seq > 0, change.changeSeq > 0 else {
                 await refreshStatus(loadLatestEvents: true)

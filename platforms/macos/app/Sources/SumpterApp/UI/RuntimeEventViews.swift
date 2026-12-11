@@ -435,23 +435,34 @@ private struct RuntimeEventStatusSummary: View {
 
 private struct RuntimeEventUsageSummary: View {
     let event: RuntimeEvent
+    var liveStream: LiveStreamTelemetry? = nil
 
     var body: some View {
+        let liveTokens = liveStream?.outputTokens ?? 0
+        let hasLiveTokens = event.isInFlight && !event.hasObservedUsage && liveTokens > 0
         VStack(alignment: .leading, spacing: 3) {
-            if event.isInFlight && !event.hasObservedUsage {
+            if event.isInFlight && !event.hasObservedUsage && !hasLiveTokens {
                 // 进行中且上游还没报任何用量：只放一个占位，不用两行文字解释“还没有”。
                 Text("—")
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.tertiary)
             } else {
-                Text(event.usageSummaryLabel)
+                let usageText = hasLiveTokens
+                    ? "\(liveStream?.isEstimated == true ? "≈ " : "")\(RuntimeEventPresentation.tokenCountDisplay(liveTokens)) 输出"
+                    : event.usageSummaryLabel
+                Text(usageText)
                     .font(.subheadline.monospacedDigit().weight(.medium))
-                    .foregroundStyle(event.hasObservedUsage ? Color.primary : Color.secondary)
+                    .foregroundStyle((event.hasObservedUsage || hasLiveTokens) ? Color.primary : Color.secondary)
                     .lineLimit(2)
                 HStack(spacing: 6) {
-                    Text("\(event.cacheReadLabel)  \(Text(event.cacheReadHitRateLabel).font(.caption2.monospacedDigit()))")
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help("缓存读取 Token / 总输入 Token；Anthropic 总输入包含缓存读取和缓存写入。数据未确认或分母未知时显示 —。")
+                    if hasLiveTokens {
+                        Text(liveStream?.isEstimated == true ? "实时估算" : "实时用量")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("\(event.cacheReadLabel)  \(Text(event.cacheReadHitRateLabel).font(.caption2.monospacedDigit()))")
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help("缓存读取 Token / 总输入 Token；Anthropic 总输入包含缓存读取和缓存写入。数据未确认或分母未知时显示 —。")
+                    }
                     if event.isInFlight {
                         Text("暂计")
                             .padding(.horizontal, 4)
@@ -463,7 +474,11 @@ private struct RuntimeEventUsageSummary: View {
             }
         }
         .help(event.isInFlight
-            ? "仅显示上游已报告的用量，可能滞后；请求完成后以最终用量为准。"
+            ? (hasLiveTokens
+                ? (liveStream?.isEstimated == true
+                    ? "代理按已收到的流式输出启发式估算，请求完成后以最终用量为准。"
+                    : "来自上游流中报告的实时输出用量，请求完成后以最终用量为准。")
+                : "仅显示上游已报告的用量，可能滞后；请求完成后以最终用量为准。")
             : "输入、输出和缓存读取均来自上游报告；— 表示未报告，不代表 0。")
     }
 }
@@ -507,6 +522,7 @@ struct RecentEventsPanel: View {
     let events: [RuntimeEvent]
     /// 实时进行中的事件单独显示，不计入稳定历史页的 totalCount/pageSize。
     var liveEvents: [RuntimeEvent] = []
+    var liveTelemetry: LiveTelemetryFrame = .empty
     var showEventDate = true
     var hint = "客户端请求和上游尝试通过请求 ID 关联；HTTP 状态与最终结果分开显示，200 后的协议失败不会被误报为成功。"
     var detailedEvent: RuntimeEvent?
@@ -587,6 +603,7 @@ struct RecentEventsPanel: View {
                             Divider()
                             RuntimeEventInspector(
                                 event: event, chain: selectedRequestChain,
+                                liveStream: liveTelemetry.stream(for: event.requestID),
                                 expanded: $expandedEventGroups,
                                 onClose: { selectedEventID = nil }
                             )
@@ -602,6 +619,7 @@ struct RecentEventsPanel: View {
                             Divider()
                             RuntimeEventInspector(
                                 event: event, chain: selectedRequestChain,
+                                liveStream: liveTelemetry.stream(for: event.requestID),
                                 expanded: $expandedEventGroups,
                                 onClose: { selectedEventID = nil }
                             )
@@ -703,6 +721,11 @@ struct RecentEventsPanel: View {
             RuntimeLiveBreathingDot(color: palette.brand)
             Text("进行中 · \(visibleLiveEvents.count)")
                 .font(.caption.weight(.semibold))
+            if liveTelemetry.activeStreams > 0 {
+                Text(RuntimeEventPresentation.outputSpeedDisplay(liveTelemetry.totalOutputTokensPerSecond))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(palette.brand)
+            }
             Spacer(minLength: 12)
             Text("上游暂计").font(.caption).foregroundStyle(.secondary)
         }
@@ -934,6 +957,15 @@ struct RecentEventsPanel: View {
     private var eventListSummary: some View {
         SumpterWrappingLayout(horizontalSpacing: 16, verticalSpacing: 6) {
             eventCountLabel
+            if liveTelemetry.activeStreams > 0 {
+                Text("实时 \(liveTelemetry.activeStreams) 流 · \(RuntimeEventPresentation.outputSpeedDisplay(liveTelemetry.totalOutputTokensPerSecond))")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(palette.brand)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(palette.brand.opacity(0.12), in: Capsule())
+                    .help("当前活跃流近 3 秒滑窗聚合输出速度（仅内存实时统计，不入库）")
+            }
             if requestChainLoading {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
@@ -1091,13 +1123,15 @@ struct RecentEventsPanel: View {
     }
 
     @ViewBuilder private func eventSpeedBadge(_ event: RuntimeEvent) -> some View {
-        if let speed = RuntimeEventPresentation.outputSpeed(for: event) {
+        let liveStream = liveTelemetry.stream(for: event.requestID)
+        if let speed = RuntimeEventPresentation.outputSpeed(for: event, live: liveStream) {
+            let color = event.isInFlight ? palette.brand : palette.info
             Text(speed.text)
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.info)
+                .foregroundStyle(color)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(palette.info.opacity(0.12), in: Capsule())
+                .background(color.opacity(event.isInFlight ? 0.14 : 0.12), in: Capsule())
                 .fixedSize(horizontal: true, vertical: false)
                 .help(speed.help)
         } else if event.kind == "client" && !event.isInFlight {
@@ -1174,7 +1208,7 @@ struct RecentEventsPanel: View {
             if event.kind == "notify" {
                 Text("—").foregroundStyle(.secondary)
             } else {
-                RuntimeEventUsageSummary(event: event)
+                RuntimeEventUsageSummary(event: event, liveStream: liveTelemetry.stream(for: event.requestID))
             }
         }
         .frame(maxWidth: .infinity, minHeight: eventRowHeight - 6, alignment: .leading)
@@ -1323,7 +1357,7 @@ struct RecentEventsPanel: View {
                 }
             }
             if event.kind != "notify" {
-                RuntimeEventUsageSummary(event: event)
+                RuntimeEventUsageSummary(event: event, liveStream: liveTelemetry.stream(for: event.requestID))
             }
             let friendly = RuntimeEventDisplay.friendlyMessage(event)
             if !friendly.isEmpty {

@@ -1667,97 +1667,121 @@ async fn events(
 ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = engine.subscribe();
     let initial_migration_notice = engine.migration_notice();
+    let mut live_tick = tokio::time::interval(std::time::Duration::from_millis(400));
+    live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let stream = futures_util::stream::unfold(
-        (initial_migration_notice, rx),
-        move |(mut initial_migration_notice, mut rx)| {
+        (initial_migration_notice, rx, live_tick, false),
+        move |(mut initial_migration_notice, mut rx, mut live_tick, mut had_active_streams)| {
             let engine = engine.clone();
             async move {
                 if let Some(notice) = initial_migration_notice.take() {
                     let event = SseEvent::default()
                         .event("migration_notice")
                         .data(serde_json::to_string(&notice).unwrap_or_else(|_| "null".into()));
-                    return Some((Ok::<_, Infallible>(event), (initial_migration_notice, rx)));
+                    return Some((
+                        Ok::<_, Infallible>(event),
+                        (initial_migration_notice, rx, live_tick, had_active_streams),
+                    ));
                 }
                 loop {
-                    match rx.recv().await {
-                        Ok(notice) => {
-                            let (name, data) = match notice {
-                                EngineNotice::Event(_) => continue,
-                                EngineNotice::RuntimeChange {
-                                    seq,
-                                    change_seq,
-                                    event,
-                                } => (
-                                    "runtime-change",
-                                    json!({"seq": seq, "changeSeq": change_seq, "event": event}),
-                                ),
-                                EngineNotice::PlatformNotice(PlatformNotice::Notify {
-                                    hook_event,
-                                    client_kind,
-                                    title,
-                                    message,
-                                    sound,
-                                    category,
-                                    priority,
-                                    action_id,
-                                    session_id,
-                                    cwd,
-                                    ..
-                                }) => (
-                                    "notify",
-                                    json!({
-                                        "clientKind": client_kind.as_str(),
-                                        "title": title,
-                                        "message": message,
-                                        "sound": sound,
-                                        "type": "notification",
-                                        "hookEvent": hook_event,
-                                        "category": category,
-                                        "priority": priority,
-                                        "actionID": action_id,
-                                        "sessionId": session_id,
-                                        "cwd": cwd,
-                                    }),
-                                ),
-                                EngineNotice::PlatformNotice(PlatformNotice::Migration(_)) => {
-                                    continue;
-                                }
-                                EngineNotice::ConfigReloaded { generation } => {
-                                    ("config_reloaded", json!({"generation": generation}))
-                                }
-                                EngineNotice::StatsReset => (
-                                    "stats-reset",
-                                    json!({"resetGeneration": engine.runtime_summary_value()["resetGeneration"]}),
-                                ),
-                                EngineNotice::ProxyState { .. } => continue,
-                                EngineNotice::ModelCatalogUpdated {
-                                    endpoint_id,
-                                    model_count,
-                                    generation,
-                                } => (
-                                    "model-catalog-updated",
-                                    json!({
-                                        "endpointID": endpoint_id,
-                                        "modelCount": model_count,
-                                        "generation": generation,
-                                    }),
-                                ),
-                                EngineNotice::ModelMetadataUpdated { catalog, revision } => (
-                                    "model-metadata-updated",
-                                    json!({"catalog": catalog, "revision": revision}),
-                                ),
-                            };
-                            let event = admin_sse_event(name, data);
+                    tokio::select! {
+                        biased;
+                        result = rx.recv() => match result {
+                            Ok(notice) => {
+                                let (name, data) = match notice {
+                                    EngineNotice::Event(_) => continue,
+                                    EngineNotice::RuntimeChange {
+                                        seq,
+                                        change_seq,
+                                        event,
+                                    } => (
+                                        "runtime-change",
+                                        json!({"seq": seq, "changeSeq": change_seq, "event": event}),
+                                    ),
+                                    EngineNotice::PlatformNotice(PlatformNotice::Notify {
+                                        hook_event,
+                                        client_kind,
+                                        title,
+                                        message,
+                                        sound,
+                                        category,
+                                        priority,
+                                        action_id,
+                                        session_id,
+                                        cwd,
+                                        ..
+                                    }) => (
+                                        "notify",
+                                        json!({
+                                            "clientKind": client_kind.as_str(),
+                                            "title": title,
+                                            "message": message,
+                                            "sound": sound,
+                                            "type": "notification",
+                                            "hookEvent": hook_event,
+                                            "category": category,
+                                            "priority": priority,
+                                            "actionID": action_id,
+                                            "sessionId": session_id,
+                                            "cwd": cwd,
+                                        }),
+                                    ),
+                                    EngineNotice::PlatformNotice(PlatformNotice::Migration(_)) => {
+                                        continue;
+                                    }
+                                    EngineNotice::ConfigReloaded { generation } => {
+                                        ("config_reloaded", json!({"generation": generation}))
+                                    }
+                                    EngineNotice::StatsReset => (
+                                        "stats-reset",
+                                        json!({"resetGeneration": engine.runtime_summary_value()["resetGeneration"]}),
+                                    ),
+                                    EngineNotice::ProxyState { .. } => continue,
+                                    EngineNotice::ModelCatalogUpdated {
+                                        endpoint_id,
+                                        model_count,
+                                        generation,
+                                    } => (
+                                        "model-catalog-updated",
+                                        json!({
+                                            "endpointID": endpoint_id,
+                                            "modelCount": model_count,
+                                            "generation": generation,
+                                        }),
+                                    ),
+                                    EngineNotice::ModelMetadataUpdated { catalog, revision } => (
+                                        "model-metadata-updated",
+                                        json!({"catalog": catalog, "revision": revision}),
+                                    ),
+                                };
+                                let event = admin_sse_event(name, data);
+                                return Some((
+                                    Ok::<_, Infallible>(event),
+                                    (initial_migration_notice, rx, live_tick, had_active_streams),
+                                ));
+                            }
+                            // A lagged receiver has an unknown gap. Close the SSE
+                            // stream so the client reconnect path can use
+                            // afterChangeSeq and perform an explicit cursor check.
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return None,
+                            Err(_) => return None,
+                        },
+                        _ = live_tick.tick() => {
+                            let snapshot = engine.live_telemetry_snapshot();
+                            let has_active = !snapshot.streams.is_empty();
+                            if !has_active && !had_active_streams {
+                                continue;
+                            }
+                            had_active_streams = has_active;
+                            let event = admin_sse_event(
+                                "live-telemetry",
+                                serde_json::to_value(&snapshot).unwrap_or(Value::Null),
+                            );
                             return Some((
                                 Ok::<_, Infallible>(event),
-                                (initial_migration_notice, rx),
+                                (initial_migration_notice, rx, live_tick, had_active_streams),
                             ));
                         }
-                        // A lagged receiver has an unknown gap. Close the SSE
-                        // stream so the client reconnect path can use
-                        // afterChangeSeq and perform an explicit cursor check.
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return None,
-                        Err(_) => return None,
                     }
                 }
             }

@@ -195,6 +195,7 @@ struct EventProjection {
     upstream_duration_ms: Option<i64>,
     upstream_ttfb_ms: Option<i64>,
     output_span_ms: Option<i64>,
+    output_speed_tokens: Option<i64>,
     failover: i64,
     stream_terminal: Option<String>,
     codex_metadata_present: i64,
@@ -255,6 +256,15 @@ impl EventProjection {
             }
             Some(_) => "partial",
         };
+        let reasoning_output_observed = event
+            .stream_trace
+            .as_ref()
+            .and_then(|trace| trace.reasoning_output_observed);
+        let output_speed_tokens = crate::runtime_query::projected_output_speed_tokens(
+            output_tokens,
+            reasoning_tokens,
+            reasoning_output_observed,
+        );
         let (project_id, project_name, project_source, workspace_paths_json) =
             event_project_projection(event);
         let is_codex_event = event.kind == KIND_CLIENT
@@ -314,6 +324,7 @@ impl EventProjection {
                 .stream_trace
                 .as_ref()
                 .and_then(|trace| trace.output_span_ms),
+            output_speed_tokens,
             failover: i64::from(event.failover),
             stream_terminal: event
                 .stream_trace

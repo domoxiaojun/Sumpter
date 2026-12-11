@@ -1047,4 +1047,34 @@ final class RuntimeEventPresentationTests: XCTestCase {
         )
         XCTAssertEqual(current.outputTokensPerSecond, 12.5)
     }
+
+    func testOutputSpeedUpstreamFallbackZeroRejectionAndLiveStages() throws {
+        let upstreamFallbackJSON = #"{"id":"up","timestamp":0,"kind":"client","statusCode":200,"outcome":"succeeded","durationMS":16000,"upstreamDurationMS":4000,"failover":false,"streamTrace":{"usage":{"outputTokens":400}}}"#
+        var upstreamFallback = try JSONDecoder().decode(RuntimeEvent.self, from: Data(upstreamFallbackJSON.utf8))
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: upstreamFallback)?.text, "上游平均 100.0 tok/s")
+
+        upstreamFallback.streamTrace?.usage?.outputTokens = 0
+        XCTAssertNil(RuntimeEventPresentation.outputSpeed(for: upstreamFallback))
+
+        let observedJSON = #"{"id":"obs","timestamp":0,"kind":"client","statusCode":200,"outcome":"succeeded","durationMS":5000,"failover":false,"outputTokensPerSecond":65.0,"streamTrace":{"outputSpanMS":2000,"serverToolPauseMS":1500,"reasoningOutputObserved":false,"usage":{"outputTokens":200,"reasoningTokens":70}}}"#
+        let observed = try JSONDecoder().decode(RuntimeEvent.self, from: Data(observedJSON.utf8))
+        let observedPresentation = try XCTUnwrap(RuntimeEventPresentation.outputSpeed(for: observed))
+        XCTAssertEqual(observedPresentation.text, "65.0 tok/s")
+        XCTAssertTrue(observedPresentation.help.contains("服务端工具等待"))
+        XCTAssertTrue(observedPresentation.help.contains("未流式输出的思考 Token"))
+
+        let telemetryJSON = #"{"activeStreams":1,"totalOutputTokensPerSecond":64.2,"streams":[{"requestID":"req-live","stage":"streaming","outputTokensPerSecond":64.2,"cumulativeTokensPerSecond":50.0,"outputTokens":80,"isEstimated":true}]}"#
+        let frame = try JSONDecoder().decode(LiveTelemetryFrame.self, from: Data(telemetryJSON.utf8))
+        XCTAssertEqual(frame.activeStreams, 1)
+        XCTAssertEqual(frame.totalOutputTokensPerSecond, 64.2)
+
+        let inFlightJSON = #"{"id":"live","requestID":"req-live","timestamp":0,"kind":"client","phase":"inFlight","statusCode":0,"durationMS":0,"failover":false}"#
+        let inFlight = try JSONDecoder().decode(RuntimeEvent.self, from: Data(inFlightJSON.utf8))
+        XCTAssertNil(RuntimeEventPresentation.outputSpeed(for: inFlight, live: nil))
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: inFlight, live: LiveStreamTelemetry(requestID: "req-live", stage: "waiting_first_output"))?.text, "等待首字…")
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: inFlight, live: LiveStreamTelemetry(requestID: "req-live", stage: "server_tool"))?.text, "工具执行中")
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: inFlight, live: LiveStreamTelemetry(requestID: "req-live", stage: "stalled", outputTokensPerSecond: 12.3))?.text, "停顿 · 12.3 tok/s")
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: inFlight, live: frame.stream(for: "req-live"))?.text, "实时 ≈ 64.2 tok/s")
+        XCTAssertEqual(RuntimeEventPresentation.outputSpeed(for: inFlight, live: LiveStreamTelemetry(requestID: "req-live", stage: "streaming", outputTokensPerSecond: 58.0, isEstimated: false))?.text, "实时 58.0 tok/s")
+    }
 }

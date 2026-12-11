@@ -89,6 +89,9 @@ impl StreamTraceState {
         let started = self.started?;
         Some(StreamTrace {
             output_span_ms: None,
+            output_batch_count: None,
+            reasoning_output_observed: None,
+            server_tool_pause_ms: None,
             provider_response_duration_ms: self.provider_response_duration_ms,
             tool_calls_truncated: self.tool_calls_truncated,
             cache_read_evidence: self.cache_read_evidence.clone(),
@@ -485,11 +488,17 @@ impl CompletionGuard {
 
     fn observed_stream_trace(&self) -> Option<StreamTrace> {
         let mut trace = self.stream_trace.snapshot()?;
-        trace.output_span_ms = self
+        if let Some(final_timing) = self
             .upstream
             .as_ref()
             .and_then(|attempt| attempt.output_timing.as_ref())
-            .and_then(super::output_timing::span_ms);
+            .map(super::output_timing::final_snapshot)
+        {
+            trace.output_span_ms = final_timing.output_span_ms;
+            trace.output_batch_count = final_timing.output_batch_count;
+            trace.reasoning_output_observed = final_timing.reasoning_output_observed;
+            trace.server_tool_pause_ms = final_timing.server_tool_pause_ms;
+        }
         Some(trace)
     }
 
@@ -553,6 +562,7 @@ impl CompletionGuard {
         }
         self.trace("complete", None, "failed", Some(self.started.elapsed()));
         self.done = true;
+        self.engine.unregister_live_telemetry(&self.client_event_id);
         let mut event = self.client_event(status, message.clone());
         failure.apply_to(&mut event);
         let failed_message = message.or_else(|| failure.detail.clone());
@@ -576,6 +586,7 @@ impl CompletionGuard {
             Some(self.started.elapsed()),
         );
         self.done = true;
+        self.engine.unregister_live_telemetry(&self.client_event_id);
         let [bridged, rounds, unmatched] = self.attempt_tokens();
         match error {
             None => {
@@ -658,6 +669,7 @@ impl CompletionGuard {
         }
         self.trace("complete", None, "failed", Some(self.started.elapsed()));
         self.done = true;
+        self.engine.unregister_live_telemetry(&self.client_event_id);
         failure.upstream_status_code = (self.status > 0).then_some(self.status);
         failure.upstream_request_id = self
             .upstream
@@ -690,6 +702,7 @@ impl Drop for CompletionGuard {
         }
         self.trace("complete", None, "cancelled", Some(self.started.elapsed()));
         self.done = true;
+        self.engine.unregister_live_telemetry(&self.client_event_id);
         // HTTP body/handler drop:499,原因可能是客户端重试、连接丢失或服务取消；
         // 上游连接随 relay drop 一并撕掉，不把它误报成用户主动取消。
         let failure = FailureInfo::client_disconnected(self.upstream.is_some());

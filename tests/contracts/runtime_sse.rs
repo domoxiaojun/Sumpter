@@ -86,3 +86,36 @@ async fn sse_speed_preserves_eligibility_and_unrelated_notices() {
     assert_eq!(value, payload);
     assert!(!text.lines().any(|line| line.starts_with("id:")));
 }
+
+#[tokio::test]
+async fn sse_speed_handles_reasoning_observation_and_live_telemetry_has_no_id() {
+    for (observed, expected_tps) in [(false, 20.0), (true, 50.0)] {
+        let mut event = completed_event();
+        event["streamTrace"]["reasoningOutputObserved"] = json!(observed);
+        event["streamTrace"]["usage"]["reasoningTokens"] = json!(60);
+        let payload = json!({"seq": 1, "changeSeq": 2, "event": event});
+        let (_, value) = frame("runtime-change", payload).await;
+        assert_eq!(
+            value["event"]["outputTokensPerSecond"].as_f64(),
+            Some(expected_tps),
+            "reasoningOutputObserved={observed}"
+        );
+    }
+
+    let telemetry = json!({
+        "activeStreams": 1,
+        "totalOutputTokensPerSecond": 42.5,
+        "streams": [{
+            "requestID": "req-live-1",
+            "stage": "streaming",
+            "outputTokensPerSecond": 42.5,
+            "cumulativeTokensPerSecond": 38.0,
+            "outputTokens": 30,
+            "isEstimated": true
+        }]
+    });
+    let (text, value) = frame("live-telemetry", telemetry.clone()).await;
+    assert!(text.lines().any(|line| line == "event: live-telemetry"));
+    assert!(!text.lines().any(|line| line.starts_with("id:")));
+    assert_eq!(value, telemetry);
+}

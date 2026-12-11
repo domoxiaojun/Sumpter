@@ -2853,6 +2853,19 @@ pub struct StreamTrace {
     /// This is a transfer/generation estimate, not provider-internal decoding time.
     #[serde(rename = "outputSpanMS", default, skip_serializing_if = "is_none")]
     pub output_span_ms: Option<i64>,
+    /// Number of distinct network chunks that produced incremental output.
+    #[serde(rename = "outputBatchCount", default, skip_serializing_if = "is_none")]
+    pub output_batch_count: Option<u64>,
+    /// Whether incremental reasoning/thinking deltas were observed in the stream.
+    #[serde(
+        rename = "reasoningOutputObserved",
+        default,
+        skip_serializing_if = "is_none"
+    )]
+    pub reasoning_output_observed: Option<bool>,
+    /// Elapsed milliseconds spent waiting on provider-side tool execution inside an output window.
+    #[serde(rename = "serverToolPauseMS", default, skip_serializing_if = "is_none")]
+    pub server_tool_pause_ms: Option<i64>,
     /// Provider-reported elapsed time from response creation to completion.
     #[serde(
         rename = "providerResponseDurationMS",
@@ -4115,6 +4128,9 @@ mod tests {
         let mut current = event("trace", KIND_CLIENT, 1.0);
         current.stream_trace = Some(StreamTrace {
             output_span_ms: Some(1000),
+            output_batch_count: Some(4),
+            reasoning_output_observed: Some(false),
+            server_tool_pause_ms: Some(250),
             provider_response_duration_ms: Some(9000),
             tool_calls_truncated: false,
             cache_read_evidence: None,
@@ -4132,6 +4148,10 @@ mod tests {
             websocket_trace: None,
         });
         let encoded = serde_json::to_value(&current).unwrap();
+        assert_eq!(encoded["streamTrace"]["outputSpanMS"], 1000);
+        assert_eq!(encoded["streamTrace"]["outputBatchCount"], 4);
+        assert_eq!(encoded["streamTrace"]["reasoningOutputObserved"], false);
+        assert_eq!(encoded["streamTrace"]["serverToolPauseMS"], 250);
         assert_eq!(encoded["streamTrace"]["providerResponseDurationMS"], 9000);
         assert_eq!(encoded["streamTrace"]["chunkCount"], 3);
         assert_eq!(encoded["streamTrace"]["maxChunkGapMS"], 60_000);

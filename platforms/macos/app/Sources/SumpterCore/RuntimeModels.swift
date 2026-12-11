@@ -142,6 +142,10 @@ public struct ResponseUsage: Codable, Equatable, Sendable {
 }
 
 public struct StreamTrace: Codable, Equatable, Sendable {
+    public var outputSpanMS: Int? = nil
+    public var outputBatchCount: Int? = nil
+    public var reasoningOutputObserved: Bool? = nil
+    public var serverToolPauseMS: Int? = nil
     public var providerResponseDurationMS: Int?
     public var cacheReadEvidence: CacheReadEvidence? = nil
     public var toolCallsTruncated: Bool? = nil
@@ -162,8 +166,18 @@ public struct StreamTrace: Codable, Equatable, Sendable {
         terminalEvent: String? = nil,
         usage: ResponseUsage? = nil,
         stopReason: String? = nil,
-        websocketTrace: WebSocketTrace? = nil
+        websocketTrace: WebSocketTrace? = nil,
+        outputSpanMS: Int? = nil,
+        outputBatchCount: Int? = nil,
+        reasoningOutputObserved: Bool? = nil,
+        serverToolPauseMS: Int? = nil,
+        providerResponseDurationMS: Int? = nil
     ) {
+        self.outputSpanMS = outputSpanMS
+        self.outputBatchCount = outputBatchCount
+        self.reasoningOutputObserved = reasoningOutputObserved
+        self.serverToolPauseMS = serverToolPauseMS
+        self.providerResponseDurationMS = providerResponseDurationMS
         self.chunkCount = chunkCount
         self.bytesReceived = bytesReceived
         self.maxChunkGapMS = maxChunkGapMS
@@ -1171,5 +1185,72 @@ public struct ProxyNotification: Codable, Equatable, Sendable {
         self.message = message
         self.sound = sound
         self.type = type
+    }
+}
+
+public struct LiveStreamTelemetry: Codable, Equatable, Sendable {
+    public var requestID: String
+    public var stage: String
+    public var outputTokensPerSecond: Double?
+    public var cumulativeTokensPerSecond: Double?
+    public var outputTokens: Int
+    public var isEstimated: Bool
+    public var stalledMS: Int?
+
+    public init(
+        requestID: String,
+        stage: String,
+        outputTokensPerSecond: Double? = nil,
+        cumulativeTokensPerSecond: Double? = nil,
+        outputTokens: Int = 0,
+        isEstimated: Bool = true,
+        stalledMS: Int? = nil
+    ) {
+        self.requestID = requestID
+        self.stage = stage
+        self.outputTokensPerSecond = outputTokensPerSecond
+        self.cumulativeTokensPerSecond = cumulativeTokensPerSecond
+        self.outputTokens = outputTokens
+        self.isEstimated = isEstimated
+        self.stalledMS = stalledMS
+    }
+}
+
+public struct LiveTelemetryFrame: Codable, Equatable, Sendable {
+    public var activeStreams: Int
+    public var totalOutputTokensPerSecond: Double
+    public var streams: [LiveStreamTelemetry]
+
+    public static let empty = LiveTelemetryFrame()
+
+    public init(
+        activeStreams: Int = 0,
+        totalOutputTokensPerSecond: Double = 0,
+        streams: [LiveStreamTelemetry] = []
+    ) {
+        self.activeStreams = activeStreams
+        self.totalOutputTokensPerSecond = totalOutputTokensPerSecond
+        self.streams = streams
+    }
+
+    public func stream(for requestID: String?) -> LiveStreamTelemetry? {
+        guard let requestID, !requestID.isEmpty else { return nil }
+        return streams.first { $0.requestID == requestID }
+    }
+
+    public func removing(requestID: String?) -> LiveTelemetryFrame {
+        guard let requestID, !requestID.isEmpty, !streams.isEmpty else { return self }
+        let remaining = streams.filter { $0.requestID != requestID }
+        guard remaining.count != streams.count else { return self }
+        if remaining.isEmpty { return .empty }
+        let total = remaining
+            .filter { $0.stage == "streaming" }
+            .compactMap(\.outputTokensPerSecond)
+            .reduce(0, +)
+        return LiveTelemetryFrame(
+            activeStreams: remaining.count,
+            totalOutputTokensPerSecond: (total * 10).rounded() / 10,
+            streams: remaining
+        )
     }
 }

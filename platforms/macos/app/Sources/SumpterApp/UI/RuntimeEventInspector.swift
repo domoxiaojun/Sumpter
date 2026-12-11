@@ -4,6 +4,7 @@ import SwiftUI
 struct RuntimeEventInspector: View {
     let event: RuntimeEvent
     let chain: [RuntimeEvent]
+    var liveStream: LiveStreamTelemetry? = nil
     @Binding var expanded: Set<String>
     var onClose: (() -> Void)?
 
@@ -100,6 +101,33 @@ struct RuntimeEventInspector: View {
         }
     }
 
+    private func usageRows() -> [(String, String?)] {
+        let speed = RuntimeEventPresentation.outputSpeed(for: event, live: liveStream)
+        let liveOutputLabel = (event.isInFlight && usage?.outputTokens == nil && (liveStream?.outputTokens ?? 0) > 0)
+            ? "\(liveStream?.isEstimated == true ? "≈ " : "")\(RuntimeEventPresentation.tokenCountDisplay(liveStream?.outputTokens))"
+            : nil
+        var result: [(String, String?)] = [
+            ("缓存读占比", event.cacheReadTokenRatio.map { $0.formatted(.percent.precision(.fractionLength(1))) }),
+            ("缓存读状态", event.cacheRead?.statusLabel),
+            ("缓存证据", event.cacheRead?.reasonLabel),
+            ("缓存读计数", ["confirmed": "已确认", "provisional": "暂定，可能增加", "unknown": "未知"][event.cacheRead?.finality ?? "unknown"]),
+            ("输入 token", usage?.inputTokens.map(String.init)),
+            ("输出 token", usage?.outputTokens.map(String.init) ?? liveOutputLabel),
+            ("输出速度", speed?.text),
+            ("速度说明", speed?.help),
+            ("有效输出窗口", event.streamTrace?.outputSpanMS.map { RuntimeEventPresentation.durationDisplay($0) }),
+        ]
+        if let pauseMS = event.streamTrace?.serverToolPauseMS, pauseMS > 0 {
+            result.append(("服务端工具暂停", RuntimeEventPresentation.durationDisplay(pauseMS)))
+        }
+        result.append(contentsOf: [
+            ("缓存读 token", usage?.cacheReadInputTokens.map(String.init)),
+            ("缓存写 token", usage?.cacheCreationInputTokens.map(String.init)),
+            ("推理 token（输出子集）", usage?.reasoningTokens.map(String.init)),
+        ])
+        return result
+    }
+
     @ViewBuilder private func rows(_ fields: [(String, String?)]) -> some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
             ForEach(Array(fields.enumerated()), id: \.offset) { _, item in
@@ -129,12 +157,7 @@ struct RuntimeEventInspector: View {
                 Text("此记录没有路由过程；不补造旧记录的阶段耗时。").font(.caption).foregroundStyle(.secondary)
             }
         case "usage":
-            rows([("缓存读占比", event.cacheReadTokenRatio.map { $0.formatted(.percent.precision(.fractionLength(1))) }), ("缓存读状态", event.cacheRead?.statusLabel), ("缓存证据", event.cacheRead?.reasonLabel),
-                  ("缓存读计数", ["confirmed": "已确认", "provisional": "暂定，可能增加", "unknown": "未知"][event.cacheRead?.finality ?? "unknown"]),
-                  ("输入 token", usage?.inputTokens.map(String.init)), ("输出 token", usage?.outputTokens.map(String.init)),
-                  ("输出速度", RuntimeEventPresentation.outputSpeed(for: event)?.text),
-                  ("缓存读 token", usage?.cacheReadInputTokens.map(String.init)), ("缓存写 token", usage?.cacheCreationInputTokens.map(String.init)),
-                  ("推理 token（输出子集）", usage?.reasoningTokens.map(String.init))])
+            rows(usageRows())
         case "identity":
             rows([("代理", event.agentSummaryLabel), ("客户端形态", RuntimeEventPresentation.clientVariant(event.clientVariant)), ("请求类型", RuntimeEventPresentation.observedRequestKind(event.requestKind)), ("归因依据", RuntimeEventPresentation.clientAttribution(event.clientAttribution)), ("代理角色", RuntimeEventPresentation.agentRole(event.agentRole)), ("请求 ID", event.requestID),
                   ("会话 ID", event.sessionID), ("会话来源", event.sessionSource), ("线程 ID", event.codexMetadata?.threadID),

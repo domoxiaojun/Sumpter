@@ -532,3 +532,82 @@ async fn converted_success_waits_for_compression_validation() {
         }
     }
 }
+
+#[tokio::test]
+async fn validated_compressed_multichunk_client_close_preserves_non_gemini_output_span() {
+    for (protocol, path, request, first_chunk, second_chunk) in [
+        (
+            EndpointProtocolMode::OpenAIResponses,
+            "/v1/responses",
+            Bytes::from_static(br#"{"model":"upstream-model","input":"hi","stream":true}"#),
+            concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello \"}\n\n",
+            ),
+            concat!(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":20}}}\n\n",
+            ),
+        ),
+        (
+            EndpointProtocolMode::Gemini,
+            "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
+            gemini_request(),
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}]}}]}\n\n",
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"world\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "data: {\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":20}}\n\n",
+            ),
+        ),
+    ] {
+        let (transport, sender) = GatedResponse::new("text/event-stream");
+        let engine = engine_with_transport(config(protocol).normalized(), transport);
+        let response = engine
+            .handle_request(loopback(), "POST", path, vec![], request)
+            .await;
+        assert_eq!(response.status(), 200, "{protocol:?}");
+        let mut stream = response.into_body().into_data_stream();
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(first_chunk.as_bytes()).unwrap();
+        encoder.flush().unwrap();
+        let offset = encoder.get_ref().len();
+        sender
+            .send(Ok(Bytes::copy_from_slice(&encoder.get_ref()[..offset])))
+            .unwrap();
+        next_chunk(&mut stream).await;
+
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        encoder.write_all(second_chunk.as_bytes()).unwrap();
+        let wire = encoder.finish().unwrap();
+        sender
+            .send(Ok(Bytes::copy_from_slice(&wire[offset..])))
+            .unwrap();
+        next_chunk(&mut stream).await;
+
+        // Close client stream while upstream sender has not closed yet.
+        drop(stream);
+        tokio::task::yield_now().await;
+        drop(sender);
+
+        let runtime = engine.runtime_snapshot();
+        let event = runtime
+            .recent_events
+            .iter()
+            .find(|event| event.kind == "client")
+            .unwrap();
+        assert!(event.is_succeeded(), "{protocol:?}: {event:?}");
+        let trace = event.stream_trace.as_ref().unwrap();
+        assert_eq!(trace.terminal_event.as_deref(), Some("completed"));
+        assert!(!trace.cache_read_evidence.as_ref().unwrap().complete);
+        if protocol == EndpointProtocolMode::Gemini {
+            assert_eq!(trace.output_span_ms, None);
+        } else {
+            assert!(
+                trace.output_span_ms.unwrap() >= 100,
+                "{protocol:?}: {:?}",
+                trace.output_span_ms
+            );
+        }
+    }
+}

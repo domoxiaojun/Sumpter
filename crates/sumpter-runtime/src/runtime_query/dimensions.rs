@@ -352,7 +352,7 @@ pub fn dimension_page_on(
                       COUNT(DISTINCT {related_expression}) AS related_count,
                       {workspace_expr} AS workspace_paths_json,
                       GROUP_CONCAT(DISTINCT COALESCE({reported_client},'unrecorded_client')) AS client_kinds,
-                      SUM(CASE WHEN {output_speed_predicate} THEN output_tokens ELSE 0 END) AS output_generation_tokens,
+                      SUM(CASE WHEN {output_speed_predicate} THEN COALESCE(output_speed_tokens, output_tokens) ELSE 0 END) AS output_generation_tokens,
                       SUM(CASE WHEN {output_speed_predicate} THEN output_span_ms ELSE 0 END) AS output_generation_ms,
                       SUM(CASE WHEN {output_speed_predicate} THEN 1 ELSE 0 END) AS output_speed_requests
              FROM {query_table}{where_sql}
@@ -530,6 +530,7 @@ fn dimension_costs(
             duration_ms: None,
             ttfb_ms: None,
             output_span_ms: None,
+            output_speed_tokens: None,
             request_purpose: row.get(2)?,
             endpoint_id: row.get(3)?,
             effective_model: row.get(4)?,

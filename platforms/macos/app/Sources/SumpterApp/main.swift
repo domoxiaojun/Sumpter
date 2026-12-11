@@ -252,6 +252,7 @@ final class AppModel: ObservableObject {
     @Published var lastError: String?
     @Published var endpointCount = 0
     @Published var runtime = RuntimeSnapshot()
+    @Published var liveTelemetry: LiveTelemetryFrame = .empty
     @Published var runtimeSummary: AdminWire.RuntimeSummary?
     @Published var runtimeAnalytics: AdminWire.RuntimeAnalytics?
     /// Lightweight picker snapshot; unlike `runtimeAnalytics` it contains

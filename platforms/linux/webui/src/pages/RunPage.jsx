@@ -21,7 +21,7 @@ import { orderRuntimeEvents, mergeRuntimeEvent } from '../utils/runtimeEvents.js
 import { EventInspector } from '../components/EventInspector.jsx';
 import { CacheHitRate } from '../components/CacheHitRate.jsx';
 import { eventAgentLabel, eventCacheLabel, eventHasObservedUsage, eventUsageLabel } from '../utils/eventPresentation.js';
-import { eventOutputSpeed } from '../utils/outputSpeed.js';
+import { eventOutputSpeed, formatOutputTokensPerSecond } from '../utils/outputSpeed.js';
 import { copyWithToast } from '../utils/clipboard.js';
 import { api } from '../services/api.js';
 import { RUN_OVERVIEW_RANGE, runOverviewQuery, runOverviewTotals } from '../utils/runOverview.js';
@@ -258,12 +258,19 @@ function RecentEventResultCell({ event }) {
   );
 }
 
-function RecentEventSpeed({ event }) {
-  if (event.kind !== 'client' || eventIsInFlight(event)) return null;
-  const speed = eventOutputSpeed(event);
+function RecentEventSpeed({ event, liveStream = null }) {
+  if (event.kind !== 'client') return null;
+  const inFlight = eventIsInFlight(event);
+  const speed = eventOutputSpeed(event, liveStream);
+  if (inFlight && !speed) return null;
   return (
     <span
-      className="rounded-md bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums"
+      className={cn(
+        'rounded-md px-1.5 py-0.5 font-mono text-[10px] tabular-nums',
+        speed?.live
+          ? 'bg-primary/15 font-medium text-primary'
+          : 'bg-muted/70 text-muted-foreground',
+      )}
       title={speed?.help ?? '无法可靠测量输出速度'}
     >
       {speed?.text ?? '—'}
@@ -282,7 +289,7 @@ function LiveEventDurationText({ event }) {
   return <>{eventDurationText(event)}</>;
 }
 
-function RecentEventDurationCell({ event }) {
+function RecentEventDurationCell({ event, liveStream = null }) {
   if (event.kind === 'notify') return <span className="font-mono text-xs text-muted-foreground">—</span>;
   const live = eventIsInFlight(event);
   const { ttfbMS, durationMS } = eventDisplayTiming(event);
@@ -303,7 +310,7 @@ function RecentEventDurationCell({ event }) {
         <span className={cn(slowTTFB && 'font-semibold text-status-warning', live && 'font-semibold text-primary')}>
           <LiveEventDurationText event={event} />
         </span>
-        <RecentEventSpeed event={event} />
+        <RecentEventSpeed event={event} liveStream={liveStream} />
       </span>
       {!live && totalMS > 0 && (
         <span className="flex h-1 w-28 overflow-hidden rounded-full bg-muted/90" aria-hidden="true">
@@ -422,24 +429,33 @@ function PageTelemetryStrip({ events }) {
   );
 }
 
-function RecentEventUsageCell({ event }) {
+function RecentEventUsageCell({ event, liveStream = null }) {
   if (event.kind === 'notify') return <span className="font-mono text-xs text-muted-foreground">—</span>;
   const observed = eventHasObservedUsage(event);
   const live = eventIsInFlight(event);
+  const liveTokens = Number(liveStream?.outputTokens);
+  const hasLiveTokens = live && !observed && Number.isFinite(liveTokens) && liveTokens > 0;
+  const usageLabel = hasLiveTokens
+    ? `${liveStream?.isEstimated ? '≈ ' : ''}${formatTokenCount(liveTokens)} 输出`
+    : eventUsageLabel(event);
   return (
     <span
-      className={cn('flex flex-col gap-1 text-left text-xs', !observed && 'text-muted-foreground')}
+      className={cn('flex flex-col gap-1 text-left text-xs', !observed && !hasLiveTokens && 'text-muted-foreground')}
       title={
         live
-          ? '仅显示上游已报告的用量，可能滞后；请求完成后以最终用量为准。'
+          ? (hasLiveTokens
+            ? (liveStream?.isEstimated
+              ? '代理按已收到的流式输出启发式估算，请求完成后以最终用量为准。'
+              : '来自上游流中报告的实时输出用量，请求完成后以最终用量为准。')
+            : '仅显示上游已报告的用量，可能滞后；请求完成后以最终用量为准。')
           : '输入、输出和缓存读取均来自上游报告；— 表示未报告，不代表 0。'
       }
     >
-      <span className="font-mono text-xs font-medium text-foreground tabular-nums">{eventUsageLabel(event)}</span>
+      <span className="font-mono text-xs font-medium text-foreground tabular-nums">{usageLabel}</span>
       <span className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground tabular-nums">
-        <span>{live && !observed ? '上游尚未返回' : eventCacheLabel(event)}</span>
+        <span>{hasLiveTokens ? (liveStream?.isEstimated ? '实时估算' : '实时用量') : (live && !observed ? '上游尚未返回' : eventCacheLabel(event))}</span>
         {(!live || observed) && <CacheHitRate event={event} />}
-        {live && observed && (
+        {live && (observed || hasLiveTokens) && (
           <small className="rounded-md bg-primary/15 px-1.5 py-0 text-[10px] font-medium text-primary">暂计</small>
         )}
       </span>
@@ -466,7 +482,7 @@ function RecentEventMessageCell({ event, live = false }) {
   );
 }
 
-function LiveEventList({ events, selectedEventID, onSelect }) {
+function LiveEventList({ events, liveByRequestID = {}, selectedEventID, onSelect }) {
   if (!events?.length) return null;
   return (
     <section
@@ -492,6 +508,7 @@ function LiveEventList({ events, selectedEventID, onSelect }) {
         <div className="max-h-[360px] divide-y divide-border/60 overflow-y-auto" role="list" aria-label="进行中请求列表">
           {events.map((event) => {
             const selected = selectedEventID === event.id;
+            const liveStream = liveByRequestID[eventRequestID(event)] ?? null;
             return (
               <div key={event.id} role="listitem">
                 <button
@@ -506,8 +523,8 @@ function LiveEventList({ events, selectedEventID, onSelect }) {
                   <span className="py-3 pl-5 pr-3.5"><RecentEventRequestCell event={event} live /></span>
                   <span className="px-3.5 py-3"><RecentEventRouteCell event={event} /></span>
                   <span className="px-3.5 py-3"><RecentEventResultCell event={event} /></span>
-                  <span className="px-3.5 py-3"><RecentEventDurationCell event={event} /></span>
-                  <span className="px-3.5 py-3"><RecentEventUsageCell event={event} /></span>
+                  <span className="px-3.5 py-3"><RecentEventDurationCell event={event} liveStream={liveStream} /></span>
+                  <span className="px-3.5 py-3"><RecentEventUsageCell event={event} liveStream={liveStream} /></span>
                   <span className="py-3 pl-3.5 pr-5"><RecentEventMessageCell event={event} live /></span>
                 </button>
               </div>
@@ -519,7 +536,7 @@ function LiveEventList({ events, selectedEventID, onSelect }) {
   );
 }
 
-function MobileEventList({ events, selectedEventID, onSelect, loading, live = false }) {
+function MobileEventList({ events, liveByRequestID = {}, selectedEventID, onSelect, loading, live = false }) {
   if (!events?.length) {
     if (live) return null;
     return (
@@ -542,6 +559,7 @@ function MobileEventList({ events, selectedEventID, onSelect, loading, live = fa
         const outcome = eventOutcome(event);
         const friendly = friendlyEventMessage(event) || (event.outcome === 'failed' ? eventFailureSummaryLabel(event) : '');
         const selected = selectedEventID === event.id;
+        const liveStream = liveByRequestID[eventRequestID(event)] ?? null;
         return (
           <article key={event.id} role="listitem" className="relative z-10">
             <div
@@ -572,7 +590,7 @@ function MobileEventList({ events, selectedEventID, onSelect, loading, live = fa
                   title={eventDisplayTiming(event).ttfbMS >= 5000 ? '首字节 → 总耗时；首字节超过 5 秒，上游可能排队中' : '首字节 → 总耗时'}
                 >
                   <LiveEventDurationText event={event} />
-                  <RecentEventSpeed event={event} />
+                  <RecentEventSpeed event={event} liveStream={liveStream} />
                 </span>
               </div>
               <div className="telemetry-mobile-route flex flex-wrap items-baseline justify-between gap-2">
@@ -585,7 +603,7 @@ function MobileEventList({ events, selectedEventID, onSelect, loading, live = fa
               </div>
               <div className="telemetry-mobile-status flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                 <span>{recentEventStatusDetail(event)}</span>
-                {event.kind !== 'notify' && <RecentEventUsageCell event={event} />}
+                {event.kind !== 'notify' && <RecentEventUsageCell event={event} liveStream={liveStream} />}
               </div>
               <div className="space-y-1.5 text-[11px] text-muted-foreground">
                 <span className="telemetry-mobile-request-summary block truncate" title={recentEventRequestSummary(event)}>
@@ -618,10 +636,11 @@ function MobileEventList({ events, selectedEventID, onSelect, loading, live = fa
 
 export function RunPage() {
   const {
-    status, runtime, runtimeEventDetail, config, secretStatus, toggleProxy,
+    status, runtime, liveTelemetry, runtimeEventDetail, config, secretStatus, toggleProxy,
     autoRefresh, runRefreshInterval, pageVisible,
     loadRuntimeEvent, addToast,
   } = useApp();
+  const liveByRequestID = liveTelemetry?.byRequestID || {};
   const [eventFilter, setEventFilter] = useRuntimePagePreference('run.kind', 'client'); // 'client' | 'upstream' | 'all'
   const [eventOutcomeFilter, setEventOutcomeFilter] = useRuntimePagePreference('run.outcome', ''); // '' | 'succeeded' | 'failed' | 'cancelled'
   const [eventSort, setEventSort] = useRuntimePagePreference('run.sort', 'desc'); // 'desc' = 最新优先, 'asc' = 最早优先
@@ -834,7 +853,7 @@ export function RunPage() {
       type: 'text',
       width: '156px',
       minWidth: '156px',
-      render: (row) => <RecentEventDurationCell event={row} />,
+      render: (row) => <RecentEventDurationCell event={row} liveStream={liveByRequestID[eventRequestID(row)] ?? null} />,
     },
     {
       key: 'usage',
@@ -842,7 +861,7 @@ export function RunPage() {
       type: 'text',
       width: '220px',
       minWidth: '220px',
-      render: (row) => <RecentEventUsageCell event={row} />,
+      render: (row) => <RecentEventUsageCell event={row} liveStream={liveByRequestID[eventRequestID(row)] ?? null} />,
     },
     {
       key: 'message',
@@ -1021,9 +1040,18 @@ export function RunPage() {
       <Card className="run-events-panel gap-0 overflow-hidden py-0">
         <CardHeader className="flex flex-col gap-3.5 border-b border-border/75 py-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="space-y-1">
-            <CardTitle className="flex items-center gap-2 text-base font-semibold">
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base font-semibold">
               <Activity className="size-4 text-primary" aria-hidden="true" />
               <span>今日事件与遥测日志</span>
+              {liveTelemetry?.activeStreams > 0 && (
+                <Badge
+                  variant="secondary"
+                  className="bg-primary/12 font-mono text-[11px] font-medium text-primary tabular-nums"
+                  title="当前活跃流近 3 秒滑窗聚合输出速度（仅内存实时统计，不入库）"
+                >
+                  实时 {formatNumber(liveTelemetry.activeStreams)} 流 · {formatOutputTokensPerSecond(liveTelemetry.totalOutputTokensPerSecond)}
+                </Badge>
+              )}
             </CardTitle>
             <CardDescription className="text-xs">
               客户端请求和上游尝试通过请求 ID 关联；点击一行后查看完整链路。HTTP 状态与最终结果分开显示，200 后的协议中断不会被误报为成功。
@@ -1130,7 +1158,7 @@ export function RunPage() {
               {liveEvents.length > 0 && (
                 <div className="telemetry-live-section">
                   <div className="telemetry-desktop-table hidden md:block">
-                    <LiveEventList events={liveEvents} selectedEventID={selectedEvent?.id} onSelect={toggleSelectEvent} />
+                    <LiveEventList events={liveEvents} liveByRequestID={liveByRequestID} selectedEventID={selectedEvent?.id} onSelect={toggleSelectEvent} />
                   </div>
                   <div className="telemetry-live-mobile md:hidden">
                     <div className="flex items-center justify-between border-b border-border/75 bg-primary/10 px-4 py-2.5 text-xs font-medium">
@@ -1142,6 +1170,7 @@ export function RunPage() {
                     </div>
                     <MobileEventList
                       events={liveEvents}
+                      liveByRequestID={liveByRequestID}
                       selectedEventID={selectedEvent?.id}
                       onSelect={toggleSelectEvent}
                       live
@@ -1170,6 +1199,7 @@ export function RunPage() {
                 <div className="telemetry-mobile-list md:hidden">
                   <MobileEventList
                     events={visibleEvents}
+                    liveByRequestID={liveByRequestID}
                     selectedEventID={selectedEvent?.id}
                     onSelect={toggleSelectEvent}
                     loading={eventHistory.loading}
@@ -1217,6 +1247,7 @@ export function RunPage() {
         {selectedEvent && (
           <EventInspector
             event={selectedEvent}
+            liveStream={liveByRequestID[eventRequestID(selectedEvent)] ?? null}
             chain={requestChain}
             chainTruncated={requestChainSnapshot?.truncated}
             onSelect={setSelectedEventID}

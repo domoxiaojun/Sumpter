@@ -1279,7 +1279,7 @@ impl TrendAccumulator {
                 row.outcome.as_deref(),
                 false,
                 row.request_purpose.as_deref(),
-                row.output_tokens,
+                row.output_speed_tokens.or(row.output_tokens),
                 row.output_span_ms,
             ));
         }
@@ -1327,6 +1327,7 @@ struct TrendRow {
     duration_ms: Option<i64>,
     ttfb_ms: Option<i64>,
     output_span_ms: Option<i64>,
+    output_speed_tokens: Option<i64>,
     request_purpose: Option<String>,
     endpoint_id: Option<String>,
     effective_model: Option<String>,
@@ -1452,6 +1453,7 @@ struct EventListProjection {
     upstream_duration_ms: Option<i64>,
     upstream_ttfb_ms: Option<i64>,
     output_span_ms: Option<i64>,
+    output_speed_tokens: Option<i64>,
     failover: i64,
     project_name: Option<String>,
     project_source: Option<String>,
@@ -1507,7 +1509,7 @@ fn event_list_item_from_projection(row: EventListProjection) -> RuntimeEventList
         row.outcome.as_deref(),
         row.phase.as_deref() == Some("inFlight"),
         row.request_purpose.as_deref(),
-        row.output_tokens,
+        row.output_speed_tokens.or(row.output_tokens),
         row.output_span_ms,
     );
     RuntimeEventListItem {
@@ -2327,7 +2329,7 @@ mod output_speed;
 pub use output_speed::decorate_runtime_change_value;
 pub(crate) use output_speed::{
     OUTPUT_SPEED_PREDICATE, OutputSpeedTotals, output_generation_sample, output_speed_rate,
-    output_tokens_per_second, output_tokens_per_second_for_event,
+    output_tokens_per_second, output_tokens_per_second_for_event, projected_output_speed_tokens,
 };
 
 #[path = "runtime_query/access_path.rs"]

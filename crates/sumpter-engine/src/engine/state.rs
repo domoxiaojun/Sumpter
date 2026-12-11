@@ -87,6 +87,7 @@ pub struct EngineInner {
     pub(super) realtime_client_secrets: Mutex<HashMap<String, RealtimeClientSecretEntry>>,
     pub(super) live_sessions: Mutex<HashMap<String, LiveSessionEntry>>,
     pub(super) video_sessions: Mutex<HashMap<String, LiveSessionEntry>>,
+    pub(super) live_telemetry: Mutex<HashMap<String, super::output_timing::ObservedOutputTiming>>,
 }
 
 pub(super) fn now_unix() -> f64 {
@@ -282,6 +283,7 @@ impl Engine {
                 realtime_client_secrets: Mutex::new(HashMap::new()),
                 live_sessions: Mutex::new(live_sessions),
                 video_sessions: Mutex::new(video_sessions),
+                live_telemetry: Mutex::new(HashMap::new()),
             }),
         };
         // Loading is authoritative at construction time. If stale entries
@@ -314,5 +316,48 @@ impl Engine {
 
     pub fn uptime_seconds(&self) -> u64 {
         self.inner.started_at.elapsed().as_secs()
+    }
+
+    pub(super) fn register_live_telemetry(
+        &self,
+        request_id: &str,
+        timing: super::output_timing::ObservedOutputTiming,
+    ) {
+        self.inner
+            .live_telemetry
+            .lock()
+            .unwrap()
+            .insert(request_id.to_owned(), timing);
+    }
+
+    pub(super) fn unregister_live_telemetry(&self, request_id: &str) {
+        self.inner.live_telemetry.lock().unwrap().remove(request_id);
+    }
+
+    pub fn live_telemetry_snapshot(&self) -> super::output_timing::LiveTelemetryFrame {
+        let entries = {
+            let map = self.inner.live_telemetry.lock().unwrap();
+            map.iter()
+                .map(|(id, timing)| (id.clone(), timing.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut streams = entries
+            .into_iter()
+            .filter_map(|(id, timing)| super::output_timing::live_snapshot(&timing, &id))
+            .collect::<Vec<_>>();
+        streams.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+        let total_output_tokens_per_second = ((streams
+            .iter()
+            .filter_map(|stream| stream.output_tokens_per_second)
+            .filter(|rate| rate.is_finite() && *rate >= 0.0)
+            .sum::<f64>())
+            * 10.0)
+            .round()
+            / 10.0;
+        super::output_timing::LiveTelemetryFrame {
+            active_streams: streams.len(),
+            total_output_tokens_per_second,
+            streams,
+        }
     }
 }

@@ -3466,6 +3466,7 @@ fn schema_five_keeps_events_when_output_speed_columns_are_added() {
     connection
         .execute_batch(
             "ALTER TABLE runtime_events DROP COLUMN output_span_ms;
+             ALTER TABLE runtime_events DROP COLUMN output_speed_tokens;
              ALTER TABLE runtime_hourly_rollups DROP COLUMN output_generation_tokens;
              ALTER TABLE runtime_hourly_rollups DROP COLUMN output_generation_ms;
              ALTER TABLE runtime_hourly_rollups DROP COLUMN output_generation_requests;
@@ -3483,16 +3484,17 @@ fn schema_five_keeps_events_when_output_speed_columns_are_added() {
     let connection = Connection::open(&path).unwrap();
     assert_eq!(
         meta_i64(&connection, "output_generation_rollup").unwrap(),
-        Some(2)
+        Some(3)
     );
-    let span: Option<i64> = connection
+    let (span, speed_tokens): (Option<i64>, Option<i64>) = connection
         .query_row(
-            "SELECT output_span_ms FROM runtime_events WHERE event_id='keep-me'",
+            "SELECT output_span_ms, output_speed_tokens FROM runtime_events WHERE event_id='keep-me'",
             crate::database::params![],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     assert_eq!(span, None);
+    assert_eq!(speed_tokens, None);
     let columns = connection
         .prepare("PRAGMA table_info(runtime_hourly_rollups)")
         .unwrap()
@@ -4247,6 +4249,26 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
     }))
     .ok();
 
+    let mut implicit_reasoning = fast.clone();
+    implicit_reasoning.id = "speed-implicit-reasoning".into();
+    implicit_reasoning.timestamp = timestamp + 1.5;
+    implicit_reasoning.stream_trace = serde_json::from_value(json!({
+        "outputSpanMS": 1000,
+        "reasoningOutputObserved": false,
+        "usage": {"outputTokens": 2100, "reasoningTokens": 2000}
+    }))
+    .ok();
+
+    let mut pure_implicit_reasoning = fast.clone();
+    pure_implicit_reasoning.id = "speed-pure-implicit".into();
+    pure_implicit_reasoning.timestamp = timestamp + 1.8;
+    pure_implicit_reasoning.stream_trace = serde_json::from_value(json!({
+        "outputSpanMS": 1000,
+        "reasoningOutputObserved": false,
+        "usage": {"outputTokens": 2000, "reasoningTokens": 2000}
+    }))
+    .ok();
+
     let mut burst = fast.clone();
     burst.id = "speed-burst".into();
     let trace = burst.stream_trace.as_mut().unwrap();
@@ -4262,6 +4284,8 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
         fast,
         slow,
         zero,
+        implicit_reasoning,
+        pure_implicit_reasoning,
         probe,
         upstream,
         missing_ttfb,
@@ -4289,9 +4313,14 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
     crate::runtime_query::decorate_runtime_change_value(&mut detail);
     assert!((detail["event"]["outputTokensPerSecond"].as_f64().unwrap() - 100.0).abs() < 1e-9);
 
-    let page =
-        crate::runtime_query::events_page(&path, &crate::runtime_query::EventPageQuery::default())
-            .unwrap();
+    let page = crate::runtime_query::events_page(
+        &path,
+        &crate::runtime_query::EventPageQuery {
+            page_size: 25,
+            ..crate::runtime_query::EventPageQuery::default()
+        },
+    )
+    .unwrap();
     let listed = page
         .events
         .iter()
@@ -4308,6 +4337,8 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
     );
 
     for id in [
+        "speed-zero",
+        "speed-pure-implicit",
         "speed-failed",
         "speed-cancelled",
         "speed-burst",
@@ -4327,6 +4358,12 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
             );
         }
     }
+    let implicit_listed = page
+        .events
+        .iter()
+        .find(|event| event.id == "speed-implicit-reasoning")
+        .unwrap();
+    assert!((implicit_listed.output_tokens_per_second.unwrap() - 100.0).abs() < 1e-9);
 
     let mut unfiltered = TrendRequest {
         from: bucket as f64,
@@ -4352,8 +4389,8 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
     );
     let rollup_rate = rollup.totals.output_tokens_per_second.unwrap();
     let raw_rate = raw.totals.output_tokens_per_second.unwrap();
-    // 200 output tokens over 1s + 9s + 2s.
-    assert!((rollup_rate - (200.0 / 12.0)).abs() < 1e-9);
+    // 100 (fast) + 100 (slow) + 100 visible (implicit_reasoning) = 300 output tokens over 1s + 9s + 1s = 11s.
+    assert!((rollup_rate - (300.0 / 11.0)).abs() < 1e-9);
     assert!((raw_rate - rollup_rate).abs() < 1e-9);
 
     let analytics = crate::runtime_query::analytics(

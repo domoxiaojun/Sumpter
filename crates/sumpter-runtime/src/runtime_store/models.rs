@@ -310,6 +310,7 @@ impl EventProjection {
             upstream_duration_ms: Set(self.upstream_duration_ms),
             upstream_ttfb_ms: Set(self.upstream_ttfb_ms),
             output_span_ms: Set(self.output_span_ms),
+            output_speed_tokens: Set(self.output_speed_tokens),
             failover: Set(Some(self.failover)),
             stream_terminal: Set(self.stream_terminal.as_ref().map(|value| value.to_string())),
             codex_metadata_present: Set(Some(self.codex_metadata_present)),

@@ -32,6 +32,9 @@ pub fn comparable_event(event: &RuntimeEvent) -> RuntimeEvent {
         trace.max_chunk_gap_ms = None;
         trace.last_chunk_at_ms = None;
         trace.output_span_ms = None;
+        trace.output_batch_count = None;
+        trace.reasoning_output_observed = None;
+        trace.server_tool_pause_ms = None;
     }
     normalized
 }

@@ -20,7 +20,7 @@ use sumpter_core::routing::{
     PlannedEndpoint, RequestPurpose, RouteMode, RoutePlanError, RoutePlanner, RoutingRequest,
     inspector, sticky,
 };
-use sumpter_core::stream_terminal::SseTerminal;
+use sumpter_core::stream_terminal::{SseDialect, SseTerminal};
 
 use crate::outbound::{TransportError, UpstreamTransport};
 use crate::request_build::{self, PassthroughKind, PassthroughRequest};
@@ -2370,9 +2370,44 @@ impl Engine {
                     drop(permit);
                 }
                 let attempt_ttfb_ms = attempt_started.elapsed().as_millis() as i64;
-                let output_timing = result.as_mut().ok().and_then(|response| {
-                    super::output_timing::observe(response, endpoint.protocol)
-                });
+                let is_passthrough = endpoint.route_mode == RouteMode::Native
+                    && client_out
+                        .as_ref()
+                        .is_some_and(|client| client.passthrough.is_some());
+                let raw_passthrough = client_out
+                    .as_ref()
+                    .is_some_and(|client| client.passthrough_kind == PassthroughKind::Raw);
+                let output_timing = if raw_passthrough {
+                    None
+                } else {
+                    let dialect = if is_passthrough {
+                        client_out
+                            .as_ref()
+                            .map(|client| client.terminal_dialect)
+                            .unwrap_or(SseDialect::Anthropic)
+                    } else {
+                        match endpoint.protocol {
+                            ProviderProtocol::Anthropic => SseDialect::Anthropic,
+                            ProviderProtocol::OpenAI => SseDialect::OpenAiChat,
+                            ProviderProtocol::OpenAIResponses => SseDialect::OpenAiResponses,
+                            ProviderProtocol::Gemini => SseDialect::Gemini,
+                        }
+                    };
+                    let bridging =
+                        !is_passthrough && endpoint.protocol != ProviderProtocol::Anthropic;
+                    let client_bridged = client_out
+                        .as_ref()
+                        .is_some_and(|client| client.passthrough.is_none());
+                    let expect_sse = client_stream || bridging || client_bridged;
+                    result.as_mut().ok().and_then(|response| {
+                        super::output_timing::observe(response, dialect, expect_sse)
+                    })
+                };
+                if let Some(timing) = &output_timing {
+                    self.register_live_telemetry(&request_id, timing.clone());
+                } else {
+                    self.unregister_live_telemetry(&request_id);
+                }
                 guard.trace(
                     "headers",
                     Some(&endpoint.endpoint_id),
@@ -2470,6 +2505,7 @@ impl Engine {
                                 !exhausted_stream_endpoints.contains(&next.endpoint_id)
                             });
                         if retry_same || failover {
+                            self.unregister_live_telemetry(&request_id);
                             for chunk in &probed.prefix {
                                 self.capture_upstream_chunk(
                                     &request_id,
@@ -2579,6 +2615,7 @@ impl Engine {
                         event.ttfb_ms = Some(attempt_ttfb_ms);
                         self.complete_upstream(event);
                         round_state.last_failure = Some(failure);
+                        self.unregister_live_telemetry(&request_id);
                         drop(probed);
                         if retry_same {
                             *used += 1;
@@ -2663,6 +2700,9 @@ impl Engine {
                     ) = before_retryable;
                 }
 
+                if attempt.is_none() {
+                    self.unregister_live_telemetry(&request_id);
+                }
                 if let Some(response) = attempt {
                     // accepted:头未回写前的重试机会到此为止。
                     if response.status == 200 && stream_failure.is_none() {

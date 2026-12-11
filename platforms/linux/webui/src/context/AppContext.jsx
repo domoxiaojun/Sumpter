@@ -4,7 +4,7 @@ import { createContext, useMemo, useContext, useState, useEffect, useCallback, u
 import { api, getAuthState, openEventStream, subscribeAuth } from '../services/api.js';
 import { mergeRuntimeEvent } from '../utils/runtimeEvents.js';
 import { fetchRuntimeChanges, mergeRuntimeListItems, reconcileRuntimeRefresh, runtimeSummaryRevision, RUNTIME_API_VERSION } from '../utils/runtimeSync.js';
-import { clone } from '../utils/helpers.js';
+import { clone, eventIsInFlight } from '../utils/helpers.js';
 import { configDraftWrite, requireDraftGeneration } from '../utils/configDraft.js';
 import { createNavigationGuard } from '../utils/navigationGuard.js';
 import {
@@ -18,6 +18,30 @@ import {
 
 const AppContext = createContext(null);
 const RuntimeContext = createContext(null);
+
+const EMPTY_LIVE_TELEMETRY = Object.freeze({
+  activeStreams: 0,
+  totalOutputTokensPerSecond: 0,
+  streams: [],
+  byRequestID: {},
+});
+
+function normalizeLiveTelemetry(payload) {
+  const streams = Array.isArray(payload?.streams) ? payload.streams : [];
+  if (streams.length === 0) return EMPTY_LIVE_TELEMETRY;
+  const byRequestID = {};
+  for (const stream of streams) {
+    if (stream?.requestID) byRequestID[stream.requestID] = stream;
+  }
+  const activeStreams = Number(payload?.activeStreams ?? streams.length) || streams.length;
+  const total = Number(payload?.totalOutputTokensPerSecond ?? 0);
+  return {
+    activeStreams,
+    totalOutputTokensPerSecond: Number.isFinite(total) ? total : 0,
+    streams,
+    byRequestID,
+  };
+}
 
 function normalizeAnalyticsFilters(filters = {}) {
   return {
@@ -115,6 +139,7 @@ export function AppProvider({ children }) {
   const [configDoc, setConfigDoc] = useState(null);
   const [status, setStatus] = useState(null);
   const [runtime, setRuntime] = useState(null);
+  const [liveTelemetry, setLiveTelemetry] = useState(EMPTY_LIVE_TELEMETRY);
   const [runtimeAnalytics, setRuntimeAnalytics] = useState(null);
   const [runtimeFacets, setRuntimeFacets] = useState(null);
   // Incremented after a successful statistics snapshot refresh.  The
@@ -798,6 +823,7 @@ export function AppProvider({ children }) {
         eventDetailCacheRef.current.clear();
         setRuntimeEventDetail(null);
         setRuntime(null);
+        setLiveTelemetry(EMPTY_LIVE_TELEMETRY);
         setRuntimeFacets(null);
         setRuntimeAnalytics(null);
         analyticsFacetsRevisionRef.current = '';
@@ -837,6 +863,7 @@ export function AppProvider({ children }) {
       statusRequestRef.current?.controller.abort();
       statusRequestRef.current = null;
       setStreamConnected(false);
+      setLiveTelemetry(EMPTY_LIVE_TELEMETRY);
       setIsLoading(false);
       return undefined;
     }
@@ -867,8 +894,37 @@ export function AppProvider({ children }) {
             if (prior) eventDetailCacheRef.current.set(change.event.id, updated);
             setRuntimeEventDetail(previous => previous?.event?.id === change.event.id ? updated : previous);
           }
+          const completedRequestIDs = new Set(
+            changes.filter((item) => !eventIsInFlight(item) && item.requestID).map((item) => item.requestID),
+          );
+          if (completedRequestIDs.size > 0) {
+            setLiveTelemetry((previous) => {
+              if (!previous?.streams?.length) return previous;
+              const nextStreams = previous.streams.filter((stream) => !completedRequestIDs.has(stream.requestID));
+              if (nextStreams.length === previous.streams.length) return previous;
+              if (nextStreams.length === 0) return EMPTY_LIVE_TELEMETRY;
+              const byRequestID = {};
+              let total = 0;
+              for (const stream of nextStreams) {
+                if (stream?.requestID) byRequestID[stream.requestID] = stream;
+                if (stream?.stage === 'streaming' && Number.isFinite(Number(stream?.outputTokensPerSecond))) {
+                  total += Number(stream.outputTokensPerSecond);
+                }
+              }
+              return {
+                activeStreams: nextStreams.length,
+                totalOutputTokensPerSecond: Math.round(total * 10) / 10,
+                streams: nextStreams,
+                byRequestID,
+              };
+            });
+          }
           scheduleRuntimeAggregatesRefresh();
         }, 50);
+      },
+      onLiveTelemetry: (payload) => {
+        if (!autoRefreshRef.current || !runtimeDataActive()) return;
+        setLiveTelemetry(normalizeLiveTelemetry(payload));
       },
       onConfigReloaded: () => refreshCore(),
       onModelCatalogUpdated: () => refreshCore(),
@@ -879,12 +935,14 @@ export function AppProvider({ children }) {
         resetGenerationRef.current = 0;
         eventDetailCacheRef.current.clear();
         setRuntimeEventDetail(null);
+        setLiveTelemetry(EMPTY_LIVE_TELEMETRY);
         setRuntime((previous) => previous ? { ...previous, recentEvents: [], eventPage: null, resetGeneration: 0 } : previous);
         refreshCore();
       },
       onProxyState: (next) => setStatus((previous) => ({ ...(previous || {}), ...next, running: Boolean(next?.running) })),
       onStatus: async (state) => {
         setStreamConnected(state === 'open');
+        if (state !== 'open') setLiveTelemetry(EMPTY_LIVE_TELEMETRY);
         if (state !== 'open' || lastChangeSeqRef.current <= 0) return;
         try {
           await reconcileRuntimeChanges();
@@ -894,6 +952,7 @@ export function AppProvider({ children }) {
     return () => {
       streamRef.current?.close();
       streamRef.current = null;
+      setLiveTelemetry(EMPTY_LIVE_TELEMETRY);
       statusRequestRef.current?.controller.abort();
       statusRequestRef.current = null;
       coreAbortRef.current?.abort();
@@ -1013,7 +1072,7 @@ export function AppProvider({ children }) {
     if (!leaveGuardRef.current.canLeave()) return;
     await api.logout();
     eventDetailCacheRef.current.clear();
-    setConfigDoc(null); setStatus(null); setRuntime(null); setRuntimeEventDetail(null); setDiagnostics(null);
+    setConfigDoc(null); setStatus(null); setRuntime(null); setLiveTelemetry(EMPTY_LIVE_TELEMETRY); setRuntimeEventDetail(null); setDiagnostics(null);
   }, []);
 
   const setThemeMode = useCallback((next) => {
@@ -1101,6 +1160,7 @@ export function AppProvider({ children }) {
 
   const runtimeValue = useMemo(() => ({
     runtime,
+    liveTelemetry,
     runtimeAnalytics,
     runtimeFacets,
     analyticsRefreshSignal,
@@ -1116,7 +1176,7 @@ export function AppProvider({ children }) {
     deleteRuntimeSession,
     exportRuntimeSession,
     loadMoreRuntimeEvents,
-  }), [runtime, runtimeAnalytics, runtimeFacets, analyticsRefreshSignal, analyticsQueryRevision, analyticsLoading, analyticsError, analyticsStale, runtimeEventDetail, analyticsRange, analyticsFilters, loadRuntimeAnalytics, loadRuntimeEvent, deleteRuntimeSession, exportRuntimeSession, loadMoreRuntimeEvents]);
+  }), [runtime, liveTelemetry, runtimeAnalytics, runtimeFacets, analyticsRefreshSignal, analyticsQueryRevision, analyticsLoading, analyticsError, analyticsStale, runtimeEventDetail, analyticsRange, analyticsFilters, loadRuntimeAnalytics, loadRuntimeEvent, deleteRuntimeSession, exportRuntimeSession, loadMoreRuntimeEvents]);
 
   return <AppContext.Provider value={value}><RuntimeContext.Provider value={runtimeValue}>{children}</RuntimeContext.Provider></AppContext.Provider>;
 }

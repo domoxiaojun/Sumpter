@@ -43,6 +43,7 @@ struct RelayState {
     terminal_tracker: Option<SseTerminalTracker>,
     /// 观察协议转换前的上游响应，保证 usage 是 Provider 实际返回值。
     upstream_summary_tracker: Option<SseTerminalTracker>,
+    upstream_dialect: Option<SseDialect>,
     response_decoder: Option<ResponseDecoder>,
     compressed: bool,
     observation_issue: Option<ObservationIssue>,
@@ -311,7 +312,9 @@ impl Drop for RelayState {
             });
         }
         self.mark_observation_incomplete();
-        self.guard.mark_output_timing_incomplete();
+        if issue.is_some() || self.upstream_dialect == Some(SseDialect::Gemini) {
+            self.guard.mark_output_timing_incomplete();
+        }
         self.guard.trace(
             "client_closed_after_terminal",
             None,
@@ -554,8 +557,8 @@ impl Engine {
                 .unwrap_or(SseDialect::Anthropic);
             SseTerminalTracker::new(dialect)
         });
-        let upstream_summary_tracker = (response.status == 200).then(|| {
-            let dialect = if passthrough {
+        let upstream_dialect = (response.status == 200).then(|| {
+            if passthrough {
                 client_out
                     .as_ref()
                     .map(|client| client.terminal_dialect)
@@ -567,9 +570,9 @@ impl Engine {
                     ProviderProtocol::OpenAIResponses => SseDialect::OpenAiResponses,
                     ProviderProtocol::Gemini => SseDialect::Gemini,
                 }
-            };
-            SseTerminalTracker::new(dialect)
+            }
         });
+        let upstream_summary_tracker = upstream_dialect.map(SseTerminalTracker::new);
 
         let realtime_request = client_out
             .as_ref()
@@ -619,6 +622,7 @@ impl Engine {
             client_bridge,
             terminal_tracker,
             upstream_summary_tracker,
+            upstream_dialect,
             observe_sse: client_stream,
             upstream_observe_sse: client_stream || bridging || client_json || client_streaming,
             strict_terminal,

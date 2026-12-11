@@ -1807,6 +1807,7 @@ public enum AdminWire {
 
     public enum Event: Sendable {
         case runtimeChange(RuntimeChange)
+        case liveTelemetry(LiveTelemetryFrame)
         case notify(
             clientKind: String?,
             title: String,
@@ -1831,6 +1832,11 @@ public enum AdminWire {
                     return nil
                 }
                 return .runtimeChange(change)
+            case "live-telemetry", "live_telemetry":
+                guard let telemetry = try? JSONDecoder().decode(LiveTelemetryFrame.self, from: payload) else {
+                    return nil
+                }
+                return .liveTelemetry(telemetry)
             case "notify":
                 struct Wire: Decodable {
                     // 老版 sumpterd 没有来源字段；缺省按 Claude Code 兼容处理。

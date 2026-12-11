@@ -738,10 +738,16 @@ pub(crate) async fn events(
     struct Receivers {
         engine: tokio::sync::broadcast::Receiver<EngineNotice>,
         migrations: tokio::sync::broadcast::Receiver<MigrationNotice>,
+        live_tick: tokio::time::Interval,
+        had_active_streams: bool,
     }
+    let mut live_tick = tokio::time::interval(std::time::Duration::from_millis(400));
+    live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let receiver = Receivers {
         engine: state.inner.engine.subscribe(),
         migrations: state.inner.migration_notices.subscribe(),
+        live_tick,
+        had_active_streams: false,
     };
     let inner = state.inner.clone();
     let stream = futures_util::stream::unfold(receiver, move |mut receivers| {
@@ -819,6 +825,22 @@ pub(crate) async fn events(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return None,
                         Err(_) => return None,
                     },
+                    _ = receivers.live_tick.tick() => {
+                        if !session.is_active() {
+                            return None;
+                        }
+                        let snapshot = inner.engine.live_telemetry_snapshot();
+                        let has_active = !snapshot.streams.is_empty();
+                        if !has_active && !receivers.had_active_streams {
+                            continue;
+                        }
+                        receivers.had_active_streams = has_active;
+                        let event = admin_sse_event(
+                            "live-telemetry",
+                            serde_json::to_value(&snapshot).unwrap_or(Value::Null),
+                        );
+                        return Some((Ok::<_, Infallible>(event), receivers));
+                    }
                 }
             }
         }

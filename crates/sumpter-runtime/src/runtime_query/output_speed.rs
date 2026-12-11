@@ -10,8 +10,43 @@ use sumpter_core::routing::RequestPurpose;
 pub(crate) const OUTPUT_SPEED_PREDICATE: &str = "\
 kind='client' AND is_in_flight=0 AND outcome='succeeded' \
 AND (request_purpose IS NULL OR request_purpose!='token_count') \
-AND output_tokens IS NOT NULL AND output_tokens>=0 \
+AND COALESCE(output_speed_tokens, output_tokens) IS NOT NULL \
+AND COALESCE(output_speed_tokens, output_tokens)>0 \
 AND output_span_ms IS NOT NULL AND output_span_ms>=100";
+
+/// 决定参与 TPS 计算的输出 token 分子：
+/// 当存在 `reasoning_tokens > 0` 但未观测到思考增量流（`reasoning_output_observed == Some(false)`）时，
+/// 扣除隐式思考 token，避免将思考期累积 token 误除以纯可见输出跨度造成严重虚高。
+pub(crate) fn effective_output_speed_tokens(
+    output_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    reasoning_output_observed: Option<bool>,
+) -> Option<i64> {
+    let total = output_tokens.filter(|&value| value > 0)?;
+    if reasoning_output_observed == Some(false)
+        && let Some(reasoning) = reasoning_tokens.filter(|&value| value > 0)
+    {
+        let visible = total.saturating_sub(reasoning);
+        return (visible > 0).then_some(visible);
+    }
+    Some(total)
+}
+
+/// 写入数据库投影列 `output_speed_tokens`：
+/// - `output_tokens` 缺失时保持 `None`（SQL `NULL`）；
+/// - 经判定不可测（如 `output_tokens == 0` 或隐式思考扣除后可见为 0）显式存 `Some(0)`，
+///   以便通过 `COALESCE(output_speed_tokens, output_tokens) > 0` 与未填充的旧历史行区分。
+pub(crate) fn projected_output_speed_tokens(
+    output_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    reasoning_output_observed: Option<bool>,
+) -> Option<i64> {
+    output_tokens?;
+    Some(
+        effective_output_speed_tokens(output_tokens, reasoning_tokens, reasoning_output_observed)
+            .unwrap_or(0),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputGenerationSample {
@@ -57,13 +92,13 @@ pub(crate) fn output_generation_sample(
         return None;
     }
     Some(OutputGenerationSample {
-        output_tokens: output_tokens.filter(|value| *value >= 0)?,
+        output_tokens: output_tokens.filter(|value| *value > 0)?,
         generation_ms: output_span_ms.filter(|value| *value >= 100)?,
     })
 }
 
 pub(crate) fn output_speed_rate(tokens: i64, generation_ms: i64) -> Option<f64> {
-    if tokens < 0 || generation_ms <= 0 {
+    if tokens <= 0 || generation_ms <= 0 {
         return None;
     }
     let rate = tokens as f64 / (generation_ms as f64 / 1000.0);
@@ -95,17 +130,24 @@ pub(crate) fn output_tokens_per_second_for_event(event: &RuntimeEvent) -> Option
         Some(_) | None => None,
     };
     let trace = event.stream_trace.as_ref()?;
-    let output_tokens = trace
-        .usage
-        .as_ref()?
+    let usage = trace.usage.as_ref()?;
+    let output_tokens = usage
         .output_tokens
         .and_then(|value| i64::try_from(value).ok());
+    let reasoning_tokens = usage
+        .reasoning_tokens
+        .and_then(|value| i64::try_from(value).ok());
+    let speed_tokens = effective_output_speed_tokens(
+        output_tokens,
+        reasoning_tokens,
+        trace.reasoning_output_observed,
+    );
     output_tokens_per_second(
         event.kind.as_str(),
         event.is_succeeded().then_some("succeeded"),
         event.is_in_flight(),
         purpose,
-        output_tokens,
+        speed_tokens,
         trace.output_span_ms,
     )
 }
@@ -125,14 +167,23 @@ pub fn decorate_runtime_change_value(value: &mut Value) {
 }
 
 fn output_tokens_per_second_from_json(event: &Value) -> Option<f64> {
+    let output_tokens = event
+        .pointer("/streamTrace/usage/outputTokens")
+        .and_then(Value::as_i64);
+    let reasoning_tokens = event
+        .pointer("/streamTrace/usage/reasoningTokens")
+        .and_then(Value::as_i64);
+    let reasoning_output_observed = event
+        .pointer("/streamTrace/reasoningOutputObserved")
+        .and_then(Value::as_bool);
+    let speed_tokens =
+        effective_output_speed_tokens(output_tokens, reasoning_tokens, reasoning_output_observed);
     output_tokens_per_second(
         event.get("kind").and_then(Value::as_str).unwrap_or(""),
         event.get("outcome").and_then(Value::as_str),
         event.get("phase").and_then(Value::as_str) == Some("inFlight"),
         event.get("requestPurpose").and_then(Value::as_str),
-        event
-            .pointer("/streamTrace/usage/outputTokens")
-            .and_then(Value::as_i64),
+        speed_tokens,
         event
             .pointer("/streamTrace/outputSpanMS")
             .and_then(Value::as_i64),
@@ -173,6 +224,7 @@ mod tests {
             ("client", false, Some("token_count"), Some(100)),
             ("client", false, None, None),
             ("client", false, None, Some(-1)),
+            ("client", false, None, Some(0)),
         ] {
             assert_eq!(
                 output_tokens_per_second(
@@ -186,17 +238,6 @@ mod tests {
                 None
             );
         }
-        assert_eq!(
-            output_tokens_per_second(
-                "client",
-                Some("succeeded"),
-                false,
-                None,
-                Some(0),
-                Some(1000)
-            ),
-            Some(0.0)
-        );
     }
 
     #[test]
@@ -207,6 +248,7 @@ mod tests {
             (100, Some(9000)),
             (490, Some(12)),
             (229, None),
+            (0, Some(2000)),
         ] {
             totals.observe(output_generation_sample(
                 "client",
@@ -221,6 +263,50 @@ mod tests {
         assert_eq!(totals.tokens, 200);
         assert_eq!(totals.generation_ms, 10000);
         assert_eq!(totals.rate(), Some(20.0));
+    }
+
+    #[test]
+    fn implicit_reasoning_is_deducted_while_streamed_reasoning_is_retained() {
+        assert_eq!(
+            effective_output_speed_tokens(Some(2100), Some(2000), Some(false)),
+            Some(100)
+        );
+        assert_eq!(
+            effective_output_speed_tokens(Some(2000), Some(2000), Some(false)),
+            None
+        );
+        assert_eq!(
+            projected_output_speed_tokens(Some(2000), Some(2000), Some(false)),
+            Some(0)
+        );
+        assert_eq!(
+            projected_output_speed_tokens(None, Some(100), Some(false)),
+            None
+        );
+        assert_eq!(
+            effective_output_speed_tokens(Some(2100), Some(2000), Some(true)),
+            Some(2100)
+        );
+        assert_eq!(
+            effective_output_speed_tokens(Some(2100), Some(2000), None),
+            Some(2100)
+        );
+
+        let mut hidden = json!({
+            "kind":"client", "phase":"completed", "outcome":"succeeded",
+            "streamTrace":{
+                "outputSpanMS": 1000,
+                "reasoningOutputObserved": false,
+                "usage": {"outputTokens": 2100, "reasoningTokens": 2000}
+            }
+        });
+        decorate_runtime_change_value(&mut hidden);
+        assert_eq!(hidden["outputTokensPerSecond"], 100.0);
+
+        let mut visible = hidden.clone();
+        visible["streamTrace"]["reasoningOutputObserved"] = json!(true);
+        decorate_runtime_change_value(&mut visible);
+        assert_eq!(visible["outputTokensPerSecond"], 2100.0);
     }
 
     #[test]

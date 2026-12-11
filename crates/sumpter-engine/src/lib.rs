@@ -32,7 +32,7 @@ pub use boundary::{
     InboundRequest, NoopPlatform, PlatformAction, PlatformBoundary, PlatformNotice,
     PlatformRequest,
 };
-pub use engine::{Engine, EngineNotice, MAX_BODY_BYTES};
+pub use engine::{Engine, EngineNotice, LiveStreamTelemetry, LiveTelemetryFrame, MAX_BODY_BYTES};
 pub use replay::{
     ReplayDifference, ReplayObservation, ReplayReply, ReplayRequest, ReplayTransport,
 };

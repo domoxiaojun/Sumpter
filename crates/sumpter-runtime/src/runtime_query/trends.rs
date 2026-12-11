@@ -103,7 +103,7 @@ pub fn trends_on(connection: &mut Connection, request: &TrendRequest) -> QueryRe
                 effective_model,usage_present,input_tokens,output_tokens,\
                 cache_read_input_tokens,cache_creation_input_tokens,reasoning_tokens,\
                 uncached_input_tokens,processed_input_tokens,processed_total_tokens,\
-                token_accounting_semantics,token_accounting_quality,output_span_ms,upstream_model \
+                token_accounting_semantics,token_accounting_quality,output_span_ms,upstream_model,output_speed_tokens \
          FROM runtime_events{} ORDER BY timestamp ASC,seq ASC",
         builder.where_sql()
     );
@@ -128,6 +128,7 @@ pub fn trends_on(connection: &mut Connection, request: &TrendRequest) -> QueryRe
                 duration_ms: row.get(4)?,
                 ttfb_ms: row.get(5)?,
                 output_span_ms: row.get(22)?,
+                output_speed_tokens: row.get(24)?,
                 request_purpose: row.get(8)?,
                 endpoint_id: row.get(9)?,
                 effective_model: row.get(10)?,

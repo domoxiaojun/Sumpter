@@ -32,6 +32,7 @@ extension AppModel {
                 guard let self else { return }
                 self.eventsTask?.cancel()
                 self.eventsTask = nil
+                self.liveTelemetry = .empty
                 self.countersRefreshTask?.cancel()
                 self.countersRefreshTask = nil
                 self.admin = nil

@@ -38,6 +38,7 @@ pub use capture::DEFAULT_CAPTURE_MAX_BYTES;
 pub use events::EngineNotice;
 pub use http_response::{error_response, json_bytes_response, json_response};
 pub use inbound::MAX_BODY_BYTES;
+pub use output_timing::{LiveStreamTelemetry, LiveTelemetryFrame};
 pub use state::{EngineInner, config_generation};
 pub use websocket::{PreparedWebSocket, WebSocketPrepareError, websocket_prepare_error_response};
 

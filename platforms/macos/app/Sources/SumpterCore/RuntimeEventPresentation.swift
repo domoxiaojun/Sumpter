@@ -910,16 +910,56 @@ public enum RuntimeEventPresentation {
         return String(format: "%.1f tok/s", locale: Locale(identifier: "en_US_POSIX"), tokensPerSecond)
     }
 
-    public static func outputSpeed(for event: RuntimeEvent) -> (text: String, help: String)? {
-        guard event.kind == "client", event.isSucceeded, event.requestPurpose != .tokenCount else { return nil }
-        if let observed = event.outputTokensPerSecond, observed.isFinite, observed >= 0 {
-            return (outputSpeedDisplay(observed), "按上游首批至末批有效输出的间隔估算")
+    private static func liveOutputSpeed(_ live: LiveStreamTelemetry?) -> (text: String, help: String)? {
+        guard let live else { return nil }
+        switch live.stage {
+        case "waiting_first_output":
+            return ("等待首字…", "上游已建立响应，正在等待首个有效输出帧")
+        case "server_tool":
+            return ("工具执行中", "上游正在执行服务端工具，工具耗时不计入有效输出速度")
+        case "stalled":
+            if let rate = live.outputTokensPerSecond, rate.isFinite {
+                return ("停顿 · \(outputSpeedDisplay(rate))", "超过 2.5 秒未收到新输出帧（近 3 秒滑窗）")
+            }
+            return ("停顿中", "超过 2.5 秒未收到新输出帧（近 3 秒滑窗）")
+        default:
+            if let rate = live.outputTokensPerSecond ?? live.cumulativeTokensPerSecond, rate.isFinite {
+                let prefix = live.isEstimated ? "实时 ≈ " : "实时 "
+                let help = live.isEstimated
+                    ? "近 3 秒滑窗实时输出速度（按文本启发式估算输出 Token，仅作参考）"
+                    : "近 3 秒滑窗实时输出速度（基于上游实时用量）"
+                return ("\(prefix)\(outputSpeedDisplay(rate))", help)
+            }
+            return ("输出中…", "已收到首个输出帧，正在累计 3 秒滑窗速度样本")
         }
-        guard let output = event.observedUsage?.outputTokens, output >= 0, event.transport != .websocket,
+    }
+
+    public static func outputSpeed(for event: RuntimeEvent, live: LiveStreamTelemetry? = nil) -> (text: String, help: String)? {
+        guard event.kind == "client", event.requestPurpose != .tokenCount else { return nil }
+        if event.isInFlight {
+            return liveOutputSpeed(live)
+        }
+        guard event.isSucceeded else { return nil }
+        if let observed = event.outputTokensPerSecond, observed.isFinite, observed > 0 {
+            var notes = ["按上游首批至末批有效输出的间隔估算"]
+            if let pauseMS = event.streamTrace?.serverToolPauseMS, pauseMS > 0 {
+                notes.append("已扣除服务端工具等待 \(durationDisplay(pauseMS))")
+            }
+            if event.streamTrace?.reasoningOutputObserved == false,
+               (event.observedUsage?.reasoningTokens ?? 0) > 0 {
+                notes.append("已扣除未流式输出的思考 Token")
+            }
+            return (outputSpeedDisplay(observed), notes.joined(separator: "；"))
+        }
+        guard let output = event.observedUsage?.outputTokens, output > 0, event.transport != .websocket,
               event.requestMethod == nil || event.requestMethod == "POST" else { return nil }
         if let ms = event.streamTrace?.providerResponseDurationMS, ms > 0 {
             let rate = Double(output) / (Double(ms) / 1000)
             return ("上游平均 \(outputSpeedDisplay(rate))", "输出 Token ÷ 上游从创建响应到完成的时长，包含首个输出前的等待")
+        }
+        if let upstreamMS = event.upstreamDurationMS, upstreamMS > 0 {
+            let rate = Double(output) / (Double(upstreamMS) / 1000)
+            return ("上游平均 \(outputSpeedDisplay(rate))", "输出 Token ÷ 末次上游尝试耗时，包含首个输出前的等待")
         }
         guard event.durationMS > 0 else { return nil }
         let rate = Double(output) / (Double(event.durationMS) / 1000)

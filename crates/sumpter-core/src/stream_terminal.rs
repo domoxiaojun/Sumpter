@@ -5,6 +5,8 @@
 //! body。这里按完整 SSE frame 解析终止事件，供 relay 在客户端正常收尾时提前完成
 //! 记账；观察器不改写、缓存或重排实际转发给客户端的字节。
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use crate::cache_read::{CacheReadEvidence, CacheReadFinality, CacheReadReason};
@@ -167,7 +169,10 @@ pub struct SseTerminalTracker {
     observation_truncated: bool,
     cache_read_evidence: CacheReadEvidence,
     gemini_terminal: Option<SseTerminal>,
-    output_events: u64,
+    visible_output_events: u64,
+    reasoning_output_events: u64,
+    estimated_output_tokens: f64,
+    active_server_tools: BTreeSet<String>,
     provider_response_duration_ms: Option<i64>,
 }
 
@@ -186,7 +191,10 @@ impl SseTerminalTracker {
             observation_truncated: false,
             cache_read_evidence: CacheReadEvidence::default(),
             gemini_terminal: None,
-            output_events: 0,
+            visible_output_events: 0,
+            reasoning_output_events: 0,
+            estimated_output_tokens: 0.0,
+            active_server_tools: BTreeSet::new(),
             provider_response_duration_ms: None,
         }
     }
@@ -198,7 +206,24 @@ impl SseTerminalTracker {
 
     /// Number of nonempty incremental output events; lifecycle and usage frames do not count.
     pub fn output_events(&self) -> u64 {
-        self.output_events
+        self.visible_output_events
+            .saturating_add(self.reasoning_output_events)
+    }
+
+    pub fn visible_output_events(&self) -> u64 {
+        self.visible_output_events
+    }
+
+    pub fn reasoning_output_events(&self) -> u64 {
+        self.reasoning_output_events
+    }
+
+    pub fn estimated_output_tokens(&self) -> f64 {
+        self.estimated_output_tokens
+    }
+
+    pub fn server_tool_in_progress(&self) -> bool {
+        !self.active_server_tools.is_empty()
     }
 
     pub fn provider_response_duration_ms(&self) -> Option<i64> {
@@ -344,7 +369,9 @@ impl SseTerminalTracker {
             } else {
                 None
             };
-            self.provider_response_duration_ms = response.and_then(completed_response_duration_ms);
+            if let Some(ms) = response.and_then(completed_response_duration_ms) {
+                self.provider_response_duration_ms = Some(ms);
+            }
         }
     }
 
@@ -372,21 +399,43 @@ impl SseTerminalTracker {
             let Some(payload) = data_payload(&frame) else {
                 continue;
             };
-            if has_output_delta(self.dialect, &payload) {
-                self.output_events = self.output_events.saturating_add(1);
+            if self.dialect == SseDialect::OpenAiChat && payload.trim() == "[DONE]" {
+                self.terminal_seen = true;
+                self.cache_read_evidence.complete = true;
+                self.active_server_tools.clear();
+                self.pending.clear();
+                return Some(SseTerminal::Completed);
             }
-            observe_tool_call(
-                self.dialect,
-                &payload,
-                &mut self.tool_calls,
-                &mut self.tool_calls_truncated,
-            );
-            if let Ok(value) = serde_json::from_str(&payload) {
+            let event_name = frame_event_name(&frame);
+            let terminal = if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                let mut obs = OutputDeltaObservation::default();
+                observe_output_delta_value(self.dialect, &value, &mut obs);
+                self.visible_output_events = self
+                    .visible_output_events
+                    .saturating_add(obs.visible_events);
+                self.reasoning_output_events = self
+                    .reasoning_output_events
+                    .saturating_add(obs.reasoning_events);
+                self.estimated_output_tokens += obs.estimated_tokens;
+                for key in obs.server_tool_started {
+                    self.active_server_tools.insert(key);
+                }
+                for key in obs.server_tool_completed {
+                    remove_server_tool(&mut self.active_server_tools, &key);
+                }
+                observe_tool_call_value(
+                    self.dialect,
+                    &value,
+                    &mut self.tool_calls,
+                    &mut self.tool_calls_truncated,
+                );
                 self.observe_summary(&value, false);
-            }
-            if let Some(terminal) = classify(self.dialect, &payload)
-                .or_else(|| classify_event_name(self.dialect, frame_event_name(&frame)))
-            {
+                classify_value(self.dialect, &value)
+                    .or_else(|| classify_event_name(self.dialect, event_name))
+            } else {
+                classify_event_name(self.dialect, event_name)
+            };
+            if let Some(terminal) = terminal {
                 if self.dialect == SseDialect::Gemini {
                     if !matches!(
                         self.gemini_terminal,
@@ -398,6 +447,7 @@ impl SseTerminalTracker {
                 }
                 self.terminal_seen = true;
                 self.cache_read_evidence.complete = true;
+                self.active_server_tools.clear();
                 self.pending.clear();
                 return Some(terminal);
             }
@@ -413,69 +463,429 @@ impl SseTerminalTracker {
     }
 }
 
+fn is_cjk_or_fullwidth(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x2EFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+/// 零依赖启发式流式输出 token 估算，仅供流中途实时显示使用。
+pub fn estimate_text_tokens(text: &str) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut ascii_bytes = 0_usize;
+    let mut cjk_chars = 0_usize;
+    let mut other_non_ascii = 0_usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else if is_cjk_or_fullwidth(ch) {
+            cjk_chars += 1;
+        } else {
+            other_non_ascii += 1;
+        }
+    }
+    (ascii_bytes as f64) / 4.0 + (cjk_chars as f64) * 0.65 + (other_non_ascii as f64) * 0.5
+}
+
+#[derive(Default)]
+struct OutputDeltaObservation {
+    visible_events: u64,
+    reasoning_events: u64,
+    server_tool_started: Vec<String>,
+    server_tool_completed: Vec<String>,
+    estimated_tokens: f64,
+}
+
+fn nonempty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn is_responses_server_tool_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "mcp_call"
+            | "image_generation_call"
+    )
+}
+
+fn responses_server_tool_key(value: &Value, fallback_kind: &str) -> String {
+    value
+        .get("item_id")
+        .or_else(|| value.pointer("/item/id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("resp:{id}"))
+        .unwrap_or_else(|| format!("resp:{fallback_kind}"))
+}
+
+fn remove_server_tool(active: &mut BTreeSet<String>, key: &str) {
+    if key == "anthropic:" {
+        if let Some(first) = active
+            .iter()
+            .find(|entry| entry.starts_with("anthropic:"))
+            .cloned()
+        {
+            active.remove(&first);
+        }
+        return;
+    }
+    if !active.remove(key) && key.starts_with("anthropic:") {
+        // 若 tool_use_id 与 index/id 格式不一致时兜底移除最早的 anthropic 服务端工具。
+        if let Some(first) = active
+            .iter()
+            .find(|entry| entry.starts_with("anthropic:idx:") || *entry == "anthropic:tool")
+            .cloned()
+        {
+            active.remove(&first);
+        }
+    }
+}
+
 // A complete SSE event can span network chunks. Count semantic output only,
 // never headers, roles, heartbeat comments, usage, finish reasons or snapshots.
-fn has_output_delta(dialect: SseDialect, payload: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(payload) else {
-        return false;
-    };
-    let nonempty = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+fn observe_output_delta_value(
+    dialect: SseDialect,
+    value: &Value,
+    obs: &mut OutputDeltaObservation,
+) {
     match dialect {
-        SseDialect::Anthropic => {
-            value.get("type").and_then(Value::as_str) == Some("content_block_delta")
-                && ["/delta/text", "/delta/thinking", "/delta/partial_json"]
-                    .iter()
-                    .any(|path| nonempty(value.pointer(path)))
-        }
+        SseDialect::Anthropic => match value.get("type").and_then(Value::as_str) {
+            Some("content_block_delta") => {
+                let mut has_visible = false;
+                for path in [
+                    "/delta/text",
+                    "/delta/partial_json",
+                    "/delta/citations_delta",
+                    "/delta/citation/cited_text",
+                ] {
+                    if let Some(text) = nonempty_str(value.pointer(path)) {
+                        has_visible = true;
+                        obs.estimated_tokens += estimate_text_tokens(text);
+                    }
+                }
+                if has_visible {
+                    obs.visible_events += 1;
+                }
+                let mut has_reasoning = false;
+                if let Some(thinking) = nonempty_str(value.pointer("/delta/thinking")) {
+                    has_reasoning = true;
+                    obs.estimated_tokens += estimate_text_tokens(thinking);
+                }
+                if nonempty_str(value.pointer("/delta/signature")).is_some() {
+                    has_reasoning = true;
+                }
+                if has_reasoning {
+                    obs.reasoning_events += 1;
+                }
+            }
+            Some("content_block_start") => {
+                let block = value.get("content_block").unwrap_or(value);
+                if let Some(block_type) = block.get("type").and_then(Value::as_str) {
+                    if block_type == "redacted_thinking" {
+                        obs.reasoning_events += 1;
+                    } else if matches!(block_type, "server_tool_use" | "mcp_tool_use") {
+                        let key = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(|id| format!("anthropic:{id}"))
+                            .or_else(|| {
+                                value
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .map(|index| format!("anthropic:idx:{index}"))
+                            })
+                            .unwrap_or_else(|| "anthropic:tool".into());
+                        obs.server_tool_started.push(key);
+                    } else if block_type.ends_with("_tool_result") {
+                        let key = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(|id| format!("anthropic:{id}"))
+                            .unwrap_or_else(|| "anthropic:".into());
+                        obs.server_tool_completed.push(key);
+                    }
+                }
+            }
+            _ => {}
+        },
         SseDialect::OpenAiResponses => {
-            matches!(
-                value.get("type").and_then(Value::as_str),
-                Some(
-                    "response.output_text.delta"
-                        | "response.refusal.delta"
-                        | "response.reasoning_text.delta"
-                        | "response.reasoning_summary_text.delta"
-                        | "response.function_call_arguments.delta"
-                        | "response.custom_tool_call_input.delta"
-                )
-            ) && nonempty(value.get("delta"))
+            let event_type = value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match event_type {
+                "response.output_text.delta"
+                | "response.refusal.delta"
+                | "response.function_call_arguments.delta"
+                | "response.custom_tool_call_input.delta"
+                | "response.mcp_call_arguments.delta"
+                | "response.code_interpreter_call_code.delta"
+                | "response.audio_transcript.delta" => {
+                    if let Some(delta) = nonempty_str(value.get("delta")) {
+                        obs.visible_events += 1;
+                        obs.estimated_tokens += estimate_text_tokens(delta);
+                    }
+                }
+                "response.audio.delta" => {
+                    if nonempty_str(value.get("delta")).is_some() {
+                        obs.visible_events += 1;
+                    }
+                }
+                "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                    if let Some(delta) = nonempty_str(value.get("delta")) {
+                        obs.reasoning_events += 1;
+                        obs.estimated_tokens += estimate_text_tokens(delta);
+                    }
+                }
+                "response.output_item.added" => {
+                    let item = value.get("item");
+                    if let Some(kind) = item
+                        .and_then(|item| item.get("type"))
+                        .and_then(Value::as_str)
+                        .filter(|kind| is_responses_server_tool_item(kind))
+                    {
+                        let status = item
+                            .and_then(|item| item.get("status"))
+                            .and_then(Value::as_str);
+                        if !matches!(status, Some("completed" | "failed")) {
+                            obs.server_tool_started
+                                .push(responses_server_tool_key(value, kind));
+                        }
+                    }
+                }
+                "response.output_item.done" => {
+                    if let Some(kind) = value
+                        .pointer("/item/type")
+                        .and_then(Value::as_str)
+                        .filter(|kind| is_responses_server_tool_item(kind))
+                    {
+                        obs.server_tool_completed
+                            .push(responses_server_tool_key(value, kind));
+                        obs.server_tool_completed.push(format!("resp:{kind}"));
+                    }
+                }
+                "response.web_search_call.in_progress" | "response.web_search_call.searching" => {
+                    obs.server_tool_started
+                        .push(responses_server_tool_key(value, "web_search_call"));
+                }
+                "response.web_search_call.completed" => {
+                    obs.server_tool_completed
+                        .push(responses_server_tool_key(value, "web_search_call"));
+                    obs.server_tool_completed
+                        .push("resp:web_search_call".into());
+                }
+                "response.file_search_call.in_progress" | "response.file_search_call.searching" => {
+                    obs.server_tool_started
+                        .push(responses_server_tool_key(value, "file_search_call"));
+                }
+                "response.file_search_call.completed" => {
+                    obs.server_tool_completed
+                        .push(responses_server_tool_key(value, "file_search_call"));
+                    obs.server_tool_completed
+                        .push("resp:file_search_call".into());
+                }
+                "response.code_interpreter_call.interpreting" => {
+                    obs.server_tool_started
+                        .push(responses_server_tool_key(value, "code_interpreter_call"));
+                }
+                "response.code_interpreter_call.completed" => {
+                    obs.server_tool_completed
+                        .push(responses_server_tool_key(value, "code_interpreter_call"));
+                    obs.server_tool_completed
+                        .push("resp:code_interpreter_call".into());
+                }
+                "response.mcp_call.in_progress" => {
+                    obs.server_tool_started
+                        .push(responses_server_tool_key(value, "mcp_call"));
+                }
+                "response.mcp_call.completed" | "response.mcp_call.failed" => {
+                    obs.server_tool_completed
+                        .push(responses_server_tool_key(value, "mcp_call"));
+                    obs.server_tool_completed.push("resp:mcp_call".into());
+                }
+                "response.image_generation_call.in_progress"
+                | "response.image_generation_call.generating" => {
+                    obs.server_tool_started
+                        .push(responses_server_tool_key(value, "image_generation_call"));
+                }
+                "response.image_generation_call.completed" => {
+                    obs.server_tool_completed
+                        .push(responses_server_tool_key(value, "image_generation_call"));
+                    obs.server_tool_completed
+                        .push("resp:image_generation_call".into());
+                }
+                _ => {}
+            }
         }
         SseDialect::OpenAiChat => {
-            value
-                .get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(|choices| {
-                    choices.iter().any(|choice| {
-                        let Some(delta) = choice.get("delta") else {
-                            return false;
-                        };
-                        ["content", "reasoning_content", "reasoning", "refusal"]
-                            .iter()
-                            .any(|key| nonempty(delta.get(key)))
-                            || nonempty(delta.pointer("/function_call/arguments"))
-                            || delta
-                                .get("tool_calls")
-                                .and_then(Value::as_array)
-                                .is_some_and(|calls| {
-                                    calls
-                                        .iter()
-                                        .any(|call| nonempty(call.pointer("/function/arguments")))
-                                })
-                    })
-                })
+            if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+                let mut has_visible = false;
+                let mut has_reasoning = false;
+                for choice in choices {
+                    let Some(delta) = choice.get("delta") else {
+                        continue;
+                    };
+                    for key in ["content", "refusal"] {
+                        if let Some(text) = nonempty_str(delta.get(key)) {
+                            has_visible = true;
+                            obs.estimated_tokens += estimate_text_tokens(text);
+                        }
+                    }
+                    if let Some(transcript) = nonempty_str(delta.pointer("/audio/transcript")) {
+                        has_visible = true;
+                        obs.estimated_tokens += estimate_text_tokens(transcript);
+                    } else if nonempty_str(delta.pointer("/audio/data")).is_some() {
+                        has_visible = true;
+                    }
+                    for pointer in ["/function_call/name", "/function_call/arguments"] {
+                        if let Some(text) = nonempty_str(delta.pointer(pointer)) {
+                            has_visible = true;
+                            obs.estimated_tokens += estimate_text_tokens(text);
+                        }
+                    }
+                    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for call in calls {
+                            for pointer in ["/function/name", "/function/arguments"] {
+                                if let Some(text) = nonempty_str(call.pointer(pointer)) {
+                                    has_visible = true;
+                                    obs.estimated_tokens += estimate_text_tokens(text);
+                                }
+                            }
+                        }
+                    }
+                    for key in ["reasoning_content", "reasoning", "thinking"] {
+                        if let Some(text) = nonempty_str(delta.get(key)) {
+                            has_reasoning = true;
+                            obs.estimated_tokens += estimate_text_tokens(text);
+                        }
+                    }
+                    if delta
+                        .get("reasoning_details")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
+                    {
+                        has_reasoning = true;
+                    }
+                }
+                if has_visible {
+                    obs.visible_events += 1;
+                }
+                if has_reasoning {
+                    obs.reasoning_events += 1;
+                }
+            }
         }
-        SseDialect::Gemini => value
-            .get("candidates")
-            .and_then(Value::as_array)
-            .is_some_and(|candidates| {
-                candidates.iter().any(|candidate| {
-                    candidate
+        SseDialect::Gemini => {
+            if let Some(values) = value.as_array() {
+                for item in values {
+                    observe_output_delta_value(dialect, item, obs);
+                }
+                return;
+            }
+            let event_kind = value
+                .get("event_type")
+                .or_else(|| value.get("type"))
+                .and_then(Value::as_str);
+            if event_kind == Some("content.delta") {
+                let delta = value.get("delta").unwrap_or(value);
+                let is_thought = delta.get("type").and_then(Value::as_str) == Some("thought")
+                    || nonempty_str(delta.get("thought")).is_some();
+                if is_thought {
+                    if let Some(text) = nonempty_str(delta.get("thought"))
+                        .or_else(|| nonempty_str(delta.get("text")))
+                        .or_else(|| nonempty_str(delta.get("content")))
+                    {
+                        obs.reasoning_events += 1;
+                        obs.estimated_tokens += estimate_text_tokens(text);
+                    }
+                } else {
+                    let mut has_visible = false;
+                    for key in ["text", "arguments"] {
+                        if let Some(text) = nonempty_str(delta.get(key)) {
+                            has_visible = true;
+                            obs.estimated_tokens += estimate_text_tokens(text);
+                        }
+                    }
+                    if !has_visible
+                        && let Some(args) = delta.get("arguments").filter(|v| v.is_object())
+                        && let Ok(serialized) = serde_json::to_string(args)
+                    {
+                        has_visible = true;
+                        obs.estimated_tokens += estimate_text_tokens(&serialized);
+                    }
+                    if has_visible {
+                        obs.visible_events += 1;
+                    }
+                }
+            }
+            if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
+                let mut has_visible = false;
+                let mut has_reasoning = false;
+                for candidate in candidates {
+                    let Some(parts) = candidate
                         .pointer("/content/parts")
                         .and_then(Value::as_array)
-                        .is_some_and(|parts| parts.iter().any(|part| nonempty(part.get("text"))))
-                })
-            }),
-        SseDialect::OpenAiImages => false,
+                    else {
+                        continue;
+                    };
+                    for part in parts {
+                        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                            if let Some(text) = nonempty_str(part.get("text")) {
+                                has_reasoning = true;
+                                obs.estimated_tokens += estimate_text_tokens(text);
+                            }
+                            continue;
+                        }
+                        if let Some(text) = nonempty_str(part.get("text")) {
+                            has_visible = true;
+                            obs.estimated_tokens += estimate_text_tokens(text);
+                        }
+                        if let Some(call) = part.get("functionCall").and_then(Value::as_object)
+                            && let Some(name) = nonempty_str(call.get("name"))
+                        {
+                            has_visible = true;
+                            obs.estimated_tokens += estimate_text_tokens(name);
+                            if let Some(args) = call.get("args")
+                                && let Ok(serialized) = serde_json::to_string(args)
+                            {
+                                obs.estimated_tokens += estimate_text_tokens(&serialized);
+                            }
+                        }
+                        if let Some(code) = nonempty_str(part.pointer("/executableCode/code")) {
+                            has_visible = true;
+                            obs.estimated_tokens += estimate_text_tokens(code);
+                        }
+                        if nonempty_str(part.pointer("/inlineData/data")).is_some() {
+                            has_visible = true;
+                        }
+                    }
+                }
+                if has_visible {
+                    obs.visible_events += 1;
+                }
+                if has_reasoning {
+                    obs.reasoning_events += 1;
+                }
+            }
+        }
+        SseDialect::OpenAiImages => {}
     }
 }
 
@@ -483,11 +893,19 @@ fn completed_response_duration_ms(response: &Value) -> Option<i64> {
     if response.get("status")?.as_str()? != "completed" {
         return None;
     }
-    // Both timestamps are Unix seconds from the same provider response.
     let created = response.get("created_at")?.as_f64()?;
     let completed = response.get("completed_at")?.as_f64()?;
-    let ms = ((completed - created) * 1000.0).round();
-    (created > 0.0 && (1.0..i64::MAX as f64).contains(&ms)).then_some(ms as i64)
+    if !created.is_finite() || !completed.is_finite() || created <= 0.0 || completed <= created {
+        return None;
+    }
+    // 兼容 Unix 秒（< 1e11）与 Unix 毫秒（>= 1e11）时间戳，避免毫秒时间戳被放大 1000 倍。
+    let scale = if created >= 1e11 || completed >= 1e11 {
+        1.0
+    } else {
+        1000.0
+    };
+    let ms = ((completed - created) * scale).round();
+    (1.0..i64::MAX as f64).contains(&ms).then_some(ms as i64)
 }
 
 fn observe_response_summary_value(
@@ -821,18 +1239,6 @@ fn merge_token_count(slot: &mut Option<u64>, next: u64) {
 pub const MAX_TOOL_CALLS: usize = 32;
 pub const MAX_TOOL_NAME_BYTES: usize = 128;
 
-fn observe_tool_call(
-    dialect: SseDialect,
-    payload: &str,
-    calls: &mut Vec<String>,
-    truncated: &mut bool,
-) {
-    let Ok(value) = serde_json::from_str::<Value>(payload) else {
-        return;
-    };
-    observe_tool_call_value(dialect, &value, calls, truncated);
-}
-
 fn observe_tool_call_value(
     dialect: SseDialect,
     value: &Value,
@@ -1081,12 +1487,7 @@ fn frame_event_name(frame: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("event:").map(str::trim))
 }
 
-fn classify(dialect: SseDialect, payload: &str) -> Option<SseTerminal> {
-    if dialect == SseDialect::OpenAiChat && payload.trim() == "[DONE]" {
-        return Some(SseTerminal::Completed);
-    }
-
-    let value: Value = serde_json::from_str(payload).ok()?;
+fn classify_value(dialect: SseDialect, value: &Value) -> Option<SseTerminal> {
     let event_type = value.get("type").and_then(Value::as_str);
     match dialect {
         SseDialect::OpenAiResponses => match event_type {
@@ -1094,17 +1495,17 @@ fn classify(dialect: SseDialect, payload: &str) -> Option<SseTerminal> {
             // terminal response as `response.completed` with the real status
             // nested under `response.status`. Treat those statuses as terminal
             // failures instead of counting the HTTP 200 stream as successful.
-            Some("response.completed") => Some(classify_responses_completed(&value)),
+            Some("response.completed") => Some(classify_responses_completed(value)),
             Some("response.incomplete") => Some(SseTerminal::Incomplete {
-                detail: incomplete_detail(&value),
+                detail: incomplete_detail(value),
             }),
             Some("response.failed") | Some("error") => Some(SseTerminal::Failed {
-                detail: failed_detail(&value, "response.failed"),
+                detail: failed_detail(value, "response.failed"),
             }),
             _ => None,
         },
         SseDialect::OpenAiChat => value.get("error").map(|_| SseTerminal::Failed {
-            detail: failed_detail(&value, "chat stream error"),
+            detail: failed_detail(value, "chat stream error"),
         }),
         SseDialect::OpenAiImages => match event_type {
             Some("image_generation.completed" | "image_edit.completed") => {
@@ -1112,7 +1513,7 @@ fn classify(dialect: SseDialect, payload: &str) -> Option<SseTerminal> {
             }
             Some("image_generation.failed" | "image_edit.failed" | "error") => {
                 Some(SseTerminal::Failed {
-                    detail: failed_detail(&value, "image stream error"),
+                    detail: failed_detail(value, "image stream error"),
                 })
             }
             _ => None,
@@ -1120,11 +1521,11 @@ fn classify(dialect: SseDialect, payload: &str) -> Option<SseTerminal> {
         SseDialect::Anthropic => match event_type {
             Some("message_stop") => Some(SseTerminal::Completed),
             Some("error") => Some(SseTerminal::Failed {
-                detail: failed_detail(&value, "anthropic stream error"),
+                detail: failed_detail(value, "anthropic stream error"),
             }),
             _ => None,
         },
-        SseDialect::Gemini => classify_gemini(&value),
+        SseDialect::Gemini => classify_gemini(value),
     }
 }
 

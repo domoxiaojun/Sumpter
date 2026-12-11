@@ -22,6 +22,7 @@ struct OverviewPane: View {
             RecentEventsPanel(
                 events: runPersistedEvents,
                 liveEvents: runLiveEvents,
+                liveTelemetry: model.liveTelemetry,
                 showEventDate: false,
                 hint: model.runHistoryError.map { "读取稳定事件页失败：\($0)；当前暂显示本地缓存。" }
                     ?? "仅显示今天（本地时区）；客户端请求和上游尝试通过请求 ID 关联；进行中请求单独显示，不占持久事件分页名额。",

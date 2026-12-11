@@ -892,6 +892,9 @@ pub(super) fn websocket_trace(
 ) -> StreamTrace {
     StreamTrace {
         output_span_ms: None,
+        output_batch_count: None,
+        reasoning_output_observed: None,
+        server_tool_pause_ms: None,
         provider_response_duration_ms: None,
         tool_calls_truncated: false,
         cache_read_evidence: None,

@@ -55,7 +55,7 @@ pub(super) fn setup_connection(connection: &mut Connection) -> crate::database::
     let hourly_rollup_meta_exists = meta_i64(connection, "hourly_rollup_complete")?.is_some();
     // Schema stays at 5. Add the nullable observed span in place and rebuild
     // derived hourly buckets once. Older events have no measured output span.
-    let output_generation_ready = meta_i64(connection, "output_generation_rollup")? == Some(2);
+    let output_generation_ready = meta_i64(connection, "output_generation_rollup")? == Some(3);
     let pricing_matcher_ready = meta_i64(connection, "pricing_matcher_rollup")?
         == Some(crate::pricing_matcher::PRICING_MATCHER_VERSION);
     let unprojected_exists = connection.query_row(
@@ -155,7 +155,7 @@ pub(super) fn setup_connection(connection: &mut Connection) -> crate::database::
         )?;
     }
     set_meta(connection, "schema_version", SCHEMA_VERSION)?;
-    set_meta(connection, "output_generation_rollup", 2)?;
+    set_meta(connection, "output_generation_rollup", 3)?;
     set_meta(
         connection,
         "pricing_matcher_rollup",
@@ -220,6 +220,10 @@ fn ensure_upstream_timing_columns(connection: &Connection) -> crate::database::R
         (
             "output_span_ms",
             "ALTER TABLE runtime_events ADD COLUMN output_span_ms INTEGER",
+        ),
+        (
+            "output_speed_tokens",
+            "ALTER TABLE runtime_events ADD COLUMN output_speed_tokens INTEGER",
         ),
         (
             "upstream_duration_ms",
@@ -831,7 +835,7 @@ pub(super) fn rebuild_hourly_rollup_bucket(
                     input_tokens,output_tokens,cache_read_input_tokens,
                     cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,
                     processed_input_tokens,processed_total_tokens,
-                    token_accounting_semantics,token_accounting_quality,endpoint_id,timestamp,effective_model,output_span_ms,upstream_model
+                    token_accounting_semantics,token_accounting_quality,endpoint_id,timestamp,effective_model,output_span_ms,upstream_model,COALESCE(output_speed_tokens, output_tokens)
              FROM runtime_events
              WHERE projection_version=?1 AND is_in_flight=0 AND kind IN ('client','upstream')
                AND timestamp>=?2 AND timestamp<?3
@@ -922,7 +926,7 @@ pub(super) fn rebuild_hourly_rollup_bucket(
                     outcome.as_deref(),
                     false,
                     row.get::<_, Option<String>>(8)?.as_deref(),
-                    output,
+                    row.get(25)?,
                     row.get(23)?,
                 )
             {

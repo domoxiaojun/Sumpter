@@ -457,6 +457,7 @@ struct EndpointProjectionRow {
     duration_ms: Option<i64>,
     ttfb_ms: Option<i64>,
     output_span_ms: Option<i64>,
+    output_speed_tokens: Option<i64>,
     request_purpose: Option<String>,
     usage_present: i64,
     input_tokens: Option<i64>,
@@ -480,7 +481,7 @@ fn load_endpoint_projection_rows(
                 request_purpose,usage_present,input_tokens,output_tokens,cache_read_input_tokens,\
                 cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
                 processed_input_tokens,processed_total_tokens,token_accounting_semantics,\
-                token_accounting_quality,output_span_ms FROM runtime_events{} ORDER BY seq ASC",
+                token_accounting_quality,output_span_ms,output_speed_tokens FROM runtime_events{} ORDER BY seq ASC",
         builder.where_sql()
     );
     let mut statement = transaction.prepare(&sql)?;
@@ -507,6 +508,7 @@ fn load_endpoint_projection_rows(
             processed_total_tokens: row.get(19)?,
             token_accounting_semantics: row.get(20)?,
             token_accounting_quality: row.get(21)?,
+            output_speed_tokens: row.get(23)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -544,6 +546,7 @@ impl EndpointAccumulator {
             duration_ms: row.duration_ms,
             ttfb_ms: row.ttfb_ms,
             output_span_ms: row.output_span_ms,
+            output_speed_tokens: row.output_speed_tokens,
             request_purpose: row.request_purpose.clone(),
             endpoint_id: None,
             effective_model: None,
@@ -566,7 +569,7 @@ impl EndpointAccumulator {
                 row.outcome.as_deref(),
                 false,
                 row.request_purpose.as_deref(),
-                row.output_tokens,
+                row.output_speed_tokens.or(row.output_tokens),
                 row.output_span_ms,
             ));
         }
@@ -697,7 +700,7 @@ fn output_speed_totals(
     base: &SqlFilter,
 ) -> QueryResult<super::OutputSpeedTotals> {
     let sql = format!(
-        "SELECT COALESCE(SUM(CASE WHEN {pred} THEN output_tokens ELSE 0 END),0),\
+        "SELECT COALESCE(SUM(CASE WHEN {pred} THEN COALESCE(output_speed_tokens, output_tokens) ELSE 0 END),0),\
                 COALESCE(SUM(CASE WHEN {pred} THEN output_span_ms ELSE 0 END),0),\
                 COALESCE(SUM(CASE WHEN {pred} THEN 1 ELSE 0 END),0)\
          FROM runtime_events{}",
@@ -795,7 +798,7 @@ fn analytics_dimension(
                       MAX(workspace_paths_json),
                       GROUP_CONCAT(DISTINCT COALESCE(project_name,project_id,'unidentified_project')),
                       GROUP_CONCAT(DISTINCT COALESCE({reported_client},'unrecorded_client')),
-                      SUM(CASE WHEN {output_speed_predicate} THEN output_tokens ELSE 0 END),
+                      SUM(CASE WHEN {output_speed_predicate} THEN COALESCE(output_speed_tokens, output_tokens) ELSE 0 END),
                       SUM(CASE WHEN {output_speed_predicate} THEN output_span_ms ELSE 0 END),
                       SUM(CASE WHEN {output_speed_predicate} THEN 1 ELSE 0 END)
                FROM runtime_events{where_sql}
@@ -906,6 +909,7 @@ fn analytics_token_metrics(
             duration_ms: row.get(3)?,
             ttfb_ms: row.get(4)?,
             output_span_ms: row.get(20)?,
+            output_speed_tokens: None,
             request_purpose: row.get(7)?,
             endpoint_id: None,
             effective_model: row.get(8)?,

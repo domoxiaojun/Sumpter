@@ -685,3 +685,368 @@ async fn output_speed_observes_upstream_deltas_and_rejects_a_single_burst() {
         assert_eq!(listed.output_tokens_per_second.is_some(), !burst);
     }
 }
+
+#[tokio::test]
+async fn output_speed_deducts_implicit_reasoning_and_retains_streamed_reasoning() {
+    for streamed_reasoning in [false, true] {
+        let fake = FakeTransport::new();
+        fake.push("a.example.com", Outcome::GatedSse);
+        let engine = engine_with(single_wire_config(Wire::Responses), fake.clone());
+        let response = engine
+            .handle_request(
+                loopback(),
+                "POST",
+                "/v1/responses",
+                vec![("content-type".into(), "application/json".into())],
+                Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5",
+                        "input": "hi",
+                        "stream": true,
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+        let tx = fake.gate_sender();
+        let mut stream = response.into_body().into_data_stream();
+
+        let send_and_drain =
+            |tx: &tokio::sync::mpsc::UnboundedSender<Result<Bytes, TransportError>>,
+             frame: &str| {
+                tx.send(Ok(Bytes::from(frame.to_owned()))).unwrap();
+            };
+
+        if !streamed_reasoning {
+            for text in ["hello ", "world ", "!"] {
+                send_and_drain(
+                    &tx,
+                    &format!(
+                        "event: response.output_text.delta\ndata: {}\n\n",
+                        json!({"type":"response.output_text.delta","delta":text})
+                    ),
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if text != "!" {
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                }
+            }
+        } else {
+            for step in ["thinking one ", "thinking two "] {
+                send_and_drain(
+                    &tx,
+                    &format!(
+                        "event: response.reasoning_summary_text.delta\ndata: {}\n\n",
+                        json!({"type":"response.reasoning_summary_text.delta","delta":step})
+                    ),
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(65)).await;
+            }
+            for text in ["answer ", "done"] {
+                send_and_drain(
+                    &tx,
+                    &format!(
+                        "event: response.output_text.delta\ndata: {}\n\n",
+                        json!({"type":"response.output_text.delta","delta":text})
+                    ),
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if text != "done" {
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                }
+            }
+        }
+
+        send_and_drain(
+            &tx,
+            &format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type":"response.completed",
+                    "response":{
+                        "id":"resp_reasoning",
+                        "status":"completed",
+                        "usage":{
+                            "input_tokens":10,
+                            "output_tokens":120,
+                            "output_tokens_details":{"reasoning_tokens":80}
+                        }
+                    }
+                })
+            ),
+        );
+        drop(tx);
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+
+        let runtime = runtime_of(&engine).await;
+        let event = runtime
+            .recent_events
+            .iter()
+            .find(|event| event.kind == "client")
+            .unwrap();
+        assert!(event.is_succeeded());
+        let trace = event.stream_trace.as_ref().unwrap();
+        let span = trace.output_span_ms.expect("measurable span");
+        assert!(span >= 100);
+        assert_eq!(trace.reasoning_output_observed, Some(streamed_reasoning));
+        let listed =
+            sumpter_engine::runtime_store::RuntimeEventListItem::from_change(1, 1, event.clone());
+        let observed_rate = listed.output_tokens_per_second.expect("speed calculated");
+        let expected_tokens = if streamed_reasoning { 120.0 } else { 40.0 };
+        let expected_rate = expected_tokens / (span as f64 / 1000.0);
+        assert!(
+            (observed_rate - expected_rate).abs() <= 0.5,
+            "streamed_reasoning={streamed_reasoning}: observed={observed_rate} expected={expected_rate} span={span}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn output_speed_deducts_server_tool_pause() {
+    let fake = FakeTransport::new();
+    fake.push("a.example.com", Outcome::GatedSse);
+    let engine = engine_with(single_wire_config(Wire::Responses), fake.clone());
+    let response = engine
+        .handle_request(
+            loopback(),
+            "POST",
+            "/v1/responses",
+            vec![("content-type".into(), "application/json".into())],
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-opus-5",
+                    "input": "hi",
+                    "stream": true,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let tx = fake.gate_sender();
+    let mut stream = response.into_body().into_data_stream();
+
+    let steps: Vec<(u64, &str)> = vec![
+        (
+            0,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello \"}\n\n",
+        ),
+        (
+            70,
+            "event: response.web_search_call.in_progress\ndata: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_1\"}\n\n",
+        ),
+        (
+            220,
+            "event: response.web_search_call.completed\ndata: {\"type\":\"response.web_search_call.completed\",\"item_id\":\"ws_1\"}\n\n",
+        ),
+        (
+            0,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world \"}\n\n",
+        ),
+        (
+            80,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+        ),
+    ];
+    for (delay_ms, frame) in steps {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        tx.send(Ok(Bytes::from(frame))).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    tx.send(Ok(Bytes::from(
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tool\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":40}}}\n\n",
+    )))
+    .unwrap();
+    drop(tx);
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+    }
+
+    let runtime = runtime_of(&engine).await;
+    let event = runtime
+        .recent_events
+        .iter()
+        .find(|event| event.kind == "client")
+        .unwrap();
+    assert!(event.is_succeeded());
+    let trace = event.stream_trace.as_ref().unwrap();
+    let pause = trace.server_tool_pause_ms.expect("server tool pause");
+    let span = trace.output_span_ms.expect("active output span");
+    assert!(pause >= 180, "pause={pause}");
+    assert!((100..320).contains(&span), "span={span} pause={pause}");
+    let listed =
+        sumpter_engine::runtime_store::RuntimeEventListItem::from_change(1, 1, event.clone());
+    assert!(listed.output_tokens_per_second.is_some());
+}
+
+#[tokio::test]
+async fn output_speed_observes_passthrough_openai_responses_stream() {
+    let fake = FakeTransport::new();
+    fake.push("a.example.com", Outcome::GatedSse);
+    let mut cfg = two_endpoint_config();
+    cfg.endpoints.truncate(1);
+    cfg.endpoints[0].protocol = EndpointProtocolMode::Auto;
+    cfg.endpoints[0].mappings = vec![ModelMapping {
+        client_pattern: "*".into(),
+        context: ContextMode::Standard,
+        failover_timeout_seconds: None,
+        thinking: ThinkingMode::Adaptive,
+        effort: None,
+        upstream_model: String::new(),
+        capabilities: Vec::new(),
+    }];
+    let engine = engine_with(cfg.normalized(), fake.clone());
+    let response = engine
+        .handle_request(
+            loopback(),
+            "POST",
+            "/v1/responses",
+            vec![("content-type".into(), "application/json".into())],
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "gpt-5",
+                    "input": "hi",
+                    "stream": true,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let tx = fake.gate_sender();
+    let mut stream = response.into_body().into_data_stream();
+
+    for (idx, text) in ["hello ", "from ", "passthrough"].iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+        }
+        tx.send(Ok(Bytes::from(format!(
+            "event: response.output_text.delta\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":text})
+        ))))
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    tx.send(Ok(Bytes::from(
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_pass\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":60}}}\n\n",
+    )))
+    .unwrap();
+    drop(tx);
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+    }
+
+    let runtime = runtime_of(&engine).await;
+    let event = runtime
+        .recent_events
+        .iter()
+        .find(|event| event.kind == "client")
+        .unwrap();
+    assert!(event.is_succeeded());
+    let span = event.stream_trace.as_ref().unwrap().output_span_ms.unwrap();
+    assert!(span >= 100, "span={span}");
+    let listed =
+        sumpter_engine::runtime_store::RuntimeEventListItem::from_change(1, 1, event.clone());
+    assert!(listed.output_tokens_per_second.is_some());
+}
+
+#[tokio::test]
+async fn live_telemetry_snapshot_tracks_active_stream_and_clears_after_completion() {
+    let fake = FakeTransport::new();
+    fake.push("a.example.com", Outcome::GatedSse);
+    let engine = engine_with(single_wire_config(Wire::Responses), fake.clone());
+    let response = engine
+        .handle_request(
+            loopback(),
+            "POST",
+            "/v1/responses",
+            vec![("content-type".into(), "application/json".into())],
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-opus-5",
+                    "input": "hi",
+                    "stream": true,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let tx = fake.gate_sender();
+    let mut stream = response.into_body().into_data_stream();
+
+    tx.send(Ok(Bytes::from(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_live\",\"status\":\"in_progress\"}}\n\n",
+    )))
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let waiting = engine.live_telemetry_snapshot();
+    assert_eq!(waiting.active_streams, 1);
+    assert_eq!(waiting.streams.len(), 1);
+    assert_eq!(waiting.streams[0].stage, "waiting_first_output");
+
+    let chunk_text = "word ".repeat(10);
+    for idx in 0..2 {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+        tx.send(Ok(Bytes::from(format!(
+            "event: response.output_text.delta\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":chunk_text})
+        ))))
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let live = engine.live_telemetry_snapshot();
+    assert_eq!(live.active_streams, 1);
+    assert_eq!(live.streams[0].stage, "streaming");
+    assert!(live.streams[0].output_tokens > 0);
+    assert!(live.streams[0].output_tokens_per_second.unwrap() > 0.0);
+    assert!(live.total_output_tokens_per_second > 0.0);
+
+    tx.send(Ok(Bytes::from(
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":25}}}\n\n",
+    )))
+    .unwrap();
+    drop(tx);
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+    }
+    let cleared = engine.live_telemetry_snapshot();
+    assert_eq!(cleared.active_streams, 0);
+    assert!(cleared.streams.is_empty());
+}

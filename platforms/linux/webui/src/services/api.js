@@ -660,7 +660,7 @@ class ApiService {
 
 export const api = new ApiService();
 
-export function openEventStream({ onRuntimeChange, onRuntimeEvent, onConfigReloaded, onConfigMigrated, onStatsReset, onProxyState, onModelCatalogUpdated, onModelMetadataUpdated, onStatus } = {}) {
+export function openEventStream({ onRuntimeChange, onRuntimeEvent, onLiveTelemetry, onConfigReloaded, onConfigMigrated, onStatsReset, onProxyState, onModelCatalogUpdated, onModelMetadataUpdated, onStatus } = {}) {
   if (isMock) {
     let timer = null;
     onStatus?.('open');
@@ -686,6 +686,8 @@ export function openEventStream({ onRuntimeChange, onRuntimeEvent, onConfigReloa
     source = new EventSource('/admin/api/events', { withCredentials: true });
     const runtime = (event) => parse(event, onRuntimeChange || onRuntimeEvent);
     source.addEventListener('runtime-change', runtime);
+    source.addEventListener('live-telemetry', (event) => parse(event, onLiveTelemetry));
+    source.addEventListener('live_telemetry', (event) => parse(event, onLiveTelemetry));
     source.addEventListener('config-reloaded', (event) => parse(event, onConfigReloaded));
     source.addEventListener('config_reloaded', (event) => parse(event, onConfigReloaded));
     source.addEventListener('config-migrated', (event) => parse(event, onConfigMigrated));
