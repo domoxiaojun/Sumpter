@@ -1,10 +1,12 @@
 //! Sessions implementation for the shared engine.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use sumpter_core::config_store::{ResourceBinding, StickySessionAssignment};
 use sumpter_core::routing::sticky;
@@ -53,6 +55,8 @@ pub(super) const DEFAULT_LIVE_SESSION_TTL_SECS: f64 = 900.0;
 pub(super) const DEFAULT_VIDEO_SESSION_TTL_SECS: f64 = 24.0 * 3600.0;
 pub(super) const MAX_RESOURCE_BINDING_ID_BYTES: usize = 128;
 pub(super) const MAX_RESOURCE_BINDING_TEXT_BYTES: usize = 256;
+pub(super) const MAX_COMPACTION_SEALS: usize = 1024;
+pub(super) const COMPACTION_SEAL_TTL_SECS: f64 = 24.0 * 3600.0;
 
 fn persistence_flush_slot() -> Arc<tokio::sync::Semaphore> {
     static SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
@@ -81,6 +85,55 @@ pub(super) struct LiveSessionEntry {
     /// omit `model`; retaining it prevents them from being re-routed through
     /// the standard Realtime default.
     pub(super) model: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CompactionSealEntry {
+    pub(super) endpoint_id: String,
+    pub(super) expires_at: f64,
+}
+
+pub(super) fn compaction_seal_digest(encrypted: &str) -> Option<String> {
+    let trimmed = encrypted.trim();
+    if trimmed.is_empty() || sumpter_core::thinking_compat::is_sumpter_reasoning_envelope(trimmed) {
+        return None;
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+fn contains_ascii_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn collect_compaction_seals_in_item(item: &Value, seals: &mut Vec<String>) {
+    if item.get("type").and_then(Value::as_str) == Some("compaction")
+        && let Some(encrypted) = item.get("encrypted_content").and_then(Value::as_str)
+        && !encrypted.trim().is_empty()
+    {
+        seals.push(encrypted.to_string());
+    }
+}
+
+fn collect_compaction_seals_in_value(value: &Value, seals: &mut Vec<String>) {
+    if let Some(item) = value.get("item") {
+        collect_compaction_seals_in_item(item, seals);
+    }
+    for array in [value.get("output"), value.pointer("/response/output")] {
+        if let Some(items) = array.and_then(Value::as_array) {
+            for item in items {
+                collect_compaction_seals_in_item(item, seals);
+            }
+        }
+    }
 }
 
 pub(super) fn valid_resource_binding_text(value: &str) -> bool {
@@ -928,5 +981,98 @@ impl Engine {
             0
         };
         Ok((removed, affinity_write_ms))
+    }
+
+    pub(super) fn register_compaction_seal(&self, encrypted: &str, endpoint_id: &str) {
+        let endpoint_id = endpoint_id.trim();
+        if endpoint_id.is_empty() {
+            return;
+        }
+        let Some(digest) = compaction_seal_digest(encrypted) else {
+            return;
+        };
+        let now = now_unix();
+        let mut seals = self.inner.compaction_seals.lock().unwrap();
+        seals.retain(|_, entry| entry.expires_at > now);
+        if seals.len() >= MAX_COMPACTION_SEALS
+            && !seals.contains_key(&digest)
+            && let Some(oldest) = seals
+                .iter()
+                .min_by(|(_, left), (_, right)| left.expires_at.total_cmp(&right.expires_at))
+                .map(|(key, _)| key.clone())
+        {
+            seals.remove(&oldest);
+        }
+        seals.insert(
+            digest,
+            CompactionSealEntry {
+                endpoint_id: endpoint_id.to_string(),
+                expires_at: now + COMPACTION_SEAL_TTL_SECS,
+            },
+        );
+    }
+
+    pub(super) fn compaction_seal_endpoint(&self, encrypted: &str) -> Option<String> {
+        let digest = compaction_seal_digest(encrypted)?;
+        let now = now_unix();
+        let mut seals = self.inner.compaction_seals.lock().unwrap();
+        seals.retain(|_, entry| entry.expires_at > now);
+        seals.get(&digest).map(|entry| entry.endpoint_id.clone())
+    }
+
+    pub(super) fn compaction_seal_endpoint_for_input(&self, items: &[Value]) -> Option<String> {
+        for item in items.iter().rev() {
+            if item.get("type").and_then(Value::as_str) == Some("compaction")
+                && let Some(encrypted) = item.get("encrypted_content").and_then(Value::as_str)
+                && let Some(endpoint_id) = self.compaction_seal_endpoint(encrypted)
+            {
+                return Some(endpoint_id);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn compaction_seal_endpoint_for_request(&self, body: &Value) -> Option<String> {
+        self.compaction_seal_endpoint_for_input(body.get("input").and_then(Value::as_array)?)
+    }
+
+    pub(super) fn register_compaction_seals_from_response(
+        &self,
+        body: &[u8],
+        observe_sse: bool,
+        endpoint_id: &str,
+    ) {
+        if endpoint_id.trim().is_empty()
+            || !contains_ascii_subslice(body, b"compaction")
+            || !contains_ascii_subslice(body, b"encrypted_content")
+        {
+            return;
+        }
+        let mut collected = Vec::new();
+        if observe_sse {
+            for raw_line in body.split(|&byte| byte == b'\n') {
+                let Ok(line) = std::str::from_utf8(raw_line) else {
+                    continue;
+                };
+                let trimmed = line.trim();
+                let payload = trimmed.strip_prefix("data:").map_or(trimmed, str::trim);
+                if payload.is_empty()
+                    || payload == "[DONE]"
+                    || !payload.contains("compaction")
+                    || !payload.contains("encrypted_content")
+                {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(payload) {
+                    collect_compaction_seals_in_value(&value, &mut collected);
+                }
+            }
+        } else if let Ok(value) = serde_json::from_slice::<Value>(body) {
+            collect_compaction_seals_in_value(&value, &mut collected);
+        }
+        for encrypted in collected {
+            self.register_compaction_seal(&encrypted, endpoint_id);
+        }
     }
 }

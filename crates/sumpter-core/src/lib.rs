@@ -19,7 +19,9 @@ pub mod request_policy;
 pub mod responses_observation;
 pub mod routing;
 pub mod scheduler;
+pub mod schema_normalize;
 pub mod stream_terminal;
+pub mod thinking_compat;
 pub mod warnings;
 
 pub use capability::ModelCapability;

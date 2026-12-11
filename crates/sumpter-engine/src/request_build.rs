@@ -801,7 +801,14 @@ fn rewrite_passthrough_model(
     kind: PassthroughKind,
     parsed_json: Option<&Value>,
 ) -> Bytes {
-    if upstream_model.is_empty() {
+    let envelope_prefix = sumpter_core::thinking_compat::REASONING_ENVELOPE_PREFIX.as_bytes();
+    let may_sanitize_responses = matches!(
+        kind,
+        PassthroughKind::Responses | PassthroughKind::ResponsesCompact
+    ) && raw
+        .windows(envelope_prefix.len())
+        .any(|window| window == envelope_prefix);
+    if upstream_model.is_empty() && !may_sanitize_responses {
         return raw.clone();
     }
     // Without an explicit JSON media type the payload is opaque.  In
@@ -844,10 +851,15 @@ fn rewrite_passthrough_model(
             .then(|| original.pointer("/session/model").and_then(Value::as_str))
             .flatten()
     });
-    if model == Some(upstream_model) {
+    if !may_sanitize_responses && model == Some(upstream_model) {
         return raw.clone();
     }
     let mut value = original.into_owned();
+    let sanitized = if may_sanitize_responses {
+        sumpter_core::thinking_compat::sanitize_responses_input_for_native_upstream(&mut value)
+    } else {
+        false
+    };
     let Some(object) = value.as_object_mut() else {
         return raw.clone();
     };
@@ -906,14 +918,17 @@ fn rewrite_passthrough_model(
             }
         }
         _ => {
-            if object
-                .get("model")
-                .and_then(Value::as_str)
-                .is_some_and(|model| model == upstream_model)
-            {
+            let model_unchanged = upstream_model.is_empty()
+                || object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|model| model == upstream_model);
+            if model_unchanged && !sanitized {
                 return raw.clone();
             }
-            object.insert("model".into(), json!(upstream_model));
+            if !upstream_model.is_empty() {
+                object.insert("model".into(), json!(upstream_model));
+            }
         }
     }
     crate::ingress::to_vec(&value)
@@ -1409,6 +1424,19 @@ fn rewrite_anthropic_body(
             }
             ThinkingMode::Passthrough => {}
         },
+    }
+    let thinking_disabled = options.effort == Some(ReasoningEffort::None)
+        || (options.effort.is_none() && options.thinking == ThinkingMode::Disabled);
+    sumpter_core::thinking_compat::sanitize_anthropic_messages_for_upstream(
+        &mut body,
+        thinking_disabled,
+    );
+    body.remove("_sumpter_reasoning_summary");
+    if let Some(output_config) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+        output_config.remove("verbosity");
+        if output_config.is_empty() {
+            body.remove("output_config");
+        }
     }
     crate::ingress::to_vec(&Value::Object(body)).unwrap_or_default()
 }
@@ -3033,4 +3061,137 @@ mod tests {
     // 保证 RoutePlanner 类型在本 crate 可见(联动编译检查)。
     #[allow(dead_code)]
     fn _planner_visible(_: RoutePlanner) {}
+
+    #[test]
+    fn native_responses_passthrough_strips_sumpter_reasoning_envelopes() {
+        let ep = endpoint(
+            ProviderProtocol::OpenAIResponses,
+            ContextMode::Standard,
+            ThinkingMode::Passthrough,
+        );
+        let raw_payload = json!({
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "encrypted_content": "sumpter.v1.{\"thinking\":\"secret\",\"signature\":\"sig\"}"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "continue"}]
+                }
+            ]
+        });
+        let raw_bytes = Bytes::from(serde_json::to_vec(&raw_payload).unwrap());
+        let build = build_outbound(
+            &ep,
+            &request("gpt-5"),
+            &[],
+            "POST",
+            "/v1/responses",
+            "k",
+            RequestPurpose::Standard,
+            Some(PassthroughRequest {
+                kind: PassthroughKind::Responses,
+                body: raw_bytes,
+                content_type: Some("application/json"),
+                stream: false,
+            }),
+            None,
+        );
+        let forwarded: Value = serde_json::from_slice(&build.request.body).unwrap();
+        let input = forwarded["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "message");
+    }
+
+    #[test]
+    fn anthropic_thinking_disabled_sanitizes_history_blocks() {
+        let ep = endpoint(
+            ProviderProtocol::Anthropic,
+            ContextMode::Standard,
+            ThinkingMode::Disabled,
+        );
+        let req = RoutingRequest::from_value(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "inner", "signature": "sig-valid"},
+                    {"type": "redacted_thinking", "data": "cipher"},
+                    {"type": "text", "text": "hello"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let build = build_outbound(
+            &ep,
+            &req,
+            &[],
+            "POST",
+            "/v1/messages",
+            "k",
+            RequestPurpose::Standard,
+            None,
+            None,
+        );
+        let forwarded: Value = serde_json::from_slice(&build.request.body).unwrap();
+        assert_eq!(
+            forwarded["messages"][1]["content"],
+            json!([{"type": "text", "text": "hello"}])
+        );
+    }
+
+    #[test]
+    fn anthropic_body_strips_internal_reasoning_summary_and_verbosity() {
+        let ep = endpoint(
+            ProviderProtocol::Anthropic,
+            ContextMode::Standard,
+            ThinkingMode::Passthrough,
+        );
+        let req = RoutingRequest::from_value(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}],
+            "_sumpter_reasoning_summary": "detailed",
+            "output_config": {"effort": "high", "verbosity": "low"}
+        }))
+        .unwrap();
+        let build = build_outbound(
+            &ep,
+            &req,
+            &[],
+            "POST",
+            "/v1/messages",
+            "k",
+            RequestPurpose::Standard,
+            None,
+            None,
+        );
+        let forwarded: Value = serde_json::from_slice(&build.request.body).unwrap();
+        assert!(forwarded.get("_sumpter_reasoning_summary").is_none());
+        assert_eq!(forwarded["output_config"], json!({"effort": "high"}));
+
+        let verbosity_only = RoutingRequest::from_value(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"verbosity": "low"}
+        }))
+        .unwrap();
+        let build_only = build_outbound(
+            &ep,
+            &verbosity_only,
+            &[],
+            "POST",
+            "/v1/messages",
+            "k",
+            RequestPurpose::Standard,
+            None,
+            None,
+        );
+        let forwarded_only: Value = serde_json::from_slice(&build_only.request.body).unwrap();
+        assert!(forwarded_only.get("output_config").is_none());
+    }
 }

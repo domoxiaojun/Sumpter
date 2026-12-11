@@ -271,6 +271,22 @@ fn is_pre_execution_rejection(failure: Option<&FailureInfo>) -> bool {
     failure
         .is_some_and(|failure| matches!(failure.upstream_status_code, Some(401 | 402 | 403 | 429)))
 }
+
+pub(super) fn prioritize_compaction_seal_endpoint(
+    endpoints: &mut [PlannedEndpoint],
+    preferred_endpoint_id: Option<&str>,
+) {
+    let Some(preferred) = preferred_endpoint_id else {
+        return;
+    };
+    if let Some(pos) = endpoints
+        .iter()
+        .position(|endpoint| endpoint.endpoint_id == preferred)
+        && pos > 0
+    {
+        endpoints[..=pos].rotate_right(1);
+    }
+}
 impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_planned(
@@ -880,8 +896,38 @@ impl Engine {
         let session_key = sticky_key.session_key();
         // Conversation candidates have already passed source and target checks
         // above. Opaque resources are native and need no bridge validation.
+        let compaction_seal_endpoint = if matches!(
+            passthrough_kind,
+            Some(PassthroughKind::Responses | PassthroughKind::ResponsesCompact)
+        ) {
+            let owned_body = if translation_body.is_none()
+                && inbound_body
+                    .windows(b"compaction".len())
+                    .any(|window| window == b"compaction")
+            {
+                serde_json::from_slice::<Value>(&inbound_body).ok()
+            } else {
+                None
+            };
+            translation_body
+                .or(owned_body.as_ref())
+                .and_then(|body| body.get("input"))
+                .or_else(|| request.raw.get("input"))
+                .and_then(Value::as_array)
+                .and_then(|items| self.compaction_seal_endpoint_for_input(items))
+        } else {
+            None
+        };
+        prioritize_compaction_seal_endpoint(
+            &mut plan.endpoints,
+            compaction_seal_endpoint.as_deref(),
+        );
         let candidates = plan.endpoints.clone();
-        let initial_ordered = self.ordered_endpoint_candidates(&candidates, &session_key, true);
+        let mut initial_ordered = self.ordered_endpoint_candidates(&candidates, &session_key, true);
+        prioritize_compaction_seal_endpoint(
+            &mut initial_ordered,
+            compaction_seal_endpoint.as_deref(),
+        );
         // 路由计划定型且粘性排序已完成：此时首选入口已经确定，虽然尚未真正
         // 发起网络尝试。先写入候选协议，accepted/failover 后仍由 guard 用实际
         // 胜出入口覆盖，避免长时间等待首响应时三元组一直为空。
@@ -1022,6 +1068,7 @@ impl Engine {
             &request,
             initial_ordered,
             session_key,
+            compaction_seal_endpoint.as_deref(),
             &mut completion,
             method,
             path_and_query,
@@ -1186,6 +1233,7 @@ impl Engine {
         request: &RoutingRequest,
         candidates: Vec<PlannedEndpoint>,
         session_key: sticky::SessionKey,
+        compaction_seal_endpoint: Option<&str>,
         completion: &mut Option<CompletionGuard>,
         method: &str,
         path_and_query: &str,
@@ -1299,7 +1347,8 @@ impl Engine {
                 .as_ref()
                 .and_then(|client| client.passthrough.as_ref().map(|_| client.passthrough_kind)),
         );
-        let ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false);
+        let mut ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false);
+        prioritize_compaction_seal_endpoint(&mut ordered, compaction_seal_endpoint);
         let initial_group = ordered
             .first()
             .map(|endpoint| endpoint.scheduling_group().to_string())
@@ -1324,7 +1373,8 @@ impl Engine {
         }
         // A concurrent first request may have established another assignment.
         // Re-read it before calculating this request's retry-group boundary.
-        let ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false);
+        let mut ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false);
+        prioritize_compaction_seal_endpoint(&mut ordered, compaction_seal_endpoint);
         let initial_group = ordered
             .first()
             .map(|endpoint| endpoint.scheduling_group().to_string())
@@ -1402,6 +1452,7 @@ impl Engine {
             guard.set_round(round);
             let mut round_ordered =
                 self.ordered_endpoint_candidates(&candidates, &session_key, false);
+            prioritize_compaction_seal_endpoint(&mut round_ordered, compaction_seal_endpoint);
             let round_sticky_endpoint_count = if sticky_enabled {
                 round_ordered
                     .iter()
@@ -2914,5 +2965,31 @@ mod random_sticky_tests {
         assert_eq!(reselected[0].endpoint_id, "a");
         drop(restored);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compaction_seal_affinity_promotes_origin_endpoint_first_stably() {
+        let mut candidates = [
+            endpoint("ep_a", 0, ModelGroupSchedulingStrategy::RoundRobinSticky),
+            endpoint("ep_b", 0, ModelGroupSchedulingStrategy::RoundRobinSticky),
+            endpoint("ep_c", 1, ModelGroupSchedulingStrategy::RoundRobinSticky),
+        ];
+        prioritize_compaction_seal_endpoint(&mut candidates, Some("ep_b"));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|ep| ep.endpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ep_b", "ep_a", "ep_c"]
+        );
+
+        prioritize_compaction_seal_endpoint(&mut candidates, Some("missing"));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|ep| ep.endpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ep_b", "ep_a", "ep_c"]
+        );
     }
 }

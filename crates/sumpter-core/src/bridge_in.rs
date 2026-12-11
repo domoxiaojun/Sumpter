@@ -13,13 +13,9 @@ use crate::bridge::{
     BridgeTerminal, SseBlockBuffer, SseBridge, TranslationError, canonical_json, data_payload,
 };
 use crate::model_name::{self, ReasoningEffort};
+use crate::thinking_compat::{REASONING_ENVELOPE_PREFIX, is_valid_anthropic_signature};
 
-/// 本桥自己的推理封装前缀。
-///
-/// 只解自己产生的内容:真实 Anthropic 的签名或别的上游的密文不是我们编码的,解不出来
-/// 就不该假装能解 —— 把无法回放的密文当成可回放的历史送上去,比明确拒绝更危险。
-const REASONING_ENVELOPE_PREFIX: &str = "sumpter.v1.";
-
+/// 桥内封装的推理历史解码结果（只解自己签发的 `sumpter.v1.` 信封）。
 enum DecodedReasoning {
     Thinking { thinking: String, signature: String },
     Redacted { data: String },
@@ -263,6 +259,7 @@ fn openai_output_config(
     object: &Map<String, Value>,
     responses: bool,
 ) -> Result<Option<Value>, TranslationError> {
+    let mut verbosity: Option<&str> = None;
     let (format, path) = if responses {
         let Some(text) = object.get("text").filter(|value| !value.is_null()) else {
             return Ok(None);
@@ -271,46 +268,73 @@ fn openai_output_config(
             .as_object()
             .ok_or_else(|| TranslationError::InvalidInput("text must be an object".into()))?;
         for key in text.keys() {
-            if key != "format" {
+            if !matches!(key.as_str(), "format" | "verbosity") {
                 return Err(TranslationError::UnsupportedField(format!("text.{key}")));
             }
+        }
+        if let Some(raw_verbosity) = text.get("verbosity").filter(|value| !value.is_null()) {
+            let Some(level) = raw_verbosity.as_str() else {
+                return Err(TranslationError::InvalidInput(
+                    "text.verbosity must be low, medium, or high".into(),
+                ));
+            };
+            if !matches!(level, "low" | "medium" | "high") {
+                return Err(TranslationError::InvalidInput(
+                    "text.verbosity must be low, medium, or high".into(),
+                ));
+            }
+            verbosity = Some(level);
         }
         (text.get("format"), "text.format")
     } else {
         (object.get("response_format"), "response_format")
     };
-    let Some(format) = format.filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let format = format
-        .as_object()
-        .ok_or_else(|| TranslationError::InvalidInput(format!("{path} must be an object")))?;
-    match format.get("type").and_then(Value::as_str) {
-        Some("text") if format.len() == 1 => return Ok(None),
-        Some("json_schema") => {}
-        _ => return Err(TranslationError::UnsupportedField(format!("{path}.type"))),
-    }
-    let mut normalized = if responses {
-        Value::Object(format.clone())
-    } else {
-        for key in format.keys() {
-            if !matches!(key.as_str(), "type" | "json_schema") {
-                return Err(TranslationError::UnsupportedField(format!("{path}.{key}")));
+    let normalized_format = if let Some(format) = format.filter(|value| !value.is_null()) {
+        let format = format
+            .as_object()
+            .ok_or_else(|| TranslationError::InvalidInput(format!("{path} must be an object")))?;
+        match format.get("type").and_then(Value::as_str) {
+            Some("text") if format.len() == 1 => None,
+            Some("json_schema") => {
+                let mut normalized = if responses {
+                    Value::Object(format.clone())
+                } else {
+                    for key in format.keys() {
+                        if !matches!(key.as_str(), "type" | "json_schema") {
+                            return Err(TranslationError::UnsupportedField(format!(
+                                "{path}.{key}"
+                            )));
+                        }
+                    }
+                    Value::Object(
+                        format
+                            .get("json_schema")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .ok_or_else(|| {
+                                TranslationError::InvalidInput(format!(
+                                    "{path}.json_schema must be an object"
+                                ))
+                            })?,
+                    )
+                };
+                normalized["type"] = json!("json_schema");
+                crate::bridge::json_schema_format(&normalized)?;
+                Some(normalized)
             }
+            _ => return Err(TranslationError::UnsupportedField(format!("{path}.type"))),
         }
-        Value::Object(
-            format
-                .get("json_schema")
-                .and_then(Value::as_object)
-                .cloned()
-                .ok_or_else(|| {
-                    TranslationError::InvalidInput(format!("{path}.json_schema must be an object"))
-                })?,
-        )
+    } else {
+        None
     };
-    normalized["type"] = json!("json_schema");
-    crate::bridge::json_schema_format(&normalized)?;
-    Ok(Some(json!({"format": normalized})))
+    let mut config = Map::new();
+    if let Some(format) = normalized_format {
+        config.insert("format".into(), format);
+    }
+    if let Some(level) = verbosity {
+        config.insert("verbosity".into(), json!(level));
+    }
+    Ok((!config.is_empty()).then_some(Value::Object(config)))
 }
 
 /// 检查 chat/completions → Anthropic 的可转换能力。
@@ -467,6 +491,15 @@ pub fn check_responses_to_anthropic(body: &Value) -> Result<(), TranslationError
                 });
                 match item_type {
                     "message" => {
+                        if let Some(phase) = item.get("phase").filter(|value| !value.is_null())
+                            && !phase
+                                .as_str()
+                                .is_some_and(|value| matches!(value, "commentary" | "final_answer"))
+                        {
+                            return Err(TranslationError::InvalidInput(format!(
+                                "input[{index}].phase must be commentary or final_answer"
+                            )));
+                        }
                         let role = required_string(item, "role")?;
                         match role {
                             "system" | "developer" => {
@@ -578,7 +611,7 @@ pub fn check_responses_to_anthropic(body: &Value) -> Result<(), TranslationError
             .as_object()
             .ok_or_else(|| TranslationError::InvalidInput("reasoning must be an object".into()))?;
         for key in reasoning.keys() {
-            if key != "effort" {
+            if !matches!(key.as_str(), "effort" | "summary") {
                 return Err(TranslationError::UnsupportedField(format!(
                     "reasoning.{key}"
                 )));
@@ -593,6 +626,16 @@ pub fn check_responses_to_anthropic(body: &Value) -> Result<(), TranslationError
         {
             return Err(TranslationError::InvalidInput(
                 "reasoning.effort is not supported".into(),
+            ));
+        }
+        if let Some(summary) = reasoning.get("summary")
+            && !summary.is_null()
+            && !summary
+                .as_str()
+                .is_some_and(|value| matches!(value, "auto" | "concise" | "detailed"))
+        {
+            return Err(TranslationError::InvalidInput(
+                "reasoning.summary must be auto, concise, or detailed".into(),
             ));
         }
     }
@@ -957,7 +1000,7 @@ pub fn responses_to_anthropic(body: &Value) -> Result<Value, String> {
                                 thinking,
                                 signature,
                             }) => {
-                                if !signature.is_empty() {
+                                if is_valid_anthropic_signature(Some(&signature)) {
                                     push_block(
                                         &mut messages,
                                         "assistant",
@@ -1011,6 +1054,14 @@ pub fn responses_to_anthropic(body: &Value) -> Result<Value, String> {
     copy_number(object, &mut out, "top_p");
     if let Ok(Some(config)) = openai_output_config(object, true) {
         out.insert("output_config".into(), config);
+    }
+    if let Some(summary) = object
+        .get("reasoning")
+        .and_then(|r| r.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|value| matches!(*value, "auto" | "concise" | "detailed"))
+    {
+        out.insert("_sumpter_reasoning_summary".into(), json!(summary));
     }
     let tools = responses_tools(object.get("tools"));
     if !tools.is_empty() {
@@ -1420,6 +1471,8 @@ pub struct ChatClientBridge {
     items: Vec<(i64, OutItem)>,
     tool_count: usize,
     input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
     output_tokens: i64,
     stop_reason: String,
     finished: bool,
@@ -1439,6 +1492,8 @@ impl ChatClientBridge {
             items: Vec::new(),
             tool_count: 0,
             input_tokens: 0,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
             output_tokens: 0,
             stop_reason: "end_turn".into(),
             finished: false,
@@ -1495,12 +1550,24 @@ impl ChatClientBridge {
                 if let Some(model) = message.get("model").and_then(Value::as_str) {
                     self.model = model.to_string();
                 }
-                if let Some(tokens) = message
-                    .get("usage")
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    self.input_tokens = tokens;
+                if let Some(usage) = message.get("usage") {
+                    if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_i64) {
+                        self.input_tokens = tokens;
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_read_input_tokens = Some(tokens);
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_creation_input_tokens = Some(tokens);
+                    }
                 }
                 if self.stream && !self.role_sent {
                     self.role_sent = true;
@@ -1664,22 +1731,30 @@ impl ChatClientBridge {
                 {
                     self.stop_reason = stop.to_string();
                 }
-                if let Some(tokens) = event
-                    .get("usage")
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    self.output_tokens = tokens;
-                }
-                // 输入量只有到流末尾才确定:`message_start` 发得太早,那时上游还没报
-                // usage,值仍是 0。只读 message_start 会让双桥(如 Chat 客户端经
-                // Responses 上游)把 input 记成 0。
-                if let Some(tokens) = event
-                    .get("usage")
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    self.input_tokens = tokens;
+                if let Some(usage) = event.get("usage") {
+                    if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_i64) {
+                        self.output_tokens = tokens;
+                    }
+                    // 输入量只有到流末尾才确定:`message_start` 发得太早,那时上游还没报
+                    // usage,值仍是 0。只读 message_start 会让双桥(如 Chat 客户端经
+                    // Responses 上游)把 input 记成 0。
+                    if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_i64) {
+                        self.input_tokens = tokens;
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_read_input_tokens = Some(tokens);
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_creation_input_tokens = Some(tokens);
+                    }
                 }
             }
             "message_stop" => {
@@ -1692,11 +1767,18 @@ impl ChatClientBridge {
     }
 
     fn usage_json(&self) -> Value {
-        json!({
-            "prompt_tokens": self.input_tokens,
+        let total_input = self.input_tokens
+            + self.cache_read_input_tokens.unwrap_or(0)
+            + self.cache_creation_input_tokens.unwrap_or(0);
+        let mut usage = json!({
+            "prompt_tokens": total_input,
             "completion_tokens": self.output_tokens,
-            "total_tokens": self.input_tokens + self.output_tokens,
-        })
+            "total_tokens": total_input + self.output_tokens,
+        });
+        if let Some(cached) = self.cache_read_input_tokens {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
+        }
+        usage
     }
 
     /// 收尾:stream 出 finish chunk(带 usage)+ [DONE];非流式出完整 chat.completion。
@@ -1833,6 +1915,8 @@ pub struct ResponsesClientBridge {
     created_sent: bool,
     items: Vec<(i64, String, OutItem)>,
     input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
     output_tokens: i64,
     stop_reason: String,
     finished: bool,
@@ -1851,6 +1935,8 @@ impl ResponsesClientBridge {
             created_sent: false,
             items: Vec::new(),
             input_tokens: 0,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
             output_tokens: 0,
             stop_reason: "end_turn".into(),
             finished: false,
@@ -1871,11 +1957,18 @@ impl ResponsesClientBridge {
             response["incomplete_details"] = json!({"reason": "max_output_tokens"});
         }
         if with_usage {
-            response["usage"] = json!({
-                "input_tokens": self.input_tokens,
+            let total_input = self.input_tokens
+                + self.cache_read_input_tokens.unwrap_or(0)
+                + self.cache_creation_input_tokens.unwrap_or(0);
+            let mut usage = json!({
+                "input_tokens": total_input,
                 "output_tokens": self.output_tokens,
-                "total_tokens": self.input_tokens + self.output_tokens,
+                "total_tokens": total_input + self.output_tokens,
             });
+            if let Some(cached) = self.cache_read_input_tokens {
+                usage["input_tokens_details"] = json!({"cached_tokens": cached});
+            }
+            response["usage"] = usage;
         }
         response
     }
@@ -1887,24 +1980,30 @@ impl ResponsesClientBridge {
             .unwrap_or(self.items.len())
     }
 
-    fn item_json(item_id: &str, item: &OutItem, completed: bool) -> Value {
+    fn item_json(item_id: &str, item: &OutItem, completed: bool, phase: Option<&str>) -> Value {
         let status = if completed {
             "completed"
         } else {
             "in_progress"
         };
         match item {
-            OutItem::Text { text } => json!({
-                "type": "message",
-                "id": item_id,
-                "role": "assistant",
-                "status": status,
-                "content": if completed {
-                    json!([{"type": "output_text", "text": text, "annotations": []}])
-                } else {
-                    json!([])
-                },
-            }),
+            OutItem::Text { text } => {
+                let mut msg = json!({
+                    "type": "message",
+                    "id": item_id,
+                    "role": "assistant",
+                    "status": status,
+                    "content": if completed {
+                        json!([{"type": "output_text", "text": text, "annotations": []}])
+                    } else {
+                        json!([])
+                    },
+                });
+                if let Some(phase) = phase {
+                    msg["phase"] = json!(phase);
+                }
+                msg
+            }
             OutItem::Thinking { text, signature } => {
                 let mut item = json!({
                     "type": "reasoning",
@@ -1976,12 +2075,24 @@ impl ResponsesClientBridge {
                 if let Some(model) = message.get("model").and_then(Value::as_str) {
                     self.model = model.to_string();
                 }
-                if let Some(tokens) = message
-                    .get("usage")
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    self.input_tokens = tokens;
+                if let Some(usage) = message.get("usage") {
+                    if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_i64) {
+                        self.input_tokens = tokens;
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_read_input_tokens = Some(tokens);
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_creation_input_tokens = Some(tokens);
+                    }
                 }
                 if self.stream && !self.created_sent {
                     self.created_sent = true;
@@ -2049,7 +2160,7 @@ impl ResponsesClientBridge {
                     out.extend(responses_frame(&json!({
                         "type": "response.output_item.added",
                         "output_index": output_index,
-                        "item": Self::item_json(&item_id, &item, false),
+                        "item": Self::item_json(&item_id, &item, false, None),
                     })));
                     if let OutItem::Text { .. } = item {
                         out.extend(responses_frame(&json!({
@@ -2183,7 +2294,7 @@ impl ResponsesClientBridge {
                     out.extend(responses_frame(&json!({
                         "type": "response.output_item.done",
                         "output_index": output_index,
-                        "item": Self::item_json(item_id, item, true),
+                        "item": Self::item_json(item_id, item, true, None),
                     })));
                 }
             }
@@ -2195,22 +2306,30 @@ impl ResponsesClientBridge {
                 {
                     self.stop_reason = stop.to_string();
                 }
-                if let Some(tokens) = event
-                    .get("usage")
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    self.output_tokens = tokens;
-                }
-                // 输入量只有到流末尾才确定:`message_start` 发得太早,那时上游还没报
-                // usage,值仍是 0。只读 message_start 会让双桥(如 Chat 客户端经
-                // Responses 上游)把 input 记成 0。
-                if let Some(tokens) = event
-                    .get("usage")
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Value::as_i64)
-                {
-                    self.input_tokens = tokens;
+                if let Some(usage) = event.get("usage") {
+                    if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_i64) {
+                        self.output_tokens = tokens;
+                    }
+                    // 输入量只有到流末尾才确定:`message_start` 发得太早,那时上游还没报
+                    // usage,值仍是 0。只读 message_start 会让双桥(如 Chat 客户端经
+                    // Responses 上游)把 input 记成 0。
+                    if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_i64) {
+                        self.input_tokens = tokens;
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_read_input_tokens = Some(tokens);
+                    }
+                    if let Some(tokens) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&value| value >= 0)
+                    {
+                        self.cache_creation_input_tokens = Some(tokens);
+                    }
                 }
             }
             "message_stop" => {
@@ -2241,7 +2360,20 @@ impl ResponsesClientBridge {
         let output: Vec<Value> = self
             .items
             .iter()
-            .map(|(_, item_id, item)| Self::item_json(item_id, item, true))
+            .enumerate()
+            .map(|(idx, (_, item_id, item))| {
+                let phase = matches!(item, OutItem::Text { .. }).then(|| {
+                    let has_following_tool = self.items[idx + 1..]
+                        .iter()
+                        .any(|(_, _, next)| matches!(next, OutItem::Tool { .. }));
+                    if self.stop_reason == "tool_use" || has_following_tool {
+                        "commentary"
+                    } else {
+                        "final_answer"
+                    }
+                });
+                Self::item_json(item_id, item, true, phase)
+            })
             .collect();
         let response = self.response_json(status, output, true);
         if self.stream {

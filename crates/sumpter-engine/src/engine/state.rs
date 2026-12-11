@@ -19,7 +19,8 @@ use super::capture::{
 };
 use super::events::EngineNotice;
 use super::sessions::{
-    LiveSessionEntry, RealtimeClientSecretEntry, SessionStickyEntry, prune_session_sticky,
+    CompactionSealEntry, LiveSessionEntry, RealtimeClientSecretEntry, SessionStickyEntry,
+    prune_session_sticky,
 };
 use crate::boundary::{EngineServices, PlatformBoundary};
 use crate::model_catalog::ModelCatalogStatus;
@@ -91,6 +92,7 @@ pub struct EngineInner {
     pub(super) realtime_client_secrets: Mutex<HashMap<String, RealtimeClientSecretEntry>>,
     pub(super) live_sessions: Mutex<HashMap<String, LiveSessionEntry>>,
     pub(super) video_sessions: Mutex<HashMap<String, LiveSessionEntry>>,
+    pub(super) compaction_seals: Mutex<HashMap<String, CompactionSealEntry>>,
     pub(super) live_telemetry: Mutex<HashMap<String, super::output_timing::ObservedOutputTiming>>,
 }
 
@@ -298,6 +300,7 @@ impl Engine {
                 realtime_client_secrets: Mutex::new(HashMap::new()),
                 live_sessions: Mutex::new(live_sessions),
                 video_sessions: Mutex::new(video_sessions),
+                compaction_seals: Mutex::new(HashMap::new()),
                 live_telemetry: Mutex::new(HashMap::new()),
             }),
         };

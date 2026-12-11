@@ -69,6 +69,9 @@ struct RelayState {
     video_session_body: Option<Vec<u8>>,
     video_session_endpoint_id: Option<String>,
     video_session_model: Option<String>,
+    compaction_seal_buffer: Option<Vec<u8>>,
+    compaction_seal_line_overflow: bool,
+    compaction_seal_endpoint_id: Option<String>,
     idle_timeout: Option<Duration>,
     prefetched: Option<(usize, tokio::time::Instant)>,
     guard: CompletionGuard,
@@ -144,6 +147,54 @@ impl RelayState {
         }
     }
 
+    fn observe_compaction_bytes(&mut self, data: &[u8]) {
+        const MAX_COMPACTION_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+        if self.compaction_seal_buffer.is_none() || self.compaction_seal_endpoint_id.is_none() {
+            return;
+        }
+        if !self.observe_sse {
+            if let Some(buffer) = &mut self.compaction_seal_buffer
+                && !self.compaction_seal_line_overflow
+            {
+                if buffer.len().saturating_add(data.len()) <= MAX_COMPACTION_CAPTURE_BYTES {
+                    buffer.extend_from_slice(data);
+                } else {
+                    buffer.clear();
+                    self.compaction_seal_line_overflow = true;
+                }
+            }
+            return;
+        }
+        // SSE 流逐行提取包含 compaction 密文的事件帧，避免长响应累积整段正文内存。
+        let mut pending_lines: Vec<Vec<u8>> = Vec::new();
+        if let Some(buffer) = &mut self.compaction_seal_buffer {
+            for &byte in data {
+                if byte == b'\n' {
+                    if self.compaction_seal_line_overflow {
+                        buffer.clear();
+                        self.compaction_seal_line_overflow = false;
+                    } else if !buffer.is_empty() {
+                        pending_lines.push(std::mem::take(buffer));
+                    }
+                } else if !self.compaction_seal_line_overflow {
+                    if buffer.len() < MAX_COMPACTION_CAPTURE_BYTES {
+                        buffer.push(byte);
+                    } else {
+                        buffer.clear();
+                        self.compaction_seal_line_overflow = true;
+                    }
+                }
+            }
+        }
+        if let Some(endpoint_id) = self.compaction_seal_endpoint_id.as_deref() {
+            for line in pending_lines {
+                self.guard
+                    .engine
+                    .register_compaction_seals_from_response(&line, true, endpoint_id);
+            }
+        }
+    }
+
     fn process_decoded(&mut self, data: &[u8], output: &mut Vec<u8>) {
         if let Some(tracker) = &mut self.upstream_summary_tracker {
             if self.upstream_observe_sse {
@@ -153,6 +204,7 @@ impl RelayState {
             }
             self.guard.record_response_summary(tracker);
         }
+        self.observe_compaction_bytes(data);
         if self.bridge.is_some() || self.client_bridge.is_some() {
             let mut out = self
                 .bridge
@@ -287,6 +339,19 @@ impl RelayState {
                 .engine
                 .register_live_session(&call_id, endpoint_id, model);
         }
+        if let (Some(buffer), Some(endpoint_id)) = (
+            self.compaction_seal_buffer.take(),
+            self.compaction_seal_endpoint_id.take(),
+        ) && !self.compaction_seal_line_overflow
+            && !buffer.is_empty()
+        {
+            self.guard.engine.register_compaction_seals_from_response(
+                &buffer,
+                self.observe_sse,
+                &endpoint_id,
+            );
+        }
+        self.compaction_seal_line_overflow = false;
     }
 }
 
@@ -652,6 +717,15 @@ impl Engine {
         let compressed = response_decoder
             .as_ref()
             .is_some_and(ResponseDecoder::is_compressed);
+        let capture_compaction_seal = response.status == 200
+            && endpoint.protocol == ProviderProtocol::OpenAIResponses
+            && passthrough
+            && client_out.as_ref().is_some_and(|client| {
+                matches!(
+                    client.passthrough_kind,
+                    PassthroughKind::Responses | PassthroughKind::ResponsesCompact
+                )
+            });
         let state = RelayState {
             upstream: response.stream,
             response_decoder,
@@ -687,6 +761,10 @@ impl Engine {
             .then(Vec::new),
             video_session_endpoint_id: video_create.then(|| endpoint.endpoint_id.clone()),
             video_session_model: video_create.then(|| endpoint.routed_model.clone()),
+            compaction_seal_buffer: capture_compaction_seal.then(Vec::new),
+            compaction_seal_line_overflow: false,
+            compaction_seal_endpoint_id: capture_compaction_seal
+                .then(|| endpoint.endpoint_id.clone()),
             idle_timeout,
             prefetched,
             guard,

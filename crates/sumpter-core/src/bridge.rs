@@ -292,6 +292,23 @@ pub fn output_config_effort(request: &RoutingRequest) -> Option<ReasoningEffort>
         .and_then(ReasoningEffort::parse)
 }
 
+fn output_config_verbosity(request: &RoutingRequest) -> Option<&str> {
+    request
+        .raw
+        .get("output_config")
+        .and_then(|value| value.get("verbosity"))
+        .and_then(Value::as_str)
+        .filter(|verbosity| matches!(*verbosity, "low" | "medium" | "high"))
+}
+
+fn internal_reasoning_summary(request: &RoutingRequest) -> Option<&str> {
+    request
+        .raw
+        .get("_sumpter_reasoning_summary")
+        .and_then(Value::as_str)
+        .filter(|summary| matches!(*summary, "auto" | "concise" | "detailed"))
+}
+
 /// 结构化输出格式(Anthropic `output_config.format`)。
 ///
 /// 只接受 `json_schema`;`schema` 必须是对象,且对象内不出现未处理的键 —— 静默丢弃
@@ -371,6 +388,17 @@ fn validate_output_config(request: &RoutingRequest) -> Result<(), TranslationErr
                     json_schema_format(value)?;
                 }
             }
+            "verbosity" => {
+                if !value.is_null()
+                    && !value
+                        .as_str()
+                        .is_some_and(|verbosity| matches!(verbosity, "low" | "medium" | "high"))
+                {
+                    return Err(TranslationError::InvalidInput(
+                        "output_config.verbosity must be low, medium, or high".into(),
+                    ));
+                }
+            }
             other => {
                 return Err(TranslationError::UnsupportedField(format!(
                     "output_config.{other}"
@@ -388,6 +416,19 @@ pub(crate) fn validate_output_config_for_target(
     target: ProviderProtocol,
 ) -> Result<(), TranslationError> {
     validate_output_config(request)?;
+    if !matches!(
+        target,
+        ProviderProtocol::OpenAIResponses | ProviderProtocol::Anthropic
+    ) && request
+        .raw
+        .get("output_config")
+        .and_then(|value| value.get("verbosity"))
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(TranslationError::UnsupportedField(
+            "output_config.verbosity".into(),
+        ));
+    }
     if matches!(
         target,
         ProviderProtocol::Anthropic | ProviderProtocol::Gemini
@@ -410,7 +451,15 @@ pub(crate) fn validate_output_config_for_target(
 fn openai_output_format(request: &RoutingRequest) -> Option<Value> {
     let schema = output_config_schema(request)?;
     let source = request.raw.get("output_config")?.get("format")?;
-    let mut format = json!({"type": "json_schema", "name": JSON_SCHEMA_NAME, "schema": schema});
+    let strict = source.get("strict").and_then(Value::as_bool) == Some(true);
+    let target = if strict {
+        crate::schema_normalize::SchemaTarget::OpenAIStrict
+    } else {
+        crate::schema_normalize::SchemaTarget::Standard
+    };
+    let normalized_schema = crate::schema_normalize::normalize_schema(&schema, target);
+    let mut format =
+        json!({"type": "json_schema", "name": JSON_SCHEMA_NAME, "schema": normalized_schema});
     for key in ["name", "strict", "description"] {
         if let Some(value) = source.get(key) {
             format[key] = value.clone();
@@ -661,6 +710,19 @@ pub fn new_message_id() -> String {
 /// 其次模型名后缀解析。
 /// `websearch`:严格 WebSearch 用途且最终 TargetFormat 为 OpenAI Chat → 注入
 /// `web_search_options:{}`(搜索由上游执行,桥只翻译)。
+pub(crate) fn uses_max_completion_tokens(upstream_model: &str) -> bool {
+    let bare = upstream_model
+        .rsplit('/')
+        .next()
+        .unwrap_or(upstream_model)
+        .to_ascii_lowercase();
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|prefix| {
+        bare.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'.' | b'_' | b':' | b'(')
+        })
+    })
+}
+
 pub fn make_openai_chat_body(
     request: &RoutingRequest,
     upstream_model: &str,
@@ -688,7 +750,12 @@ pub fn make_openai_chat_body(
     body.insert("stream".into(), json!(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     if let Some(max_tokens) = request.raw.get("max_tokens").and_then(Value::as_i64) {
-        body.insert("max_tokens".into(), json!(max_tokens));
+        let key = if uses_max_completion_tokens(upstream_model) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body.insert(key.into(), json!(max_tokens));
     }
     if let Some(temperature) = request.raw.get("temperature").and_then(Value::as_f64) {
         body.insert("temperature".into(), json!(temperature));
@@ -784,11 +851,25 @@ pub fn make_responses_body(
     let effort = reasoning_effort
         .or_else(|| model_name::reasoning_effort(&request.model))
         .or_else(|| output_config_effort(request));
+    let mut reasoning = Map::new();
     if let Some(effort) = effort {
-        body.insert("reasoning".into(), json!({"effort": effort.as_str()}));
+        reasoning.insert("effort".into(), json!(effort.as_str()));
     }
+    if let Some(summary) = internal_reasoning_summary(request) {
+        reasoning.insert("summary".into(), json!(summary));
+    }
+    if !reasoning.is_empty() {
+        body.insert("reasoning".into(), Value::Object(reasoning));
+    }
+    let mut text = Map::new();
     if let Some(format) = openai_output_format(request) {
-        body.insert("text".into(), json!({"format": format}));
+        text.insert("format".into(), format);
+    }
+    if let Some(verbosity) = output_config_verbosity(request) {
+        text.insert("verbosity".into(), json!(verbosity));
+    }
+    if !text.is_empty() {
+        body.insert("text".into(), Value::Object(text));
     }
     // 客户端工具与内建搜索工具共存:两者都要出现在同一个 `tools` 数组里。
     let mut tools = responses_tools_from_anthropic(request);
@@ -875,10 +956,23 @@ fn responses_tools_from_anthropic(request: &RoutingRequest) -> Vec<Value> {
 /// `input_schema` 缺失或不是对象时补一个空 object schema:两个目标协议都要求
 /// `parameters` 存在且是 JSON Schema 对象。
 fn tool_parameters(tool: &Map<String, Value>) -> Value {
+    let strict = tool.get("strict").and_then(Value::as_bool) == Some(true);
+    let target = if strict {
+        crate::schema_normalize::SchemaTarget::OpenAIStrict
+    } else {
+        crate::schema_normalize::SchemaTarget::Standard
+    };
     tool.get("input_schema")
         .filter(|schema| schema.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({"type": "object", "properties": {}}))
+        .map(|schema| crate::schema_normalize::normalize_schema(schema, target))
+        .unwrap_or_else(|| {
+            let fallback = json!({"type": "object", "properties": {}});
+            if strict {
+                crate::schema_normalize::normalize_schema(&fallback, target)
+            } else {
+                fallback
+            }
+        })
 }
 
 /// Anthropic `tool_choice` → OpenAI chat `tool_choice`。
@@ -1232,16 +1326,33 @@ pub(crate) fn input_json_delta_event(partial_json: &str, index: usize) -> SseEve
     }
 }
 
+fn anthropic_usage_json(
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
+) -> Value {
+    if let Some(cached) = cache_read_input_tokens {
+        json!({
+            "input_tokens": input_tokens.saturating_sub(cached),
+            "output_tokens": output_tokens,
+            "cache_read_input_tokens": cached,
+        })
+    } else {
+        json!({"input_tokens": input_tokens, "output_tokens": output_tokens})
+    }
+}
+
 /// 消息收尾,不含任何 `content_block_stop`:块的关闭由调用方按开启顺序自己负责
 /// (有工具块时不止一个块要关)。
 ///
 /// `message_delta` 一并带上 `input_tokens`:上游的 prompt/input 用量只在流末尾
 /// 才确定,而 `message_start` 早已发出(那时只能是 0)。客户端方言桥(以及双桥的
 /// 第二跳)靠这里才能拿到真实输入量;只写 output 会让客户端看到 input=0。
-pub(crate) fn message_stop_events(
+pub(crate) fn message_stop_events_with_cache(
     stop_reason: &str,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
 ) -> Vec<SseEvent> {
     vec![
         SseEvent {
@@ -1249,7 +1360,7 @@ pub(crate) fn message_stop_events(
             data: json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-                "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+                "usage": anthropic_usage_json(input_tokens, output_tokens, cache_read_input_tokens),
             }),
         },
         SseEvent {
@@ -1257,6 +1368,14 @@ pub(crate) fn message_stop_events(
             data: json!({"type": "message_stop"}),
         },
     ]
+}
+
+pub(crate) fn message_stop_events(
+    stop_reason: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> Vec<SseEvent> {
+    message_stop_events_with_cache(stop_reason, input_tokens, output_tokens, None)
 }
 
 /// Anthropic error event used when a translated upstream response has an
@@ -1402,6 +1521,7 @@ pub struct OpenAiStreamBridge {
     model: String,
     text: String,
     input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
     stop_reason: &'static str,
     /// 请求侧声明过 stop_sequences:上游 finish_reason=stop 回映射为
@@ -1450,6 +1570,7 @@ impl OpenAiStreamBridge {
             },
             text: String::new(),
             input_tokens: 0,
+            cache_read_input_tokens: None,
             output_tokens: 0,
             stop_reason: "end_turn",
             declared_stop_sequences,
@@ -1499,7 +1620,11 @@ impl OpenAiStreamBridge {
                 "content": self.non_stream_content(),
                 "stop_reason": self.stop_reason,
                 "stop_sequence": null,
-                "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
+                "usage": anthropic_usage_json(
+                    self.input_tokens,
+                    self.output_tokens,
+                    self.cache_read_input_tokens,
+                ),
             }))
             .into_bytes(),
             BridgeTerminal::Pending => return Vec::new(),
@@ -1787,10 +1912,11 @@ impl OpenAiStreamBridge {
         self.close_tool_blocks(&mut events);
         self.flush_unstreamed_text(&mut events);
         self.close_text_block(&mut events);
-        events.extend(message_stop_events(
+        events.extend(message_stop_events_with_cache(
             self.stop_reason,
             self.input_tokens,
             self.output_tokens,
+            self.cache_read_input_tokens,
         ));
         events
     }
@@ -1892,6 +2018,14 @@ impl OpenAiStreamBridge {
             .and_then(Value::as_i64)
         {
             self.input_tokens = tokens;
+        }
+        if let Some(cached) = chunk
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .or_else(|| chunk.pointer("/usage/prompt_cache_hit_tokens"))
+            .and_then(Value::as_i64)
+            .filter(|&value| value >= 0)
+        {
+            self.cache_read_input_tokens = Some(cached);
         }
         events
     }
@@ -2067,8 +2201,10 @@ pub struct ResponsesStreamBridge {
     model: String,
     text: String,
     input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
     stop_reason: &'static str,
+    saw_current_message_text_delta: bool,
     /// websearch 透传模式:web_search_call 结果项合成 Anthropic 的
     /// `server_tool_use` + `web_search_tool_result` 块(content 允许空,结果以
     /// text+引用为主 —— 对齐 ccc 实测形状);文本块索引随之后移。
@@ -2102,8 +2238,10 @@ impl ResponsesStreamBridge {
             },
             text: String::new(),
             input_tokens: 0,
+            cache_read_input_tokens: None,
             output_tokens: 0,
             stop_reason: "end_turn",
+            saw_current_message_text_delta: false,
             websearch,
             next_block_index: 0,
             text_block_index: None,
@@ -2140,7 +2278,11 @@ impl ResponsesStreamBridge {
                 "content": self.non_stream_content(),
                 "stop_reason": self.stop_reason,
                 "stop_sequence": null,
-                "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
+                "usage": anthropic_usage_json(
+                    self.input_tokens,
+                    self.output_tokens,
+                    self.cache_read_input_tokens,
+                ),
             }))
             .into_bytes(),
             BridgeTerminal::Pending => return Vec::new(),
@@ -2588,6 +2730,38 @@ impl ResponsesStreamBridge {
                     ) {
                         events.extend(self.fail(detail));
                     }
+                } else if item_type == "message" {
+                    if object.get("type").and_then(Value::as_str)
+                        == Some("response.output_item.added")
+                    {
+                        self.saw_current_message_text_delta = false;
+                    } else if !self.saw_current_message_text_delta
+                        && let Some(parts) = item.get("content").and_then(Value::as_array)
+                    {
+                        let fallback_text: String = parts
+                            .iter()
+                            .filter(|part| {
+                                matches!(
+                                    part.get("type").and_then(Value::as_str),
+                                    Some("output_text" | "text")
+                                )
+                            })
+                            .filter_map(|part| part.get("text").and_then(Value::as_str))
+                            .collect();
+                        if !fallback_text.is_empty() {
+                            self.ensure_message_started(&mut events);
+                            self.text.push_str(&fallback_text);
+                            if self
+                                .tool_calls
+                                .iter()
+                                .all(|call| call.block_index.is_none())
+                            {
+                                let index = self.open_text_block(&mut events);
+                                self.streamed_len = self.text.len();
+                                events.push(text_delta_event(&fallback_text, index));
+                            }
+                        }
+                    }
                 } else if self.websearch
                     && item_type == "web_search_call"
                     && object.get("type").and_then(Value::as_str)
@@ -2624,6 +2798,7 @@ impl ResponsesStreamBridge {
                     return Vec::new();
                 }
                 self.ensure_message_started(&mut events);
+                self.saw_current_message_text_delta = true;
                 self.output_tokens += 1;
                 self.text.push_str(delta);
                 // 同上:工具块开着时先攒着,收尾在工具块关闭之后补发。
@@ -2713,6 +2888,14 @@ impl ResponsesStreamBridge {
                 {
                     self.input_tokens = tokens;
                 }
+                if let Some(cached) = response
+                    .pointer("/usage/input_tokens_details/cached_tokens")
+                    .or_else(|| response.pointer("/usage/prompt_cache_hit_tokens"))
+                    .and_then(Value::as_i64)
+                    .filter(|&value| value >= 0)
+                {
+                    self.cache_read_input_tokens = Some(cached);
+                }
                 self.stop_reason = if status == "incomplete" {
                     if incomplete_reason == Some("max_output_tokens") {
                         "max_tokens"
@@ -2739,10 +2922,11 @@ impl ResponsesStreamBridge {
                     self.close_tool_blocks(&mut events);
                     self.flush_unstreamed_text(&mut events);
                     self.close_text_block(&mut events);
-                    events.extend(message_stop_events(
+                    events.extend(message_stop_events_with_cache(
                         self.stop_reason,
                         self.input_tokens,
                         self.output_tokens,
+                        self.cache_read_input_tokens,
                     ));
                     self.finished = true;
                     self.terminal = BridgeTerminal::Completed;
@@ -3742,6 +3926,155 @@ mod tests {
         assert_eq!(
             text,
             "event: content_block_delta\ndata: {\"delta\":{\"text\":\"a/b\",\"type\":\"text_delta\"},\"index\":0,\"type\":\"content_block_delta\"}\n\n"
+        );
+    }
+
+    #[test]
+    fn max_completion_tokens_switches_by_upstream_model_series() {
+        for model in ["gpt-5", "gpt-5.4", "openai/o3-mini", "o4-mini", "o1"] {
+            assert!(uses_max_completion_tokens(model), "expected {model}");
+            let req = request(json!({
+                "model": "claude-opus-4-6",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 2048,
+            }));
+            let body = make_openai_chat_body(&req, model, None, false);
+            assert_eq!(body["max_completion_tokens"], json!(2048));
+            assert!(body.get("max_tokens").is_none());
+        }
+        for model in ["gpt-4o", "gpt-upstream", "o10-custom"] {
+            assert!(!uses_max_completion_tokens(model), "unexpected {model}");
+            let req = request(json!({
+                "model": "gpt-5.4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1024,
+            }));
+            let body = make_openai_chat_body(&req, model, None, false);
+            assert_eq!(body["max_tokens"], json!(1024));
+            assert!(body.get("max_completion_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn output_config_verbosity_and_reasoning_summary_map_for_responses() {
+        let req = request(json!({
+            "model": "gpt-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "_sumpter_reasoning_summary": "concise",
+            "output_config": {
+                "effort": "high",
+                "verbosity": "medium",
+                "format": {"type": "json_schema", "schema": {"type": "object"}}
+            }
+        }));
+        assert!(check_anthropic_to_openai_responses(&req, false).is_ok());
+        assert!(check_anthropic_translation(&req, ProviderProtocol::Anthropic, false).is_ok());
+        assert!(
+            check_anthropic_to_openai_chat(&req, false)
+                .unwrap_err()
+                .to_string()
+                .contains("output_config.verbosity")
+        );
+        assert!(
+            check_anthropic_translation(&req, ProviderProtocol::Gemini, false)
+                .unwrap_err()
+                .to_string()
+                .contains("output_config.verbosity")
+        );
+
+        let body = make_responses_body(&req, "gpt-5", None, false);
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "summary": "concise"})
+        );
+        assert_eq!(body["text"]["verbosity"], json!("medium"));
+        assert_eq!(body["text"]["format"]["type"], json!("json_schema"));
+
+        let invalid = request(json!({
+            "model": "gpt-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"verbosity": "extreme"}
+        }));
+        assert!(matches!(
+            check_anthropic_to_openai_responses(&invalid, false),
+            Err(TranslationError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn cache_control_is_accepted_without_leaking_to_openai_or_gemini() {
+        let req = request(json!({
+            "model": "gpt-5",
+            "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}},
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_1",
+                            "content": [{"type": "text", "text": "ok", "cache_control": {"type": "ephemeral"}}]
+                        }
+                    ]
+                }
+            ],
+            "tools": [{
+                "name": "lookup",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                "cache_control": {"type": "ephemeral"}
+            }]
+        }));
+        for target in [
+            ProviderProtocol::OpenAI,
+            ProviderProtocol::OpenAIResponses,
+            ProviderProtocol::Gemini,
+        ] {
+            assert!(check_anthropic_translation(&req, target, false).is_ok());
+        }
+        let chat_body = make_openai_chat_body(&req, "gpt-4o", None, false);
+        let resp_body = make_responses_body(&req, "gpt-5", None, false);
+        let gemini_body = crate::bridge_gemini::try_make_gemini_body(&req, None, None).unwrap();
+        for body in [&chat_body, &resp_body, &gemini_body] {
+            assert!(!body.to_string().contains("cache_control"));
+        }
+    }
+
+    #[test]
+    fn openai_and_responses_cached_tokens_deduct_from_anthropic_input_tokens() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut chat = OpenAiStreamBridge::new("msg_c2".into(), "gpt-4o".into(), false, false);
+        let events = parse_events(&chat.feed(sse.as_bytes()));
+        let delta = events.iter().find(|(e, _)| e == "message_delta").unwrap();
+        assert_eq!(
+            delta.1["usage"],
+            json!({"input_tokens": 120, "output_tokens": 15, "cache_read_input_tokens": 60})
+        );
+
+        // 带 phase 的 message output_item.done 即使无 delta 也能产出正文，且不丢 usage.cached_tokens。
+        let resp_sse = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"phase\":\"commentary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"step\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":180,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":60}}}}\n\n"
+        );
+        let mut resp = ResponsesStreamBridge::new("msg_r2".into(), "gpt-5".into(), false);
+        let resp_events = parse_events(&resp.feed(resp_sse.as_bytes()));
+        let text: String = resp_events
+            .iter()
+            .filter(|(e, _)| e == "content_block_delta")
+            .filter_map(|(_, d)| d["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text, "step");
+        let resp_delta = resp_events
+            .iter()
+            .find(|(e, _)| e == "message_delta")
+            .unwrap();
+        assert_eq!(
+            resp_delta.1["usage"],
+            json!({"input_tokens": 120, "output_tokens": 15, "cache_read_input_tokens": 60})
         );
     }
 }

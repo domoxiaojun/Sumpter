@@ -344,10 +344,10 @@ fn gemini_tools_to_anthropic(tools: Option<&Value>) -> Result<Vec<Value>, Transl
 /// 工具入参为空对象时补上 `{"type":"object"}`:Anthropic 要求 input_schema 是对象
 /// schema,缺 type 会被上游拒绝。
 fn normalize_object_schema(schema: &Value) -> Value {
-    if schema.as_object().is_some_and(|object| object.is_empty()) {
-        return json!({"type": "object"});
-    }
-    schema.clone()
+    crate::schema_normalize::normalize_schema(
+        schema,
+        crate::schema_normalize::SchemaTarget::Standard,
+    )
 }
 
 /// Gemini 会话请求 → Anthropic 的可转换能力检查。与 [`gemini_to_anthropic`] 共用
@@ -578,7 +578,13 @@ pub fn try_make_gemini_body_with_history(
     }
     if let Some(schema) = crate::bridge::output_config_schema(request) {
         config.insert("responseMimeType".into(), json!("application/json"));
-        config.insert("responseJsonSchema".into(), schema);
+        config.insert(
+            "responseJsonSchema".into(),
+            crate::schema_normalize::normalize_schema(
+                &schema,
+                crate::schema_normalize::SchemaTarget::Standard,
+            ),
+        );
     }
     if let Some(effort) = effort {
         // Gemini 的思考预算以 token 计;这里只做档位到预算的映射,不假设具体模型
@@ -832,7 +838,14 @@ fn apply_replay_signatures(parts: &mut Vec<Value>, replay: &GeminiReplay) {
         .parts
         .iter()
         .filter(|part| part.get("functionCall").is_some())
-        .map(|part| part.get("thoughtSignature").filter(|sig| !sig.is_null()))
+        .map(|part| {
+            part.get("thoughtSignature").filter(|sig| {
+                !sig.is_null()
+                    && sig.as_str().is_none_or(|s| {
+                        crate::thinking_compat::is_valid_anthropic_signature(Some(s))
+                    })
+            })
+        })
         .collect();
     let mut call_index = 0usize;
     let mut applied_call_signature = false;
@@ -856,7 +869,9 @@ fn apply_replay_signatures(parts: &mut Vec<Value>, replay: &GeminiReplay) {
                     && part
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
-                        .is_some_and(|sig| !sig.is_empty())
+                        .is_some_and(|sig| {
+                            crate::thinking_compat::is_valid_anthropic_signature(Some(sig))
+                        })
             })
             .cloned()
             .collect();
@@ -1047,7 +1062,7 @@ impl GeminiStreamBridge {
             let has_signature = part
                 .get("thoughtSignature")
                 .and_then(Value::as_str)
-                .is_some_and(|sig| !sig.is_empty());
+                .is_some_and(|sig| crate::thinking_compat::is_valid_anthropic_signature(Some(sig)));
             if !has_call && !has_signature {
                 continue;
             }
@@ -1109,7 +1124,9 @@ impl GeminiStreamBridge {
     }
 
     fn push_thinking(&mut self, delta: &str, signature: Option<&str>, events: &mut Vec<SseEvent>) {
-        let sig = signature.map(str::trim).filter(|s| !s.is_empty());
+        let sig = signature
+            .map(str::trim)
+            .filter(|s| crate::thinking_compat::is_valid_anthropic_signature(Some(s)));
         if delta.is_empty() && sig.is_none() {
             return;
         }

@@ -112,3 +112,84 @@ fn resource_bindings_survive_engine_restart_and_expired_entries_are_pruned() {
     drop(third);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn compaction_seals_register_lookup_evict_and_ignore_local_envelopes() {
+    use serde_json::json;
+
+    let engine = Engine::new(
+        AppConfig::bootstrap(),
+        None,
+        Arc::new(crate::outbound::ReqwestTransport::new()),
+    );
+
+    // 1. sumpter.v1. 本地推理信封不得进入 compaction_seals
+    engine.register_compaction_seal(
+        "sumpter.v1.{\"thinking\":\"t\",\"signature\":\"s\"}",
+        "ep_a",
+    );
+    assert_eq!(
+        engine.compaction_seal_endpoint("sumpter.v1.{\"thinking\":\"t\",\"signature\":\"s\"}"),
+        None
+    );
+
+    // 2. 非流式 JSON (/v1/responses/compact) 抽取与倒序最新项匹配
+    let compact_json = serde_json::to_vec(&json!({
+        "id": "resp_cmp_1",
+        "object": "response.compaction",
+        "output": [{
+            "type": "compaction",
+            "id": "cmp_1",
+            "encrypted_content": "gAAAA-seal-ep-a"
+        }]
+    }))
+    .unwrap();
+    engine.register_compaction_seals_from_response(&compact_json, false, "ep_a");
+
+    // 3. SSE response.completed 与 output_item.done 抽取
+    let sse_bytes = concat!(
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"gAAAA-seal-sse-1\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"gAAAA-seal-ep-b\"}]}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    engine.register_compaction_seals_from_response(sse_bytes.as_bytes(), true, "ep_b");
+
+    assert_eq!(
+        engine
+            .compaction_seal_endpoint("gAAAA-seal-ep-a")
+            .as_deref(),
+        Some("ep_a")
+    );
+    assert_eq!(
+        engine
+            .compaction_seal_endpoint("gAAAA-seal-sse-1")
+            .as_deref(),
+        Some("ep_b")
+    );
+
+    let follow_up = json!({
+        "model": "gpt-5",
+        "input": [
+            {"type": "compaction", "encrypted_content": "gAAAA-seal-ep-a"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]},
+            {"type": "compaction", "encrypted_content": "gAAAA-seal-ep-b"}
+        ]
+    });
+    assert_eq!(
+        engine
+            .compaction_seal_endpoint_for_request(&follow_up)
+            .as_deref(),
+        Some("ep_b")
+    );
+
+    // 4. 超过 MAX_COMPACTION_SEALS (1024) 后有界淘汰，不无限增长
+    for index in 0..1030 {
+        engine.register_compaction_seal(&format!("seal-{index}"), "ep_pool");
+    }
+    assert_eq!(
+        engine.inner.compaction_seals.lock().unwrap().len(),
+        crate::engine::sessions::MAX_COMPACTION_SEALS
+    );
+}

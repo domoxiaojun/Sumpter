@@ -906,3 +906,145 @@ fn redacted_thinking_and_unsigned_thinking_round_trip_cleanly() {
         "must not emit unsigned thinking block to Anthropic"
     );
 }
+
+#[test]
+fn responses_reasoning_summary_and_text_verbosity_round_trip() {
+    let inbound = json!({
+        "model": "gpt-5",
+        "reasoning": {"effort": "high", "summary": "concise"},
+        "text": {
+            "verbosity": "low",
+            "format": {"type": "json_schema", "schema": {"type": "object"}}
+        },
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    });
+    assert!(check_responses_to_anthropic(&inbound).is_ok());
+    let anthropic_ir = responses_to_anthropic(&inbound).unwrap();
+    assert_eq!(anthropic_ir["_sumpter_reasoning_summary"], "concise");
+    assert_eq!(anthropic_ir["output_config"]["verbosity"], "low");
+
+    let req = sumpter_core::routing::RoutingRequest::from_value(&anthropic_ir).unwrap();
+    let outbound = sumpter_core::bridge::make_responses_body(&req, "gpt-5", None, false);
+    assert_eq!(
+        outbound["reasoning"],
+        json!({"effort": "high", "summary": "concise"})
+    );
+    assert_eq!(outbound["text"]["verbosity"], json!("low"));
+    assert_eq!(outbound["text"]["format"]["type"], json!("json_schema"));
+
+    let bad_summary = json!({
+        "model": "gpt-5",
+        "reasoning": {"summary": "unknown"},
+        "input": "hi"
+    });
+    assert!(matches!(
+        check_responses_to_anthropic(&bad_summary),
+        Err(sumpter_core::bridge::TranslationError::InvalidInput(_))
+    ));
+
+    let bad_verbosity = json!({
+        "model": "gpt-5",
+        "text": {"verbosity": "huge"},
+        "input": "hi"
+    });
+    assert!(matches!(
+        check_responses_to_anthropic(&bad_verbosity),
+        Err(sumpter_core::bridge::TranslationError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn message_phase_validates_on_inbound_and_labels_responses_output() {
+    let valid = json!({
+        "model": "gpt-5",
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "thinking..."}]},
+            {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "done"}]}
+        ]
+    });
+    assert!(check_responses_to_anthropic(&valid).is_ok());
+
+    let invalid = json!({
+        "model": "gpt-5",
+        "input": [
+            {"type": "message", "role": "assistant", "phase": "draft", "content": "hi"}
+        ]
+    });
+    assert!(matches!(
+        check_responses_to_anthropic(&invalid),
+        Err(sumpter_core::bridge::TranslationError::InvalidInput(_))
+    ));
+
+    let mut resp_tools = ResponsesClientBridge::new("m1".into(), "up".into(), false);
+    let out_tools: Value =
+        serde_json::from_str(&feed_in_pieces(&mut resp_tools, &anthropic_sse(), 9)).unwrap();
+    let msg_commentary = out_tools["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .unwrap();
+    assert_eq!(msg_commentary["phase"], "commentary");
+
+    let mut resp_final = ResponsesClientBridge::new("m2".into(), "up".into(), false);
+    let out_final: Value = serde_json::from_str(&feed_in_pieces(
+        &mut resp_final,
+        &anthropic_sse_with_late_input_usage(),
+        7,
+    ))
+    .unwrap();
+    assert_eq!(out_final["output"][0]["phase"], "final_answer");
+}
+
+#[test]
+fn cache_tokens_restore_totals_and_conserve_across_double_bridge() {
+    let cached_sse = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-up\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":60,\"cache_creation_input_tokens\":20,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":60,\"cache_creation_input_tokens\":20,\"output_tokens\":15}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]
+    .concat();
+
+    let mut chat = ChatClientBridge::new("m_chat".into(), "up".into(), false);
+    let chat_out: Value =
+        serde_json::from_str(&feed_in_pieces(&mut chat, &cached_sse, 13)).unwrap();
+    assert_eq!(chat_out["usage"]["prompt_tokens"], 180);
+    assert_eq!(chat_out["usage"]["completion_tokens"], 15);
+    assert_eq!(chat_out["usage"]["total_tokens"], 195);
+    assert_eq!(
+        chat_out["usage"]["prompt_tokens_details"]["cached_tokens"],
+        60
+    );
+
+    let mut resp = ResponsesClientBridge::new("m_resp".into(), "up".into(), false);
+    let resp_out: Value =
+        serde_json::from_str(&feed_in_pieces(&mut resp, &cached_sse, 13)).unwrap();
+    assert_eq!(resp_out["usage"]["input_tokens"], 180);
+    assert_eq!(resp_out["usage"]["output_tokens"], 15);
+    assert_eq!(resp_out["usage"]["total_tokens"], 195);
+    assert_eq!(
+        resp_out["usage"]["input_tokens_details"]["cached_tokens"],
+        60
+    );
+
+    // 双桥往返总输入量守恒: OpenAI 上游 (total=180, cached=60) -> Outbound Bridge -> Client Bridge -> total=180, cached=60
+    let upstream_resp_sse = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":180,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":60}}}}\n\n"
+    );
+    let mut outbound =
+        sumpter_core::bridge::ResponsesStreamBridge::new("msg_d".into(), "gpt-5".into(), false);
+    let mid_anthropic_sse = outbound.feed(upstream_resp_sse.as_bytes());
+    let mut inbound = ResponsesClientBridge::new("m_d".into(), "gpt-5".into(), false);
+    let client_bytes = inbound.feed(&mid_anthropic_sse);
+    let client_json: Value = serde_json::from_slice(&client_bytes).unwrap();
+    assert_eq!(client_json["usage"]["input_tokens"], 180);
+    assert_eq!(
+        client_json["usage"]["input_tokens_details"]["cached_tokens"],
+        60
+    );
+}
