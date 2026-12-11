@@ -22,6 +22,7 @@ pub mod scheduler;
 pub mod schema_normalize;
 pub mod stream_terminal;
 pub mod thinking_compat;
+pub mod tool_loop;
 pub mod warnings;
 
 pub use capability::ModelCapability;

@@ -10,12 +10,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use futures_util::{Stream, StreamExt};
 
 /// 传输错误分类 —— failover 判定依据,语义对齐 Swift `TransportError`。
 #[derive(Debug, Clone, thiserror::Error)]
@@ -71,6 +74,17 @@ pub trait UpstreamTransport: Send + Sync {
         request: OutboundRequest,
         response_timeout: Option<Duration>,
     ) -> Result<UpstreamResponse, TransportError>;
+
+    /// 附带分块上传停顿超时守卫的流式发送；外部/测试传输未覆写时退化为 `send_streaming`。
+    async fn send_streaming_with_stall(
+        &self,
+        request: OutboundRequest,
+        response_timeout: Option<Duration>,
+        upload_stall_timeout: Option<Duration>,
+    ) -> Result<UpstreamResponse, TransportError> {
+        let _ = upload_stall_timeout;
+        self.send_streaming(request, response_timeout).await
+    }
 }
 
 /// 目标地址与端口来自 Base URL；缺省端口由 HTTP(S) scheme 决定。
@@ -255,6 +269,54 @@ impl Default for ReqwestTransport {
 
 const MAX_ERROR_CHAIN_CHARS: usize = 1_024;
 const MAX_ERROR_CHAIN_DEPTH: usize = 8;
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+struct ChunkedUploadStream {
+    body: Bytes,
+    offset: usize,
+    chunk_size: usize,
+    progress: Arc<tokio::sync::Notify>,
+    done: Arc<AtomicBool>,
+}
+
+impl ChunkedUploadStream {
+    fn new(body: Bytes, chunk_size: usize) -> (Self, Arc<tokio::sync::Notify>, Arc<AtomicBool>) {
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let stream = Self {
+            body,
+            offset: 0,
+            chunk_size: chunk_size.max(1),
+            progress: progress.clone(),
+            done: done.clone(),
+        };
+        (stream, progress, done)
+    }
+}
+
+impl Stream for ChunkedUploadStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.offset >= self.body.len() {
+            self.done.store(true, Ordering::Release);
+            self.progress.notify_waiters();
+            return Poll::Ready(None);
+        }
+        let end = self
+            .offset
+            .saturating_add(self.chunk_size)
+            .min(self.body.len());
+        let chunk = self.body.slice(self.offset..end);
+        self.offset = end;
+        self.progress.notify_one();
+        if self.offset >= self.body.len() {
+            self.done.store(true, Ordering::Release);
+            self.progress.notify_waiters();
+        }
+        Poll::Ready(Some(Ok(chunk)))
+    }
+}
 
 /// reqwest 的顶层 Display 往往只有 `error sending request for url (...)`，真正的
 /// TCP/TLS/EOF 原因在 source chain 里。URL 先由 `without_url` 移除，避免 query 中的
@@ -296,12 +358,12 @@ fn classify(e: reqwest::Error) -> TransportError {
     }
 }
 
-#[async_trait::async_trait]
-impl UpstreamTransport for ReqwestTransport {
-    async fn send_streaming(
+impl ReqwestTransport {
+    async fn send_streaming_inner(
         &self,
         request: OutboundRequest,
         response_timeout: Option<Duration>,
+        upload_stall_timeout: Option<Duration>,
     ) -> Result<UpstreamResponse, TransportError> {
         let target = resolve_target(&request.base_url, &request.path_and_query)?;
         let client = self.client_for(
@@ -323,18 +385,65 @@ impl UpstreamTransport for ReqwestTransport {
             headers.append(name, value);
         }
 
-        let send = client
-            .request(method, target.url)
-            .headers(headers)
-            .body(request.body)
-            .send();
-
-        let response = match response_timeout {
-            Some(deadline) => tokio::time::timeout(deadline, send)
-                .await
-                .map_err(|_| TransportError::Timeout)?
-                .map_err(classify)?,
-            None => send.await.map_err(classify)?,
+        let response = if let Some(stall) =
+            upload_stall_timeout.filter(|duration| !duration.is_zero())
+            && request.body.len() > UPLOAD_CHUNK_BYTES
+        {
+            if !headers.contains_key(reqwest::header::CONTENT_LENGTH)
+                && let Ok(len) =
+                    reqwest::header::HeaderValue::from_str(&request.body.len().to_string())
+            {
+                headers.insert(reqwest::header::CONTENT_LENGTH, len);
+            }
+            let (upload_stream, progress, done) =
+                ChunkedUploadStream::new(request.body, UPLOAD_CHUNK_BYTES);
+            let send_fut = client
+                .request(method, target.url)
+                .headers(headers)
+                .body(reqwest::Body::wrap_stream(upload_stream))
+                .send();
+            tokio::pin!(send_fut);
+            let stall_monitor = async {
+                loop {
+                    if done.load(Ordering::Acquire) {
+                        std::future::pending::<()>().await;
+                    }
+                    let notified = progress.notified();
+                    if done.load(Ordering::Acquire) {
+                        std::future::pending::<()>().await;
+                    }
+                    if tokio::time::timeout(stall, notified).await.is_err()
+                        && !done.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                }
+            };
+            let guarded_send = async {
+                tokio::select! {
+                    res = &mut send_fut => res.map_err(classify),
+                    _ = stall_monitor => Err(TransportError::Timeout),
+                }
+            };
+            match response_timeout {
+                Some(deadline) => tokio::time::timeout(deadline, guarded_send)
+                    .await
+                    .map_err(|_| TransportError::Timeout)??,
+                None => guarded_send.await?,
+            }
+        } else {
+            let send = client
+                .request(method, target.url)
+                .headers(headers)
+                .body(request.body)
+                .send();
+            match response_timeout {
+                Some(deadline) => tokio::time::timeout(deadline, send)
+                    .await
+                    .map_err(|_| TransportError::Timeout)?
+                    .map_err(classify)?,
+                None => send.await.map_err(classify)?,
+            }
         };
 
         let status = response.status().as_u16();
@@ -357,6 +466,28 @@ impl UpstreamTransport for ReqwestTransport {
             headers,
             stream,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl UpstreamTransport for ReqwestTransport {
+    async fn send_streaming(
+        &self,
+        request: OutboundRequest,
+        response_timeout: Option<Duration>,
+    ) -> Result<UpstreamResponse, TransportError> {
+        self.send_streaming_inner(request, response_timeout, None)
+            .await
+    }
+
+    async fn send_streaming_with_stall(
+        &self,
+        request: OutboundRequest,
+        response_timeout: Option<Duration>,
+        upload_stall_timeout: Option<Duration>,
+    ) -> Result<UpstreamResponse, TransportError> {
+        self.send_streaming_inner(request, response_timeout, upload_stall_timeout)
+            .await
     }
 }
 
@@ -510,5 +641,24 @@ mod tests {
             true,
             "127.0.0.2".into()
         )));
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_stream_yields_slices_and_signals_completion() {
+        let payload = Bytes::from(vec![b'x'; 25_000]);
+        let (mut stream, progress, done) = ChunkedUploadStream::new(payload.clone(), 10_000);
+        let mut collected = Vec::new();
+        let mut chunk_count = 0usize;
+        while let Some(item) = stream.next().await {
+            let chunk = item.unwrap();
+            collected.extend_from_slice(&chunk);
+            chunk_count += 1;
+            if chunk_count < 3 {
+                progress.notified().await;
+            }
+        }
+        assert_eq!(chunk_count, 3);
+        assert_eq!(collected.len(), payload.len());
+        assert!(done.load(Ordering::Acquire));
     }
 }

@@ -124,8 +124,182 @@ impl CompatibilityProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct ToolLoopPolicy {
+    pub max_consecutive_identical_calls: u32,
+    pub max_consecutive_same_tool: u32,
+}
+
+impl ToolLoopPolicy {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn normalize(&mut self) {
+        self.max_consecutive_identical_calls = self.max_consecutive_identical_calls.min(100);
+        self.max_consecutive_same_tool = self.max_consecutive_same_tool.min(100);
+    }
+}
+
+fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<u8> = pattern
+        .trim()
+        .as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    let t: Vec<u8> = text
+        .trim()
+        .as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut match_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuotaLimits {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_models: Vec<String>,
+    pub requests_per_minute: u32,
+    pub requests_per_day: u32,
+    pub tokens_per_day: u64,
+}
+
+impl QuotaLimits {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn normalize(&mut self) {
+        self.allowed_models = self
+            .allowed_models
+            .iter()
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        self.requests_per_minute = self.requests_per_minute.min(1_000_000);
+        self.requests_per_day = self.requests_per_day.min(100_000_000);
+        self.tokens_per_day = self.tokens_per_day.min(100_000_000_000);
+    }
+
+    pub fn allows_model(&self, model: &str) -> bool {
+        let mut has_pattern = false;
+        for pattern in &self.allowed_models {
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() {
+                has_pattern = true;
+                if wildcard_match_ci(trimmed, model) {
+                    return true;
+                }
+            }
+        }
+        !has_pattern
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OtlpExportConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    #[serde(default = "OtlpExportConfig::default_service_name")]
+    pub service_name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    pub flush_interval_seconds: u32,
+    pub max_batch_size: u32,
+    pub queue_capacity: u32,
+}
+
+impl OtlpExportConfig {
+    fn default_service_name() -> String {
+        "sumpter".into()
+    }
+
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn normalize(&mut self) {
+        self.endpoint = self.endpoint.trim().to_string();
+        let trimmed_service = self.service_name.trim();
+        self.service_name = if trimmed_service.is_empty() {
+            Self::default_service_name()
+        } else {
+            trimmed_service.to_string()
+        };
+        self.flush_interval_seconds = self.flush_interval_seconds.clamp(1, 60);
+        self.max_batch_size = self.max_batch_size.clamp(1, 512);
+        self.queue_capacity = self.queue_capacity.clamp(16, 8192);
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.enabled {
+            let endpoint = self.endpoint.trim();
+            if endpoint.is_empty()
+                || !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+                || endpoint.chars().any(char::is_control)
+            {
+                return Err(
+                    "requestPolicy.otlp.endpoint 必须为有效的 http(s) URL 且不含控制字符".into(),
+                );
+            }
+        }
+        for (name, value) in &self.headers {
+            if name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || value.chars().any(char::is_control)
+            {
+                return Err("requestPolicy.otlp.headers 包含空键名或非法控制字符".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for OtlpExportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            service_name: Self::default_service_name(),
+            headers: BTreeMap::new(),
+            flush_interval_seconds: 5,
+            max_batch_size: 64,
+            queue_capacity: 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct EndpointPolicy {
     pub limits: RequestLimits,
+    #[serde(default, skip_serializing_if = "QuotaLimits::is_default")]
+    pub quota: QuotaLimits,
     /// Exact upstream model ids, or an explicitly configured '*' fallback.
     pub models: BTreeMap<String, CompatibilityProfile>,
     pub protocol_models: BTreeMap<String, BTreeMap<String, CompatibilityProfile>>,
@@ -249,6 +423,14 @@ pub struct RequestPolicy {
     pub stream_buffer_chunks: u32,
     pub stream_buffer_seconds: u32,
     pub max_buffered_mib: u32,
+    pub max_client_retry_after_seconds: u32,
+    pub upload_stall_timeout_seconds: u32,
+    #[serde(default, skip_serializing_if = "ToolLoopPolicy::is_default")]
+    pub tool_loop: ToolLoopPolicy,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inbound_tokens: BTreeMap<String, QuotaLimits>,
+    #[serde(default, skip_serializing_if = "OtlpExportConfig::is_default")]
+    pub otlp: OtlpExportConfig,
     pub global: RequestLimits,
     pub endpoints: BTreeMap<String, EndpointPolicy>,
 }
@@ -267,6 +449,11 @@ impl Default for RequestPolicy {
             stream_buffer_chunks: 8192,
             stream_buffer_seconds: 0,
             max_buffered_mib: 128,
+            max_client_retry_after_seconds: 0,
+            upload_stall_timeout_seconds: 0,
+            tool_loop: ToolLoopPolicy::default(),
+            inbound_tokens: BTreeMap::new(),
+            otlp: OtlpExportConfig::default(),
             global: RequestLimits::default(),
             endpoints: BTreeMap::new(),
         }
@@ -276,7 +463,16 @@ impl Default for RequestPolicy {
 impl RequestPolicy {
     pub fn validate_security_limits(&self) -> Result<(), String> {
         self.ingress.validate()?;
-        self.websocket.validate()
+        self.websocket.validate()?;
+        self.otlp.validate()
+    }
+
+    pub fn effective_client_retry_after_cap(&self, default_cap: f64) -> f64 {
+        if self.max_client_retry_after_seconds > 0 {
+            (self.max_client_retry_after_seconds as f64).min(default_cap)
+        } else {
+            default_cap
+        }
     }
 
     pub fn is_default(&self) -> bool {
@@ -292,6 +488,17 @@ impl RequestPolicy {
         self.stream_buffer_chunks = self.stream_buffer_chunks.clamp(16, 65_536);
         self.stream_buffer_seconds = self.stream_buffer_seconds.min(3600);
         self.max_buffered_mib = self.max_buffered_mib.clamp(1, 4096);
+        self.max_client_retry_after_seconds = self.max_client_retry_after_seconds.min(3600);
+        self.upload_stall_timeout_seconds = self.upload_stall_timeout_seconds.min(3600);
+        self.tool_loop.normalize();
+        self.otlp.normalize();
+        for quota in self
+            .inbound_tokens
+            .values_mut()
+            .chain(self.endpoints.values_mut().map(|p| &mut p.quota))
+        {
+            quota.normalize();
+        }
         for limits in std::iter::once(&mut self.global)
             .chain(self.endpoints.values_mut().map(|p| &mut p.limits))
         {
@@ -619,5 +826,47 @@ mod tests {
         }
         assert_eq!(trace.steps.len(), 64);
         assert_eq!(trace.omitted, 36);
+    }
+
+    #[test]
+    fn governance_defaults_omit_new_fields_and_validate_quotas_and_otlp() {
+        let default_json = serde_json::to_value(RequestPolicy::default()).unwrap();
+        assert!(default_json.get("toolLoop").is_none());
+        assert!(default_json.get("inboundTokens").is_none());
+        assert!(default_json.get("otlp").is_none());
+        assert_eq!(
+            serde_json::from_value::<RequestPolicy>(serde_json::json!({})).unwrap(),
+            RequestPolicy::default()
+        );
+
+        let quota = QuotaLimits {
+            allowed_models: vec!["claude-*".into(), "gpt-5.4".into()],
+            ..Default::default()
+        };
+        assert!(quota.allows_model("Claude-Sonnet-4-6"));
+        assert!(quota.allows_model("gpt-5.4"));
+        assert!(!quota.allows_model("gemini-2.5-pro"));
+        assert!(QuotaLimits::default().allows_model("anything"));
+
+        let mut bad_otlp = OtlpExportConfig {
+            enabled: true,
+            endpoint: "ftp://invalid.invalid".into(),
+            ..Default::default()
+        };
+        assert!(bad_otlp.validate().is_err());
+        bad_otlp.endpoint = "https://collector.invalid/v1/traces".into();
+        assert!(bad_otlp.validate().is_ok());
+        bad_otlp.headers.insert("bad\nkey".into(), "ok".into());
+        assert!(bad_otlp.validate().is_err());
+
+        let policy = RequestPolicy {
+            max_client_retry_after_seconds: 15,
+            ..Default::default()
+        };
+        assert_eq!(policy.effective_client_retry_after_cap(300.0), 15.0);
+        assert_eq!(
+            RequestPolicy::default().effective_client_retry_after_cap(300.0),
+            300.0
+        );
     }
 }

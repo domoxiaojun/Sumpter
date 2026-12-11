@@ -40,6 +40,7 @@ pub(super) fn proxy_failure_response(
     failure: &FailureInfo,
     retry_delay_seconds: Option<f64>,
     pass_through_retry_delay: bool,
+    max_client_retry_after_seconds: u32,
 ) -> Response {
     let mut body = serde_json::Map::new();
     body.insert("error".into(), Value::String(error.into()));
@@ -94,7 +95,14 @@ pub(super) fn proxy_failure_response(
             .flatten()
         })
         .flatten()
-        .map(|seconds| seconds.min(super::dispatch::MAX_RETRY_AFTER_SECS));
+        .map(|seconds| {
+            let cap = if max_client_retry_after_seconds > 0 {
+                (max_client_retry_after_seconds as f64).min(super::dispatch::MAX_RETRY_AFTER_SECS)
+            } else {
+                super::dispatch::MAX_RETRY_AFTER_SECS
+            };
+            seconds.min(cap)
+        });
     if let Some(seconds) = retry_delay_seconds {
         body.insert(
             "retry_delay".into(),

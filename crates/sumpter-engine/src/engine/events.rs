@@ -133,6 +133,22 @@ pub(super) fn protocol_token(protocol: ProviderProtocol) -> &'static str {
         ProviderProtocol::Gemini => "gemini",
     }
 }
+fn total_event_tokens(event: &RuntimeEvent) -> u64 {
+    let Some(usage) = event
+        .stream_trace
+        .as_ref()
+        .and_then(|trace| trace.usage.as_ref())
+    else {
+        return 0;
+    };
+    usage
+        .input_tokens
+        .unwrap_or(0)
+        .saturating_add(usage.output_tokens.unwrap_or(0))
+        .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+        .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+}
+
 impl Engine {
     // -----------------------------------------------------------------------
     // 记账
@@ -194,6 +210,14 @@ impl Engine {
         event.phase = Some(RuntimeEventPhase::Completed);
         self.capture_finish(&event);
         event.refresh_cache_read();
+        let tokens = total_event_tokens(&event);
+        if tokens > 0
+            && let Some(token) = event.inbound_token.as_ref()
+        {
+            self.inner
+                .quota
+                .record_tokens(&format!("token:{}", token.id), tokens);
+        }
         let counters = {
             let mut state = self.inner.state.lock().unwrap();
             state.runtime.upsert_event(event.clone());
@@ -213,6 +237,10 @@ impl Engine {
             RuntimeCounters::from_snapshot(&state.runtime)
         };
         self.enqueue_runtime_change(event.clone(), counters);
+        let config = self.config();
+        if config.request_policy.otlp.enabled {
+            self.inner.otlp.enqueue(&event, &config.request_policy.otlp);
+        }
         let _ = self.inner.notices.send(EngineNotice::Event(event));
     }
 
@@ -268,6 +296,14 @@ impl Engine {
             }
         }
         event.refresh_cache_read();
+        let tokens = total_event_tokens(&event);
+        if tokens > 0
+            && let Some(endpoint_id) = event.endpoint_id.as_deref()
+        {
+            self.inner
+                .quota
+                .record_tokens(&format!("endpoint:{endpoint_id}"), tokens);
+        }
         let counters = {
             let mut state = self.inner.state.lock().unwrap();
             state.runtime.upsert_event(event.clone());

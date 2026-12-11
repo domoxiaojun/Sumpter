@@ -158,11 +158,14 @@ async fn send_streaming_with_deadline(
     transport: &Arc<dyn UpstreamTransport>,
     request: crate::outbound::OutboundRequest,
     timeout_seconds: Option<f64>,
+    upload_stall_timeout_seconds: u32,
 ) -> Result<crate::outbound::UpstreamResponse, TransportError> {
     let timeout = timeout_seconds.and_then(|seconds| {
         (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
     });
-    let send = transport.send_streaming(request, timeout);
+    let upload_stall = (upload_stall_timeout_seconds > 0)
+        .then(|| Duration::from_secs(u64::from(upload_stall_timeout_seconds)));
+    let send = transport.send_streaming_with_stall(request, timeout, upload_stall);
     match timeout {
         Some(deadline) => tokio::time::timeout(deadline, send)
             .await
@@ -346,6 +349,78 @@ impl Engine {
                 StatusCode::BAD_REQUEST,
                 &[("error", "invalid_request"), ("message", message)],
             );
+        }
+        if !media_passthrough
+            && let Some(detected) = sumpter_core::tool_loop::detect_tool_loop(
+                &request,
+                &config.request_policy.tool_loop,
+            )
+        {
+            let message = format!(
+                "repeated tool invocation detected ({}, count={})",
+                detected.tool_name, detected.repeat_count
+            );
+            self.record_rejected_client_with_metadata(
+                422,
+                &message,
+                Some(request.model.clone()),
+                Some(purpose),
+                client_kind,
+                codex_metadata.clone(),
+                ClientDeclaredMetadata::from_headers(&headers),
+                Some(source_format),
+            );
+            return super::http_response::json_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &serde_json::json!({
+                    "error": "tool_loop_detected",
+                    "reason": detected.reason,
+                    "tool": detected.tool_name,
+                    "repeatCount": detected.repeat_count,
+                    "message": message,
+                }),
+            );
+        }
+        if let Some(token) =
+            current_request_context().and_then(|context| context.inbound_token.clone())
+            && let Some(limits) = config.request_policy.inbound_tokens.get(&token.id)
+            && let Err(rejection) = self.inner.quota.check_and_record_request(
+                &format!("token:{}", token.id),
+                &request.model,
+                limits,
+            )
+        {
+            let status = rejection.status_code();
+            let message = rejection.message();
+            self.record_rejected_client_with_metadata(
+                status.as_u16().into(),
+                message,
+                Some(request.model.clone()),
+                Some(purpose),
+                client_kind,
+                codex_metadata.clone(),
+                ClientDeclaredMetadata::from_headers(&headers),
+                Some(source_format),
+            );
+            let mut response = super::http_response::json_response(
+                status,
+                &serde_json::json!({
+                    "error": rejection.error_code(),
+                    "message": message,
+                }),
+            );
+            if let Some(retry_after) = rejection.retry_after_secs() {
+                let cap = config
+                    .request_policy
+                    .effective_client_retry_after_cap(MAX_RETRY_AFTER_SECS)
+                    .ceil()
+                    .max(1.0) as u64;
+                let capped = retry_after.min(cap);
+                if let Ok(value) = axum::http::HeaderValue::from_str(&capped.to_string()) {
+                    response.headers_mut().insert("retry-after", value);
+                }
+            }
+            return response;
         }
         // dialect 入站(OpenAI chat/Responses)有两种归宿:落到同协议上游可以按字节
         // 透传,落到 Anthropic 上游必须走翻译面。所以不能一看到 passthrough body 就
@@ -1097,6 +1172,7 @@ impl Engine {
                     &failure,
                     config.retry.retry_delay_seconds,
                     config.retry.pass_through_retry_delay,
+                    config.request_policy.max_client_retry_after_seconds,
                 )
             }
         }
@@ -1727,6 +1803,36 @@ impl Engine {
                     );
                     continue;
                 }
+                if let Some(quota) = config
+                    .request_policy
+                    .endpoints
+                    .get(&endpoint.endpoint_id)
+                    .map(|policy| &policy.quota)
+                    .filter(|quota| !quota.is_default())
+                    && let Err(rejection) = self.inner.quota.check_and_record_request(
+                        &format!("endpoint:{}", endpoint.endpoint_id),
+                        &endpoint.upstream_model,
+                        quota,
+                    )
+                {
+                    guard.trace(
+                        "skip",
+                        Some(&endpoint.endpoint_id),
+                        rejection.error_code(),
+                        None,
+                    );
+                    let mut failure = FailureInfo::endpoints_exhausted();
+                    failure.kind = match rejection {
+                        super::quota::QuotaRejection::ModelNotAllowed => {
+                            sumpter_core::events::RuntimeFailureKind::ClientRequestRejected
+                        }
+                        _ => sumpter_core::events::RuntimeFailureKind::LocalAdmissionRejected,
+                    };
+                    failure.detail = Some(rejection.message().into());
+                    round_state.last_failure = Some(failure);
+                    ineligible_endpoints.insert(endpoint.endpoint_id.clone());
+                    continue;
+                }
                 let queue_started = Instant::now();
                 let permit = match self
                     .inner
@@ -1810,6 +1916,7 @@ impl Engine {
                     &self.inner.transport,
                     build.request,
                     response_timeout,
+                    config.request_policy.upload_stall_timeout_seconds,
                 )
                 .await;
                 let blocked_after_failure = no_response_key.and_then(|key| {
@@ -2437,6 +2544,7 @@ impl Engine {
                 &failure,
                 retry.retry_delay_seconds,
                 retry.pass_through_retry_delay,
+                config.request_policy.max_client_retry_after_seconds,
             );
         }
     }

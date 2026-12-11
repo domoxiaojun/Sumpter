@@ -1033,7 +1033,12 @@ impl Engine {
             if config.retry.pass_through_retry_delay
                 && let Some(seconds) = response_retry_after
             {
-                builder = builder.header("retry-after", (seconds.ceil() as u64).to_string());
+                let capped = seconds.min(
+                    config
+                        .request_policy
+                        .effective_client_retry_after_cap(super::dispatch::MAX_RETRY_AFTER_SECS),
+                );
+                builder = builder.header("retry-after", (capped.ceil() as u64).to_string());
             }
         }
         builder

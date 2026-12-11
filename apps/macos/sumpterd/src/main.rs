@@ -142,6 +142,8 @@ async fn run(
         engine.publish_migration_notice(notice);
     }
     engine.spawn_stats_flusher();
+    engine.shared().spawn_config_watcher();
+    engine.shared().spawn_otlp_exporter();
     let _model_catalog_task = engine.shared().spawn_model_catalog_scheduler();
 
     let (proxy_local, proxy_task) = if let Some(issue) = engine.runtime_database_issue() {
