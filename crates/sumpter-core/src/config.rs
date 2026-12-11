@@ -1053,10 +1053,19 @@ pub fn is_forbidden_custom_header(name: &str) -> bool {
             | "upgrade"
             | "proxy-connection"
             | "proxy-authorization"
+            | "authorization"
+            | "x-api-key"
+            | "x-goog-api-key"
+            | "content-type"
+            | "accept-encoding"
+            | "expect"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
     )
 }
 
-fn is_valid_http_header_name(name: &str) -> bool {
+pub fn is_valid_http_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name.bytes().all(|b| {
@@ -1085,13 +1094,133 @@ fn is_valid_http_header_name(name: &str) -> bool {
         })
 }
 
+pub fn is_valid_http_header_value(value: &str) -> bool {
+    value.len() <= 8192
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+fn has_valid_percent_encoding(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn is_valid_url_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host.contains("..") {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub fn validate_http_endpoint_url(raw: &str, field: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} 不能为空"));
+    }
+    if trimmed.len() > 2048
+        || trimmed.bytes().any(|b| {
+            !b.is_ascii()
+                || b <= 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+                )
+        })
+        || !has_valid_percent_encoding(trimmed)
+    {
+        return Err(format!("{field} 长度超限或包含非法字符"));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(format!("{field} 必须包含有效协议头 (http:// 或 https://)"));
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err(format!("{field} 仅支持 http:// 或 https:// 协议"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.match_indices('@').count() > 1 {
+        return Err(format!("{field} 凭据部分包含未转义的 `@` 字符"));
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    validate_authority_host_port(host_port, field)
+}
+
+fn validate_authority_host_port(host_port: &str, field: &str) -> Result<(), String> {
+    if host_port.is_empty() {
+        return Err(format!("{field} 缺少有效主机名"));
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_open.split_once(']') else {
+            return Err(format!("{field} 的 IPv6 主机格式无效"));
+        };
+        if ipv6.trim().is_empty() || ipv6.trim().parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("{field} 的 IPv6 地址无效"));
+        }
+        if !suffix.is_empty() {
+            let Some(port_str) = suffix.strip_prefix(':') else {
+                return Err(format!("{field} 的端口格式无效"));
+            };
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("{field} 端口必须是 1-65535 整数"))?;
+        }
+        return Ok(());
+    }
+    let host = if let Some((h, port_str)) = host_port.rsplit_once(':') {
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("{field} 端口必须是 1-65535 整数"))?;
+        h
+    } else {
+        host_port
+    };
+    if !is_valid_url_hostname(host) {
+        return Err(format!("{field} 缺少有效主机名"));
+    }
+    Ok(())
+}
+
 pub fn validate_proxy_url(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("proxyURL 长度超限或包含控制或空白字符".into());
+    if trimmed.len() > 2048
+        || trimmed.bytes().any(|b| {
+            !b.is_ascii()
+                || b <= 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+                )
+        })
+        || !has_valid_percent_encoding(trimmed)
+    {
+        return Err("proxyURL 长度超限或包含非法字符".into());
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return Err("proxyURL 必须包含协议头 (http/https/socks5/socks5h)".into());
@@ -1102,44 +1231,64 @@ pub fn validate_proxy_url(raw: &str) -> Result<(), String> {
     ) {
         return Err("proxyURL 仅支持 http、https、socks5 或 socks5h 协议".into());
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.contains('?') || rest.contains('#') {
+        return Err("proxyURL 不允许包含查询参数或片段".into());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.match_indices('@').count() > 1 {
+        return Err("proxyURL 凭据部分包含未转义的 `@` 字符（请使用 %40 编码）".into());
+    }
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.is_empty() {
-        return Err("proxyURL 缺少代理主机名".into());
-    }
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ipv6, suffix)) = after_open.split_once(']') else {
-            return Err("proxyURL 的 IPv6 主机格式无效".into());
-        };
-        if ipv6.trim().is_empty() || ipv6.trim().parse::<std::net::Ipv6Addr>().is_err() {
-            return Err("proxyURL 的 IPv6 地址无效".into());
-        }
-        if !suffix.is_empty() {
-            let Some(port_str) = suffix.strip_prefix(':') else {
-                return Err("proxyURL 的端口格式无效".into());
-            };
-            port_str
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p > 0)
-                .ok_or_else(|| "proxyURL 端口必须是 1-65535 整数".to_string())?;
-        }
-        return Ok(());
-    }
-    let host = if let Some((h, port_str)) = host_port.rsplit_once(':') {
-        port_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| "proxyURL 端口必须是 1-65535 整数".to_string())?;
-        h
-    } else {
-        host_port
+    validate_authority_host_port(host_port, "proxyURL")
+}
+
+/// Returns whether a proxy URL contains embedded `user[:pass]@` credentials.
+pub fn proxy_url_has_credentials(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
     };
-    if host.is_empty() || host.chars().any(char::is_whitespace) || host.contains(':') {
-        return Err("proxyURL 缺少有效主机名".into());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
+/// Mask embedded `user[:pass]@` credentials in a URL, preserving scheme and host:port.
+pub fn mask_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    let Some((_, host_port)) = authority.rsplit_once('@') else {
+        return trimmed.to_string();
+    };
+    format!("{scheme}://***@{host_port}{suffix}")
+}
+
+/// Strip `user[:pass]@` credentials from any `http(s)://` / `socks5(h)://` URL inside arbitrary text.
+pub fn redact_url_userinfo_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some(pos) = remaining.find("://") {
+        // Walk backward to include scheme characters (ASCII letters/digits/+/-/.).
+        let scheme_start = remaining[..pos]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |idx| idx + 1);
+        out.push_str(&remaining[..scheme_start]);
+        let after_scheme = &remaining[pos + 3..];
+        let url_end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
+            })
+            .unwrap_or(after_scheme.len());
+        let url_slice = &remaining[scheme_start..pos + 3 + url_end];
+        out.push_str(&mask_url_credentials(url_slice));
+        remaining = &after_scheme[url_end..];
     }
-    Ok(())
+    out.push_str(remaining);
+    out
 }
 
 pub fn validate_custom_headers(
@@ -1154,13 +1303,15 @@ pub fn validate_custom_headers(
             return Err(format!("customHeaders 包含非法请求头名称 `{name}`"));
         }
         if is_forbidden_custom_header(name) {
-            return Err(format!("customHeaders 不允许覆盖传输关键头 `{name}`"));
+            return Err(format!("customHeaders 不允许覆盖传输或鉴权关键头 `{name}`"));
         }
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(format!("customHeaders 包含重复请求头名称 `{name}`"));
         }
-        if value.len() > 8192 || value.chars().any(char::is_control) {
-            return Err(format!("customHeaders `{name}` 的值长度超限或包含控制字符"));
+        if !is_valid_http_header_value(value) {
+            return Err(format!(
+                "customHeaders `{name}` 的值长度超限或包含非法控制/非 ASCII 字符"
+            ));
         }
     }
     Ok(())
@@ -1496,7 +1647,10 @@ pub mod builtin_rules {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextMode, FeatureRuleTarget, UserAgentMode, UserAgentRule, UserAgentSettings};
+    use super::{
+        ContextMode, FeatureRuleTarget, UserAgentMode, UserAgentRule, UserAgentSettings,
+        validate_custom_headers, validate_proxy_url,
+    };
     use crate::model_name::ReasoningEffort;
     use serde_json::json;
 
@@ -1579,5 +1733,46 @@ mod tests {
         let mut bad_val = std::collections::BTreeMap::new();
         bad_val.insert("X-Test".into(), "v\nnewline".into());
         assert!(validate_custom_headers(&bad_val).is_err());
+
+        // Strict URL & header security checks.
+        assert!(validate_proxy_url("http://user:p@ss@127.0.0.1:8080").is_err());
+        assert!(validate_proxy_url("http://bad!host:8080").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:8080?token=1").is_err());
+        assert!(validate_proxy_url("http://user:p%40ss@127.0.0.1:8080").is_ok());
+
+        for forbidden in [
+            "Authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "Content-Type",
+            "Accept-Encoding",
+            "Expect",
+            "X-Forwarded-For",
+        ] {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(forbidden.into(), "val".into());
+            assert!(
+                validate_custom_headers(&m).is_err(),
+                "{forbidden} must be forbidden"
+            );
+        }
+        let mut non_ascii = std::collections::BTreeMap::new();
+        non_ascii.insert("X-Team".into(), "中文".into());
+        assert!(validate_custom_headers(&non_ascii).is_err());
+
+        let mut spaces_ok = std::collections::BTreeMap::new();
+        spaces_ok.insert("X-Team".into(), "team alpha\t1".into());
+        assert!(validate_custom_headers(&spaces_ok).is_ok());
+
+        assert_eq!(
+            super::mask_url_credentials("socks5h://u:p%40ss@127.0.0.1:1080"),
+            "socks5h://***@127.0.0.1:1080"
+        );
+        assert_eq!(
+            super::redact_url_userinfo_in_text(
+                "connect failed via http://alice:secret@proxy.invalid:8080/path"
+            ),
+            "connect failed via http://***@proxy.invalid:8080/path"
+        );
     }
 }

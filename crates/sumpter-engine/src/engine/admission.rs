@@ -189,11 +189,17 @@ impl Admission {
                     if policy.global.requests_per_minute > 0 {
                         state.sent.push_back(now);
                     }
-                    if let Some(mut w) = waiting.take() {
+                    let notify_next = if let Some(mut w) = waiting.take() {
                         state.queue.retain(|(id, _)| *id != w.ticket);
                         w.committed = true;
-                    }
+                        !state.queue.is_empty()
+                    } else {
+                        false
+                    };
                     drop(state);
+                    if notify_next {
+                        self.changed.notify_waiters();
+                    }
                     return Ok(Permit {
                         owner: self.clone(),
                         endpoint: endpoint.into(),

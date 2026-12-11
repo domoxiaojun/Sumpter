@@ -27,17 +27,91 @@ public struct CompatibilityProfile: Codable, Equatable, Sendable {
     }
 }
 
+public struct ToolLoopPolicy: Codable, Equatable, Sendable {
+    public var maxConsecutiveIdenticalCalls = 0
+    public var maxConsecutiveSameTool = 0
+    public init() {}
+    public var isDefault: Bool {
+        maxConsecutiveIdenticalCalls == 0 && maxConsecutiveSameTool == 0
+    }
+    enum CodingKeys: String, CodingKey {
+        case maxConsecutiveIdenticalCalls, maxConsecutiveSameTool
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        maxConsecutiveIdenticalCalls = try c.decodeIfPresent(Int.self, forKey: .maxConsecutiveIdenticalCalls) ?? 0
+        maxConsecutiveSameTool = try c.decodeIfPresent(Int.self, forKey: .maxConsecutiveSameTool) ?? 0
+    }
+}
+
+public struct QuotaLimits: Codable, Equatable, Sendable {
+    public var allowedModels: [String] = []
+    public var requestsPerMinute = 0
+    public var requestsPerDay = 0
+    public var tokensPerDay: UInt64 = 0
+    public init() {}
+    public var isDefault: Bool {
+        allowedModels.isEmpty && requestsPerMinute == 0 && requestsPerDay == 0 && tokensPerDay == 0
+    }
+    enum CodingKeys: String, CodingKey {
+        case allowedModels, requestsPerMinute, requestsPerDay, tokensPerDay
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        allowedModels = try c.decodeIfPresent([String].self, forKey: .allowedModels) ?? []
+        requestsPerMinute = try c.decodeIfPresent(Int.self, forKey: .requestsPerMinute) ?? 0
+        requestsPerDay = try c.decodeIfPresent(Int.self, forKey: .requestsPerDay) ?? 0
+        tokensPerDay = try c.decodeIfPresent(UInt64.self, forKey: .tokensPerDay) ?? 0
+    }
+}
+
+public struct OtlpExportConfig: Codable, Equatable, Sendable {
+    public var enabled = false
+    public var endpoint = ""
+    public var headers: [String: String] = [:]
+    public var serviceName = "sumpter"
+    public var flushIntervalSeconds = 5
+    public var maxBatchSize = 64
+    public var queueCapacity = 256
+    public init() {}
+    public var isDefault: Bool {
+        !enabled && endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && headers.isEmpty
+    }
+    enum CodingKeys: String, CodingKey {
+        case enabled, endpoint, headers, serviceName, flushIntervalSeconds, maxBatchSize, queueCapacity
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
+        headers = try c.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
+        serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? "sumpter"
+        flushIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .flushIntervalSeconds) ?? 5
+        maxBatchSize = try c.decodeIfPresent(Int.self, forKey: .maxBatchSize) ?? 64
+        queueCapacity = try c.decodeIfPresent(Int.self, forKey: .queueCapacity) ?? 256
+    }
+}
+
 public struct EndpointRequestPolicy: Codable, Equatable, Sendable {
     public var limits = RequestLimits()
+    public var quota = QuotaLimits()
     public var models: [String: CompatibilityProfile] = [:]
     public var protocolModels: [String: [String: CompatibilityProfile]] = [:]
     public init() {}
-    enum CodingKeys: String, CodingKey { case limits, models, protocolModels }
+    enum CodingKeys: String, CodingKey { case limits, quota, models, protocolModels }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         limits = try c.decodeIfPresent(RequestLimits.self, forKey: .limits) ?? RequestLimits()
+        quota = try c.decodeIfPresent(QuotaLimits.self, forKey: .quota) ?? QuotaLimits()
         models = try c.decodeIfPresent([String: CompatibilityProfile].self, forKey: .models) ?? [:]
         protocolModels = try c.decodeIfPresent([String: [String: CompatibilityProfile]].self, forKey: .protocolModels) ?? [:]
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(limits, forKey: .limits)
+        if !quota.isDefault { try c.encode(quota, forKey: .quota) }
+        if !models.isEmpty { try c.encode(models, forKey: .models) }
+        if !protocolModels.isEmpty { try c.encode(protocolModels, forKey: .protocolModels) }
     }
 
     /// Remove empty compatibility profiles and protocol maps; return nil when
@@ -46,6 +120,7 @@ public struct EndpointRequestPolicy: Codable, Equatable, Sendable {
     public func pruned() -> EndpointRequestPolicy? {
         var cleaned = EndpointRequestPolicy()
         cleaned.limits = limits
+        cleaned.quota = quota
         for (model, profile) in models {
             let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, !profile.isEmpty {
@@ -64,7 +139,7 @@ public struct EndpointRequestPolicy: Codable, Equatable, Sendable {
                 cleaned.protocolModels[protocolKey] = filtered
             }
         }
-        if cleaned.limits == RequestLimits() && cleaned.models.isEmpty && cleaned.protocolModels.isEmpty {
+        if cleaned.limits == RequestLimits() && cleaned.quota.isDefault && cleaned.models.isEmpty && cleaned.protocolModels.isEmpty {
             return nil
         }
         return cleaned
@@ -149,18 +224,25 @@ public struct RequestPolicy: Codable, Equatable, Sendable {
     public var responseWaitTimeoutSeconds = 0
     public var maxConsecutiveNoResponse = 3
     public var noResponseCooldownSeconds = 300
+    public var maxClientRetryAfterSeconds = 0
+    public var uploadStallTimeoutSeconds = 0
     public var streamProtection = "prelude"
     public var streamBufferMiB = 16
     public var streamBufferChunks = 8192
     public var streamBufferSeconds = 0
     public var maxBufferedMiB = 128
     public var global = RequestLimits()
+    public var toolLoop = ToolLoopPolicy()
+    public var inboundTokens: [String: QuotaLimits] = [:]
+    public var otlp = OtlpExportConfig()
     public var endpoints: [String: EndpointRequestPolicy] = [:]
     public init() {}
     enum CodingKeys: String, CodingKey {
         case ingress, websocket
         case maxTotalAttempts, responseWaitTimeoutSeconds, streamProtection, streamBufferChunks, streamBufferSeconds, global, endpoints
         case maxConsecutiveNoResponse, noResponseCooldownSeconds
+        case maxClientRetryAfterSeconds, uploadStallTimeoutSeconds
+        case toolLoop, inboundTokens, otlp
         case streamBufferMiB = "streamBufferMib"
         case maxBufferedMiB = "maxBufferedMib"
     }
@@ -172,18 +254,56 @@ public struct RequestPolicy: Codable, Equatable, Sendable {
         responseWaitTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .responseWaitTimeoutSeconds) ?? 0
         maxConsecutiveNoResponse = try c.decodeIfPresent(Int.self, forKey: .maxConsecutiveNoResponse) ?? 3
         noResponseCooldownSeconds = try c.decodeIfPresent(Int.self, forKey: .noResponseCooldownSeconds) ?? 300
+        maxClientRetryAfterSeconds = try c.decodeIfPresent(Int.self, forKey: .maxClientRetryAfterSeconds) ?? 0
+        uploadStallTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .uploadStallTimeoutSeconds) ?? 0
         streamProtection = try c.decodeIfPresent(String.self, forKey: .streamProtection) ?? "prelude"
         streamBufferMiB = try c.decodeIfPresent(Int.self, forKey: .streamBufferMiB) ?? 16
         streamBufferChunks = try c.decodeIfPresent(Int.self, forKey: .streamBufferChunks) ?? 8192
         streamBufferSeconds = try c.decodeIfPresent(Int.self, forKey: .streamBufferSeconds) ?? 0
         maxBufferedMiB = try c.decodeIfPresent(Int.self, forKey: .maxBufferedMiB) ?? 128
         global = try c.decodeIfPresent(RequestLimits.self, forKey: .global) ?? RequestLimits()
+        toolLoop = try c.decodeIfPresent(ToolLoopPolicy.self, forKey: .toolLoop) ?? ToolLoopPolicy()
+        inboundTokens = try c.decodeIfPresent([String: QuotaLimits].self, forKey: .inboundTokens) ?? [:]
+        otlp = try c.decodeIfPresent(OtlpExportConfig.self, forKey: .otlp) ?? OtlpExportConfig()
         endpoints = try c.decodeIfPresent([String: EndpointRequestPolicy].self, forKey: .endpoints) ?? [:]
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ingress, forKey: .ingress)
+        try c.encode(websocket, forKey: .websocket)
+        try c.encode(maxTotalAttempts, forKey: .maxTotalAttempts)
+        try c.encode(responseWaitTimeoutSeconds, forKey: .responseWaitTimeoutSeconds)
+        try c.encode(maxConsecutiveNoResponse, forKey: .maxConsecutiveNoResponse)
+        try c.encode(noResponseCooldownSeconds, forKey: .noResponseCooldownSeconds)
+        if maxClientRetryAfterSeconds > 0 {
+            try c.encode(maxClientRetryAfterSeconds, forKey: .maxClientRetryAfterSeconds)
+        }
+        if uploadStallTimeoutSeconds > 0 {
+            try c.encode(uploadStallTimeoutSeconds, forKey: .uploadStallTimeoutSeconds)
+        }
+        try c.encode(streamProtection, forKey: .streamProtection)
+        try c.encode(streamBufferMiB, forKey: .streamBufferMiB)
+        try c.encode(streamBufferChunks, forKey: .streamBufferChunks)
+        try c.encode(streamBufferSeconds, forKey: .streamBufferSeconds)
+        try c.encode(maxBufferedMiB, forKey: .maxBufferedMiB)
+        try c.encode(global, forKey: .global)
+        if !toolLoop.isDefault {
+            try c.encode(toolLoop, forKey: .toolLoop)
+        }
+        if !inboundTokens.isEmpty {
+            try c.encode(inboundTokens, forKey: .inboundTokens)
+        }
+        if !otlp.isDefault {
+            try c.encode(otlp, forKey: .otlp)
+        }
+        try c.encode(endpoints, forKey: .endpoints)
     }
 
     public func pruned() -> RequestPolicy {
         var copy = self
         copy.endpoints = endpoints.compactMapValues { $0.pruned() }
+        copy.inboundTokens = inboundTokens.filter { !$0.value.isDefault }
         return copy
     }
 }
@@ -216,6 +336,8 @@ public struct RequestTraceStep: Codable, Equatable, Sendable {
          "no_response_retry_exhausted": "连续未收到响应，已停止向该入口重试",
          "same_group_capacity": "优先选择同组空闲入口", "session_group": "从当前会话调度组开始",
          "idle_timeout": "缓冲期间流空闲超时", "missing_terminal": "上游未发送终态",
-         "retryable_terminal": "可重试的协议错误", "failed": "失败", "finished": "结束", "cancelled": "已取消"][detail] ?? detail
+         "retryable_terminal": "可重试的协议错误", "model_not_allowed": "模型不在白名单",
+         "rate_limit_exceeded": "每分钟限流超限", "daily_request_quota_exceeded": "日请求配额超限",
+         "daily_token_quota_exceeded": "日 Token 配额超限", "failed": "失败", "finished": "结束", "cancelled": "已取消"][detail] ?? detail
     }
 }

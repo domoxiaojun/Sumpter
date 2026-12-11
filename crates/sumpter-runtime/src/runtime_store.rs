@@ -1055,6 +1055,7 @@ struct Inner {
     pending_bytes: AtomicUsize,
     backpressure: AtomicBool,
     hard_backpressure: AtomicBool,
+    shutdown_signal: (Mutex<bool>, std::sync::Condvar),
     #[cfg(test)]
     fail_writes: AtomicBool,
 }
@@ -1085,7 +1086,12 @@ struct WorkerLifecycle {
 
 impl WorkerLifecycle {
     fn shutdown(&self) {
-        let _ = self.inner.sender.send(Command::Shutdown);
+        {
+            let (lock, cvar) = &self.inner.shutdown_signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let _ = self.inner.sender.try_send(Command::Shutdown);
         if let Some(thread) = self.thread.lock().unwrap().take() {
             let _ = thread.join();
         }

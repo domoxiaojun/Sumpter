@@ -1382,6 +1382,7 @@ export function PrimaryProvidersPage() {
             }
             const nextConfig = clone(config);
             nextConfig.retry = {
+              ...(config.retry || {}),
               responseTimeoutSeconds: responseTimeoutNumber,
               streamIdleTimeoutSeconds: streamIdleTimeoutNumber,
               maxStreamErrorRetries: maxStreamErrorRetriesNumber,
@@ -1563,7 +1564,7 @@ export function PrimaryProvidersPage() {
               onChange={(e) => { proxyURL = e.target.value; }}
             />
             <span className="block text-[11px] text-muted-foreground">
-              仅用于该入口 HTTP/SSE 与模型目录探测流量；可包含代理用户名和密码。
+              用于该入口 HTTP/SSE、WebSocket 与模型目录探测流量；已保存凭据以 *** 脱敏展示，不修改即保留原凭据。
             </span>
           </div>
 
@@ -1580,7 +1581,7 @@ export function PrimaryProvidersPage() {
               onChange={(e) => { customHeadersText = e.target.value; }}
             />
             <span className="block text-[11px] text-muted-foreground">
-              按 Key: Value 每行填写一条，禁止覆盖 Host、Content-Length 等传输关键头。
+              按 Key: Value 每行填写一条，禁止覆盖 Host、Authorization、x-api-key、Content-Type 等传输或鉴权头；保留 __SUMPTER_REDACTED__ 占位符即保持原值。
             </span>
           </div>
 

@@ -185,7 +185,7 @@ pub(super) async fn buffer_response_until_terminal(
                 buffered.push_back(Ok(chunk.clone()));
                 let reserved = lease.reserve(
                     chunk.len().saturating_add(96),
-                    policy.max_buffered_mib as usize * 1024 * 1024,
+                    (policy.max_buffered_mib as usize).saturating_mul(1024 * 1024),
                 );
                 match retry_probe.push(&chunk) {
                     StreamRetryDecision::Retry(error) => {
@@ -206,7 +206,7 @@ pub(super) async fn buffer_response_until_terminal(
                     break;
                 }
                 if !reserved
-                    || bytes > policy.stream_buffer_mib as usize * 1024 * 1024
+                    || bytes > (policy.stream_buffer_mib as usize).saturating_mul(1024 * 1024)
                     || buffered.len() >= policy.stream_buffer_chunks as usize
                 {
                     release_reason = if !reserved {

@@ -311,6 +311,9 @@ async fn run(options: Options) -> ExitCode {
             if let Err(error) = engine.flush_stats() {
                 tracing::warn!("启动失败时统计落盘失败: {error}");
             }
+            if let Err(error) = engine.flush_session_affinity() {
+                tracing::warn!("启动失败时会话粘性落盘失败: {error}");
+            }
             if let Err(error) = engine.flush_resource_bindings() {
                 tracing::warn!("启动失败时资源绑定落盘失败: {error}");
             }
@@ -318,9 +321,8 @@ async fn run(options: Options) -> ExitCode {
         }
     };
     engine.spawn_stats_flusher();
-    engine.shared().spawn_config_watcher();
     engine.shared().spawn_otlp_exporter();
-    let _model_catalog_task = engine.shared().spawn_model_catalog_scheduler();
+    engine.shared().spawn_model_catalog_scheduler();
     let proxy = ProxySupervisor::new(engine.clone());
     let admin_listen = options.admin_listen;
     let admin_auth = options.admin_auth;
@@ -333,6 +335,19 @@ async fn run(options: Options) -> ExitCode {
         admin_listen.clone(),
         admin_auth.clone(),
     );
+    // 路由 Linux 配置热监听走 AdminState::reload_from_disk()，同步支持监听地址/TLS 重绑与全量校验。
+    {
+        let watch_state = state.clone();
+        engine.shared().spawn_config_watcher_with(move || {
+            let watch_state = watch_state.clone();
+            async move {
+                watch_state
+                    .reload_from_disk()
+                    .await
+                    .map(|applied| applied.generation)
+            }
+        });
+    }
     if let Some(notice) = migration_notice {
         tracing::info!(
             from_schema = notice.from_schema,
@@ -350,6 +365,7 @@ async fn run(options: Options) -> ExitCode {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("Admin 监听失败 {admin_address}: {error}");
+                engine.shared().shutdown().await;
                 return ExitCode::FAILURE;
             }
         };

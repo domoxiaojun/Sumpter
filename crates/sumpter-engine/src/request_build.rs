@@ -1448,11 +1448,29 @@ fn rewrite_anthropic_body(
         },
     }
     let thinking_disabled = options.effort == Some(ReasoningEffort::None)
-        || (options.effort.is_none() && options.thinking == ThinkingMode::Disabled);
+        || (options.effort.is_none() && options.thinking == ThinkingMode::Disabled)
+        || body
+            .get("thinking")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("disabled");
     sumpter_core::thinking_compat::sanitize_anthropic_messages_for_upstream(
         &mut body,
         thinking_disabled,
     );
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            if let Some(obj) = tool.as_object_mut()
+                && let Some(schema) = obj.get("input_schema").filter(|v| v.is_object())
+            {
+                let normalized = sumpter_core::schema_normalize::normalize_schema(
+                    schema,
+                    sumpter_core::schema_normalize::SchemaTarget::Standard,
+                );
+                obj.insert("input_schema".into(), normalized);
+            }
+        }
+    }
     body.remove("_sumpter_reasoning_summary");
     if let Some(output_config) = body.get_mut("output_config").and_then(Value::as_object_mut) {
         output_config.remove("verbosity");

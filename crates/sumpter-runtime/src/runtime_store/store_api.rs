@@ -16,6 +16,17 @@ use super::{
     validate_cleanup_cutoff, validate_pricing_update, validate_retention_update,
 };
 
+/// Interruptible backoff sleep so `RuntimeStore::shutdown()` wakes the SQLite
+/// writer promptly without touching or reordering queued channel commands.
+fn sleep_or_shutdown(worker_inner: &Arc<Inner>, delay: Duration) -> bool {
+    let (lock, cvar) = &worker_inner.shutdown_signal;
+    let guard = lock.lock().unwrap();
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, delay, |stopping| !*stopping)
+        .unwrap();
+    *guard
+}
+
 /// Checkpoint WAL, close the writer, then remove sidecar files left behind.
 fn release_sqlite_sidecars(connection: Connection, path: &Path) {
     crate::database::invalidate_read_pool(path);
@@ -83,6 +94,7 @@ impl RuntimeStore {
             pending_bytes: AtomicUsize::new(0),
             backpressure: AtomicBool::new(false),
             hard_backpressure: AtomicBool::new(false),
+            shutdown_signal: (Mutex::new(false), std::sync::Condvar::new()),
             #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         });
@@ -192,7 +204,14 @@ impl RuntimeStore {
                                     Err(error) => {
                                         worker_inner.state.lock().unwrap().last_error =
                                             Some(error.to_string());
-                                        thread::sleep(retry_delay);
+                                        if sleep_or_shutdown(&worker_inner, retry_delay) {
+                                            let _ = commit_pending(
+                                                &worker_inner,
+                                                &mut connection,
+                                                &mut pending,
+                                            );
+                                            break;
+                                        }
                                         retry_delay = retry_delay.saturating_mul(2).min(RETRY_MAX);
                                     }
                                 }
@@ -226,7 +245,14 @@ impl RuntimeStore {
                                     Err(error) => {
                                         worker_inner.state.lock().unwrap().last_error =
                                             Some(error.to_string());
-                                        thread::sleep(retry_delay);
+                                        if sleep_or_shutdown(&worker_inner, retry_delay) {
+                                            let _ = commit_pending(
+                                                &worker_inner,
+                                                &mut connection,
+                                                &mut pending,
+                                            );
+                                            break;
+                                        }
                                         retry_delay = retry_delay.saturating_mul(2).min(RETRY_MAX);
                                     }
                                 }

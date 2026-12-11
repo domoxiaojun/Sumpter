@@ -141,12 +141,23 @@ fn total_event_tokens(event: &RuntimeEvent) -> u64 {
     else {
         return 0;
     };
-    usage
-        .input_tokens
-        .unwrap_or(0)
-        .saturating_add(usage.output_tokens.unwrap_or(0))
-        .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
-        .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+    let input = usage.input_tokens.unwrap_or(0);
+    let output = usage.output_tokens.unwrap_or(0);
+    let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+    let cache_create = usage.cache_creation_input_tokens.unwrap_or(0);
+    // OpenAI / Responses / Gemini report `input_tokens` inclusive of cached input;
+    // Anthropic reports uncached `input_tokens` separately from cache read/creation.
+    let processed_input = match event.target_format.or(event.source_format) {
+        Some(
+            sumpter_core::config::ProviderProtocol::OpenAI
+            | sumpter_core::config::ProviderProtocol::OpenAIResponses
+            | sumpter_core::config::ProviderProtocol::Gemini,
+        ) => input.max(cache_read),
+        _ => input
+            .saturating_add(cache_read)
+            .saturating_add(cache_create),
+    };
+    processed_input.saturating_add(output)
 }
 
 impl Engine {
@@ -204,40 +215,47 @@ impl Engine {
     /// succeeded 清 lastError 自愈；旧事件才回退状态码；failover 每请求最多 +1)。
     pub(super) fn complete_client(&self, mut event: RuntimeEvent, failed_message: Option<String>) {
         apply_current_request_context(&mut event);
-        let _runtime_write = self.inner.runtime_write.lock().unwrap();
         // `phase=None` is reserved for legacy stats.json; this path only emits
         // newly finalized events, including rejections and cancellations.
         event.phase = Some(RuntimeEventPhase::Completed);
         self.capture_finish(&event);
         event.refresh_cache_read();
+        let config = self.config();
         let tokens = total_event_tokens(&event);
         if tokens > 0
             && let Some(token) = event.inbound_token.as_ref()
+            && config
+                .request_policy
+                .inbound_tokens
+                .get(&token.id)
+                .is_some_and(|limits| limits.tokens_per_day > 0)
         {
             self.inner
                 .quota
                 .record_tokens(&format!("token:{}", token.id), tokens);
         }
-        let counters = {
-            let mut state = self.inner.state.lock().unwrap();
-            state.runtime.upsert_event(event.clone());
-            state.runtime.client_requests += 1;
-            if event.failover {
-                state.runtime.failovers += 1;
-            }
-            if event.is_succeeded() {
-                state.runtime.client_successes += 1;
-                state.last_error = None;
-            } else if event.is_failed() {
-                state.runtime.client_failures += 1;
-                if let Some(message) = failed_message {
-                    state.last_error = Some(message);
+        {
+            let _runtime_write = self.inner.runtime_write.lock().unwrap();
+            let counters = {
+                let mut state = self.inner.state.lock().unwrap();
+                state.runtime.upsert_event(event.clone());
+                state.runtime.client_requests += 1;
+                if event.failover {
+                    state.runtime.failovers += 1;
                 }
-            }
-            RuntimeCounters::from_snapshot(&state.runtime)
-        };
-        self.enqueue_runtime_change(event.clone(), counters);
-        let config = self.config();
+                if event.is_succeeded() {
+                    state.runtime.client_successes += 1;
+                    state.last_error = None;
+                } else if event.is_failed() {
+                    state.runtime.client_failures += 1;
+                    if let Some(message) = failed_message {
+                        state.last_error = Some(message);
+                    }
+                }
+                RuntimeCounters::from_snapshot(&state.runtime)
+            };
+            self.enqueue_runtime_change(event.clone(), counters);
+        }
         if config.request_policy.otlp.enabled {
             self.inner.otlp.enqueue(&event, &config.request_policy.otlp);
         }
@@ -246,7 +264,6 @@ impl Engine {
 
     pub(super) fn complete_upstream(&self, mut event: RuntimeEvent) {
         apply_current_request_context(&mut event);
-        let _runtime_write = self.inner.runtime_write.lock().unwrap();
         event.phase = Some(RuntimeEventPhase::Completed);
         // Pre-response failures are recorded before `CompletionGuard` owns an
         // upstream attempt. Recover request-level routing/Codex metadata from
@@ -299,23 +316,32 @@ impl Engine {
         let tokens = total_event_tokens(&event);
         if tokens > 0
             && let Some(endpoint_id) = event.endpoint_id.as_deref()
+            && self
+                .config()
+                .request_policy
+                .endpoints
+                .get(endpoint_id)
+                .is_some_and(|policy| policy.quota.tokens_per_day > 0)
         {
             self.inner
                 .quota
                 .record_tokens(&format!("endpoint:{endpoint_id}"), tokens);
         }
-        let counters = {
-            let mut state = self.inner.state.lock().unwrap();
-            state.runtime.upsert_event(event.clone());
-            state.runtime.upstream_attempts += 1;
-            if event.is_succeeded() {
-                state.runtime.upstream_successes += 1;
-            } else if event.is_failed() {
-                state.runtime.upstream_failures += 1;
-            }
-            RuntimeCounters::from_snapshot(&state.runtime)
-        };
-        self.enqueue_runtime_change(event.clone(), counters);
+        {
+            let _runtime_write = self.inner.runtime_write.lock().unwrap();
+            let counters = {
+                let mut state = self.inner.state.lock().unwrap();
+                state.runtime.upsert_event(event.clone());
+                state.runtime.upstream_attempts += 1;
+                if event.is_succeeded() {
+                    state.runtime.upstream_successes += 1;
+                } else if event.is_failed() {
+                    state.runtime.upstream_failures += 1;
+                }
+                RuntimeCounters::from_snapshot(&state.runtime)
+            };
+            self.enqueue_runtime_change(event.clone(), counters);
+        }
         let _ = self.inner.notices.send(EngineNotice::Event(event));
     }
 

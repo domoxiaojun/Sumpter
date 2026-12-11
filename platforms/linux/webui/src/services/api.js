@@ -16,7 +16,7 @@ import { RUNTIME_DEFAULT_PAGE_SIZE, runtimeAnalyticsFilters, runtimeFilterValues
 // 浏览器冒烟测试用 VITE_SUMPTER_MOCK=1 构建；Node 单元测试不经过 Vite，常量未定义时保持可用。
 // __SUMPTER_MOCK_ALLOWED__ 由 vite.config.js 在构建期替换为字面量，关闭时演示数据分包会被整体剔除。
 const mockAllowed = typeof __SUMPTER_MOCK_ALLOWED__ === 'undefined' ? true : __SUMPTER_MOCK_ALLOWED__;
-const isMock = mockAllowed && new URLSearchParams(window.location.search).get('mock') === '1';
+const isMock = mockAllowed && typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('mock') === '1';
 
 export function normalizeResolveIP(value) {
   return String(value ?? '').trim();
@@ -45,10 +45,13 @@ export function normalizeProxyURL(value) {
 export function isValidProxyURL(value) {
   const candidate = normalizeProxyURL(value);
   if (!candidate) return true;
-  if (candidate.length > 2048 || /[\x00-\x1f\x7f\s]/.test(candidate)) return false;
+  if (candidate.length > 2048 || /[^\x21-\x7e]/.test(candidate)) return false;
   const match = /^(https?|socks5h?):\/\/(.+)$/i.exec(candidate);
   if (!match) return false;
   const [, scheme, rest] = match;
+  if (rest.includes('?') || rest.includes('#')) return false;
+  const authority = rest.split('/')[0] || '';
+  if ((authority.match(/@/g) || []).length > 1) return false;
   try {
     const parsed = new URL(`${scheme.toLowerCase().startsWith('socks5') ? 'http' : scheme}://${rest}`);
     if (!parsed.hostname) return false;
@@ -65,7 +68,7 @@ export function isValidProxyURL(value) {
 export function maskProxyURL(value) {
   const candidate = normalizeProxyURL(value);
   if (!candidate) return '';
-  return candidate.replace(/^((?:https?|socks5h?):\/\/)[^/@\s]+@/i, '$1***@');
+  return candidate.replace(/^((?:https?|socks5h?):\/\/)[^/\s]+@/i, '$1***@');
 }
 
 const FORBIDDEN_CUSTOM_HEADERS = new Set([
@@ -79,6 +82,15 @@ const FORBIDDEN_CUSTOM_HEADERS = new Set([
   'upgrade',
   'proxy-connection',
   'proxy-authorization',
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'content-type',
+  'accept-encoding',
+  'expect',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
 ]);
 
 export function isForbiddenCustomHeader(name) {
@@ -108,8 +120,8 @@ export function normalizeCustomHeaders(raw) {
       throw new TypeError(`自定义请求头名称重复: ${key}`);
     }
     seenLower.add(lower);
-    if (val.length > 8192 || /[\x00-\x1f\x7f]/.test(val)) {
-      throw new TypeError(`请求头 ${key} 的值长度超限或包含控制字符`);
+    if (val.length > 8192 || !/^[\t\x20-\x7e]*$/.test(val)) {
+      throw new TypeError(`请求头 ${key} 的值长度超限或包含控制/非 ASCII 字符`);
     }
     entries.push([key, val]);
   }
@@ -310,11 +322,16 @@ export function fromWireConfig(document) {
       delete endpoint.searchDialect;
       endpoint.baseURL = endpoint.baseURL || '';
       endpoint.proxyURL = normalizeProxyURL(endpoint.proxyURL);
-      if (endpoint.proxyURL && !isValidProxyURL(endpoint.proxyURL)) {
-        throw new TypeError(`入口 ${endpoint.id || '(unknown)'} 的 proxyURL 格式无效`);
-      }
       if (!endpoint.proxyURL) delete endpoint.proxyURL;
-      endpoint.customHeaders = normalizeCustomHeaders(endpoint.customHeaders);
+      if (endpoint.customHeaders && typeof endpoint.customHeaders === 'object' && !Array.isArray(endpoint.customHeaders)) {
+        try {
+          endpoint.customHeaders = normalizeCustomHeaders(endpoint.customHeaders);
+        } catch {
+          // 保持已落盘原样以便用户打开界面修正，不在读取阶段阻塞页面渲染。
+        }
+      } else {
+        endpoint.customHeaders = {};
+      }
       if (Object.keys(endpoint.customHeaders).length === 0) delete endpoint.customHeaders;
       endpoint.resolveIP = normalizeResolveIP(endpoint.resolveIP);
       if (endpoint.resolveIP && !isValidResolveIP(endpoint.resolveIP)) {

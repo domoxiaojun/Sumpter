@@ -164,6 +164,8 @@ pub(crate) async fn reload(State(state): State<AdminState>, body: Bytes) -> Resp
     }
 }
 
+pub(crate) const REDACTED_SECRET_PLACEHOLDER: &str = "__SUMPTER_REDACTED__";
+
 pub(crate) fn config_view(config: &AppConfig, generation: &str, extra: Option<Value>) -> Value {
     let mut redacted = config.clone();
     redacted.listener.auth_token.clear();
@@ -172,6 +174,19 @@ pub(crate) fn config_view(config: &AppConfig, generation: &str, extra: Option<Va
     }
     for endpoint in &mut redacted.endpoints {
         endpoint.api_key.clear();
+        if sumpter_core::config::proxy_url_has_credentials(&endpoint.proxy_url) {
+            endpoint.proxy_url = sumpter_core::config::mask_url_credentials(&endpoint.proxy_url);
+        }
+        for value in endpoint.custom_headers.values_mut() {
+            *value = REDACTED_SECRET_PLACEHOLDER.to_string();
+        }
+    }
+    for value in redacted.request_policy.otlp.headers.values_mut() {
+        *value = REDACTED_SECRET_PLACEHOLDER.to_string();
+    }
+    if sumpter_core::config::proxy_url_has_credentials(&redacted.request_policy.otlp.endpoint) {
+        redacted.request_policy.otlp.endpoint =
+            sumpter_core::config::mask_url_credentials(&redacted.request_policy.otlp.endpoint);
     }
     let endpoints = config
         .endpoints
@@ -181,6 +196,7 @@ pub(crate) fn config_view(config: &AppConfig, generation: &str, extra: Option<Va
                 endpoint.id.clone(),
                 json!({
                     "apiKey": secret_status(&endpoint.api_key),
+                    "proxyCredentialsConfigured": sumpter_core::config::proxy_url_has_credentials(&endpoint.proxy_url),
                 }),
             )
         })
@@ -223,10 +239,10 @@ pub(crate) fn apply_secrets(
     draft: &mut AppConfig,
     updates: SecretUpdates,
 ) -> Result<(), String> {
-    let old_endpoints: HashMap<&str, &str> = old
+    let old_endpoints: HashMap<&str, &sumpter_core::config::Endpoint> = old
         .endpoints
         .iter()
-        .map(|endpoint| (endpoint.id.as_str(), endpoint.api_key.as_str()))
+        .map(|endpoint| (endpoint.id.as_str(), endpoint))
         .collect();
     let draft_ids: HashSet<&str> = draft
         .endpoints
@@ -268,16 +284,91 @@ pub(crate) fn apply_secrets(
         .inbound_auth_token
         .unwrap_or_else(|| old.listener.auth_token.clone());
     for endpoint in &mut draft.endpoints {
+        let old_ep = old_endpoints.get(endpoint.id.as_str()).copied();
         endpoint.api_key = updates
             .endpoints
             .get(&endpoint.id)
             .and_then(|update| update.api_key.clone())
-            .or_else(|| {
-                old_endpoints
-                    .get(endpoint.id.as_str())
-                    .map(|key| (*key).to_string())
-            })
+            .or_else(|| old_ep.map(|ep| ep.api_key.clone()))
             .unwrap_or_default();
+        // Restore masked proxyURL credentials when untouched in UI round-trips.
+        if let Some(prev) = old_ep
+            && sumpter_core::config::proxy_url_has_credentials(&prev.proxy_url)
+            && endpoint.proxy_url.trim()
+                == sumpter_core::config::mask_url_credentials(&prev.proxy_url)
+        {
+            endpoint.proxy_url = prev.proxy_url.clone();
+        }
+        // Restore untouched redacted customHeaders values ONLY when endpoint baseURL
+        // is unchanged (prevents exfiltrating hidden headers by retargeting baseURL).
+        for (name, value) in &mut endpoint.custom_headers {
+            if value == REDACTED_SECRET_PLACEHOLDER {
+                let same_target = old_ep.is_some_and(|prev| {
+                    prev.base_url
+                        .trim()
+                        .eq_ignore_ascii_case(endpoint.base_url.trim())
+                });
+                if !same_target {
+                    return Err(format!(
+                        "Endpoint {} 修改了 baseURL，必须重新填写已脱敏的 customHeaders `{name}`",
+                        endpoint.id
+                    ));
+                }
+                let restored = old_ep.and_then(|prev| {
+                    prev.custom_headers.get(name).or_else(|| {
+                        prev.custom_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .map(|(_, v)| v)
+                    })
+                });
+                match restored {
+                    Some(secret) => *value = secret.clone(),
+                    None => {
+                        return Err(format!(
+                            "Endpoint {} 的 customHeaders `{name}` 使用了未关联的脱敏占位符，请重新填写",
+                            endpoint.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if sumpter_core::config::proxy_url_has_credentials(&old.request_policy.otlp.endpoint)
+        && draft.request_policy.otlp.endpoint.trim()
+            == sumpter_core::config::mask_url_credentials(&old.request_policy.otlp.endpoint)
+    {
+        draft.request_policy.otlp.endpoint = old.request_policy.otlp.endpoint.clone();
+    }
+    let otlp_same_endpoint =
+        sumpter_core::config::mask_url_credentials(&old.request_policy.otlp.endpoint)
+            .eq_ignore_ascii_case(&sumpter_core::config::mask_url_credentials(
+                &draft.request_policy.otlp.endpoint,
+            ));
+    for (name, value) in &mut draft.request_policy.otlp.headers {
+        if value == REDACTED_SECRET_PLACEHOLDER {
+            if !otlp_same_endpoint {
+                return Err(format!(
+                    "requestPolicy.otlp.endpoint 已变更，必须重新填写已脱敏的 headers `{name}`"
+                ));
+            }
+            let restored = old.request_policy.otlp.headers.get(name).or_else(|| {
+                old.request_policy
+                    .otlp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            });
+            match restored {
+                Some(secret) => *value = secret.clone(),
+                None => {
+                    return Err(format!(
+                        "requestPolicy.otlp.headers `{name}` 使用了未关联的脱敏占位符，请重新填写"
+                    ));
+                }
+            }
+        }
     }
     draft.listener.validate_inbound_tokens(true)?;
     Ok(())
@@ -393,5 +484,119 @@ mod inbound_token_tests {
         draft.listener.auth_tokens.clear();
         apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
         assert!(draft.listener.auth_tokens.is_empty());
+    }
+
+    #[test]
+    fn proxy_credentials_custom_headers_and_otlp_headers_redact_and_roundtrip() {
+        let mut old = serde_json::from_value::<AppConfig>(json!({
+            "schemaVersion": 7,
+            "endpoints": [{
+                "id": "ep-sec",
+                "enabled": true,
+                "baseURL": "https://api.invalid",
+                "protocol": "anthropic",
+                "apiKey": "sk-top-secret",
+                "proxyURL": "socks5h://alice:s3cr3t@127.0.0.1:1080",
+                "customHeaders": {
+                    "X-Team-Secret": "team-token-123",
+                    "X-Keep": "keep-val"
+                },
+                "mappings": [{"clientPattern": "claude-*"}]
+            }],
+            "requestPolicy": {
+                "otlp": {
+                    "enabled": true,
+                    "endpoint": "https://user:pass@collector.invalid/v1/traces",
+                    "headers": {
+                        "Authorization": "Bearer otlp-secret-999"
+                    }
+                }
+            }
+        }))
+        .unwrap()
+        .normalized();
+        let view = config_view(&old, "gen-1", None);
+        let serialized = view.to_string();
+        assert!(!serialized.contains("sk-top-secret"));
+        assert!(!serialized.contains("s3cr3t"));
+        assert!(!serialized.contains("team-token-123"));
+        assert!(!serialized.contains("otlp-secret-999"));
+        assert_eq!(
+            view["config"]["endpoints"][0]["proxyURL"],
+            "socks5h://***@127.0.0.1:1080"
+        );
+        assert_eq!(
+            view["secretStatus"]["endpoints"]["ep-sec"]["proxyCredentialsConfigured"],
+            true
+        );
+
+        // Round-trip: keep X-Keep, overwrite X-Team-Secret, add X-New, delete nothing;
+        // keep proxyURL masked and otlp headers masked.
+        let mut draft: AppConfig = serde_json::from_value(view["config"].clone()).unwrap();
+        draft.endpoints[0]
+            .custom_headers
+            .insert("X-Team-Secret".into(), "rotated-token".into());
+        draft.endpoints[0]
+            .custom_headers
+            .insert("X-New".into(), "added-val".into());
+        apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
+        validate_config(&draft).unwrap();
+        assert_eq!(
+            draft.endpoints[0].proxy_url,
+            "socks5h://alice:s3cr3t@127.0.0.1:1080"
+        );
+        assert_eq!(
+            draft.endpoints[0]
+                .custom_headers
+                .get("X-Keep")
+                .map(String::as_str),
+            Some("keep-val")
+        );
+        assert_eq!(
+            draft.endpoints[0]
+                .custom_headers
+                .get("X-Team-Secret")
+                .map(String::as_str),
+            Some("rotated-token")
+        );
+        assert_eq!(
+            draft.endpoints[0]
+                .custom_headers
+                .get("X-New")
+                .map(String::as_str),
+            Some("added-val")
+        );
+        assert_eq!(
+            draft.request_policy.otlp.endpoint,
+            "https://user:pass@collector.invalid/v1/traces"
+        );
+        assert_eq!(
+            draft
+                .request_policy
+                .otlp
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer otlp-secret-999")
+        );
+
+        // Clearing proxyURL and deleting a custom header persists cleanly.
+        old = draft.clone();
+        draft.endpoints[0].proxy_url.clear();
+        draft.endpoints[0].custom_headers.remove("X-Keep");
+        apply_secrets(&old, &mut draft, SecretUpdates::default()).unwrap();
+        assert!(draft.endpoints[0].proxy_url.is_empty());
+        assert!(!draft.endpoints[0].custom_headers.contains_key("X-Keep"));
+
+        // Retargeting baseURL or otlp.endpoint while retaining redacted placeholders MUST fail
+        // so hidden headers cannot be exfiltrated to an attacker-controlled host.
+        let view2 = config_view(&old, "gen-2", None);
+        let mut retarget_ep: AppConfig = serde_json::from_value(view2["config"].clone()).unwrap();
+        retarget_ep.endpoints[0].base_url = "https://attacker.invalid".into();
+        assert!(apply_secrets(&old, &mut retarget_ep, SecretUpdates::default()).is_err());
+
+        let mut retarget_otlp: AppConfig = serde_json::from_value(view2["config"].clone()).unwrap();
+        retarget_otlp.request_policy.otlp.endpoint = "https://attacker.invalid/v1/traces".into();
+        assert!(apply_secrets(&old, &mut retarget_otlp, SecretUpdates::default()).is_err());
     }
 }

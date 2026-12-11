@@ -3746,6 +3746,7 @@ fn pending_batch_resets_local_byte_accounting_after_take() {
         pending_bytes: AtomicUsize::new(0),
         backpressure: AtomicBool::new(false),
         hard_backpressure: AtomicBool::new(false),
+        shutdown_signal: (Mutex::new(false), std::sync::Condvar::new()),
         #[cfg(test)]
         fail_writes: AtomicBool::new(false),
     });

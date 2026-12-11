@@ -40,6 +40,7 @@ async fn untrusted_upstream_certificate_is_rejected_by_https_wss_and_model_probe
                 OutboundRequest {
                     method: "GET".into(),
                     base_url: base.clone(),
+                    proxy_url: String::new(),
                     resolve_ip: String::new(),
                     path_and_query: "/v1/models".into(),
                     headers: vec![],

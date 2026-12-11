@@ -644,7 +644,11 @@ impl Engine {
             + path.len()
             + meta.client_model.len()
             + meta.effective_model.len()
-            + meta.feature_rule_id.as_ref().map_or(0, String::len);
+            + meta.feature_rule_id.as_ref().map_or(0, String::len)
+            + meta
+                .client_declared
+                .as_ref()
+                .map_or(0, client_declared_size);
         let remaining = {
             let mut capture = self.inner.capture.lock().unwrap();
             if !capture.enabled {

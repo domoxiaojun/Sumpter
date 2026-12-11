@@ -44,10 +44,10 @@ impl OtlpSpanRecord {
         let method = event.request_method.as_deref().unwrap_or("POST");
         let path = event.request_path.as_deref().unwrap_or("/");
         let name = format!("{method} {path}");
-        let start_unix_secs = apple_to_unix_epoch(event.timestamp).max(0.0);
-        let start_unix_nanos = (start_unix_secs * 1_000_000_000.0) as u128;
+        let end_unix_secs = apple_to_unix_epoch(event.timestamp).max(0.0);
+        let end_unix_nanos = (end_unix_secs * 1_000_000_000.0) as u128;
         let duration_nanos = u128::from(event.duration_ms.max(0) as u64).saturating_mul(1_000_000);
-        let end_unix_nanos = start_unix_nanos.saturating_add(duration_nanos);
+        let start_unix_nanos = end_unix_nanos.saturating_sub(duration_nanos);
         let usage = event
             .stream_trace
             .as_ref()
@@ -110,6 +110,10 @@ impl OtlpQueue {
 
     fn clear(&self) {
         self.pending.lock().unwrap().clear();
+    }
+
+    pub(super) fn wake(&self) {
+        self.notify.notify_one();
     }
 }
 
@@ -216,14 +220,24 @@ async fn send_otlp_batch(
             tracing::warn!(status = %resp.status(), "OTLP 导出返回非成功 HTTP 状态");
         }
         Err(error) => {
-            tracing::warn!("OTLP 导出请求失败: {error}");
+            let sanitized =
+                sumpter_core::config::redact_url_userinfo_in_text(&error.without_url().to_string());
+            tracing::warn!("OTLP 导出请求失败: {sanitized}");
         }
         Ok(_) => {}
     }
 }
 
-async fn flush_otlp_batches(client: &reqwest::Client, engine: &Engine, otlp: &Arc<OtlpQueue>) {
+async fn flush_otlp_batches(
+    client: &reqwest::Client,
+    engine: &Engine,
+    otlp: &Arc<OtlpQueue>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) {
     loop {
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            break;
+        }
         let cfg = engine.config().request_policy.otlp.clone();
         if !cfg.enabled || cfg.endpoint.trim().is_empty() {
             otlp.clear();
@@ -233,7 +247,14 @@ async fn flush_otlp_batches(client: &reqwest::Client, engine: &Engine, otlp: &Ar
         if batch.is_empty() {
             break;
         }
-        send_otlp_batch(client, &cfg, batch).await;
+        if let Some(token) = cancel {
+            tokio::select! {
+                _ = token.cancelled() => break,
+                _ = send_otlp_batch(client, &cfg, batch) => {}
+            }
+        } else {
+            send_otlp_batch(client, &cfg, batch).await;
+        }
     }
 }
 
@@ -243,6 +264,7 @@ impl Engine {
     pub fn spawn_otlp_exporter(&self) {
         let client = match reqwest::Client::builder()
             .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .no_proxy()
             .build()
@@ -260,12 +282,16 @@ impl Engine {
         let handle = tokio::spawn(async move {
             let _task_guard = task_guard;
             loop {
-                let flush_secs = engine
-                    .config()
-                    .request_policy
-                    .otlp
-                    .flush_interval_seconds
-                    .clamp(1, 60);
+                let otlp_cfg = engine.config().request_policy.otlp.clone();
+                if !otlp_cfg.enabled || otlp_cfg.endpoint.trim().is_empty() {
+                    otlp.clear();
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = otlp.notify.notified() => {}
+                    }
+                    continue;
+                }
+                let flush_secs = otlp_cfg.flush_interval_seconds.clamp(1, 60);
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = otlp.notify.notified() => {}
@@ -274,11 +300,11 @@ impl Engine {
                 if shutdown.is_cancelled() {
                     break;
                 }
-                flush_otlp_batches(&client, &engine, &otlp).await;
+                flush_otlp_batches(&client, &engine, &otlp, Some(&shutdown)).await;
             }
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
-                flush_otlp_batches(&client, &engine, &otlp),
+                flush_otlp_batches(&client, &engine, &otlp, None),
             )
             .await;
         });
@@ -369,6 +395,7 @@ mod tests {
                     reasoning_tokens: None,
                 }),
                 stop_reason: None,
+                websocket_trace: None,
             }),
             timeout_ms: None,
             upstream_host: None,
@@ -399,8 +426,8 @@ mod tests {
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].request_id, "req_b");
         assert_eq!(batch[1].request_id, "req_c");
-        assert_eq!(batch[0].start_unix_nanos, 1_750_000_000_000_000_000_u128);
-        assert_eq!(batch[0].end_unix_nanos, 1_750_000_000_250_000_000_u128);
+        assert_eq!(batch[0].start_unix_nanos, 1_749_999_999_750_000_000_u128);
+        assert_eq!(batch[0].end_unix_nanos, 1_750_000_000_000_000_000_u128);
 
         let payload = build_otlp_payload(&enabled.service_name, &batch);
         assert_eq!(

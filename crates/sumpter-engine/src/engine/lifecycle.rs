@@ -60,8 +60,40 @@ impl EngineCapabilities for Engine {
     }
 }
 impl Engine {
-    pub fn spawn_model_catalog_scheduler(&self) -> tokio::task::JoinHandle<()> {
-        ModelCatalogScheduler::new(self.clone()).start()
+    pub fn spawn_model_catalog_scheduler(&self) {
+        let handle = ModelCatalogScheduler::new(self.clone()).start();
+        self.inner.background_tasks.lock().unwrap().push(handle);
+    }
+
+    /// Record the SHA-256 of a config payload we are about to write to disk so
+    /// `config_watch` suppresses self-triggered redundant reloads. Must be called
+    /// *before* atomic write/rename while holding the config write lock.
+    pub fn note_config_written_config(&self, config: &AppConfig) {
+        if let Ok(json) = config.to_json_pretty() {
+            let mut bytes = json.into_bytes();
+            bytes.push(b'\n');
+            self.note_config_written_bytes(&bytes);
+        }
+    }
+
+    pub fn note_config_written_bytes(&self, bytes: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        *self.inner.suppressed_config_hash.lock().unwrap() = Some(digest);
+    }
+
+    pub fn clear_suppressed_config_hash(&self) {
+        *self.inner.suppressed_config_hash.lock().unwrap() = None;
+    }
+
+    pub(super) fn matches_suppressed_config_hash(&self, hash: &[u8; 32]) -> bool {
+        let mut slot = self.inner.suppressed_config_hash.lock().unwrap();
+        if slot.as_ref() == Some(hash) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn model_catalog_status(&self) -> ModelCatalogStatus {
@@ -151,6 +183,7 @@ impl Engine {
                 .catalog = Some(catalog);
             next = next.normalized();
             if let Some(dir) = &engine.inner.dir {
+                engine.note_config_written_config(&next);
                 let outcome = dir
                     .save_config(&next)
                     .map_err(|error| format!("模型目录配置写盘失败: {error}"))?;
@@ -319,6 +352,10 @@ impl Engine {
             }
         }
         *self.inner.generation.write().unwrap() = generation.clone();
+        if reset_round_robin {
+            self.inner.transport.reset_cached_clients();
+        }
+        self.inner.otlp.wake();
         let _ = self.inner.notices.send(EngineNotice::ConfigReloaded {
             generation: generation.clone(),
         });
@@ -339,7 +376,7 @@ impl Engine {
             let loaded = dir
                 .load_config_with_notice()
                 .map_err(|error| error.to_string())?;
-            loaded.config.validate_endpoint_network_settings()?;
+            crate::validate_app_config(&loaded.config)?;
             let (generation, warnings) = engine.replace_config(loaded.config.normalized());
             if let Some(notice) = loaded.migration_notice {
                 engine.publish_platform_notice(PlatformNotice::Migration(notice));

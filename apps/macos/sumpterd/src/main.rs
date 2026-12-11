@@ -55,11 +55,15 @@ fn main() -> ExitCode {
     let (config, migration_notice) = match dir.load_config_with_notice() {
         Ok(loaded) => {
             let original = loaded.config;
-            if let Err(error) = original.validate_endpoint_network_settings() {
+            if let Err(error) = sumpter_macos_adapter::admin::validate_config(&original) {
                 eprintln!("config.json 校验失败: {error}");
                 return ExitCode::FAILURE;
             }
             let normalized = original.clone().normalized();
+            if let Err(error) = sumpter_macos_adapter::admin::validate_config(&normalized) {
+                eprintln!("config.json 归一化后校验失败: {error}");
+                return ExitCode::FAILURE;
+            }
             if normalized != original {
                 if let Err(error) = dir.save_config(&normalized) {
                     eprintln!("配置归一化迁移写盘失败: {error}");
@@ -141,10 +145,30 @@ async fn run(
         );
         engine.publish_migration_notice(notice);
     }
+    // 在开放任何 listener 或输出 ready 握手前接管 SIGTERM/SIGINT，避免启动窗口内被默认信号终止。
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(signal) => signal,
+        Err(error) => {
+            eprintln!("安装 SIGTERM handler 失败: {error}");
+            engine.shutdown().await;
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+    {
+        Ok(signal) => signal,
+        Err(error) => {
+            eprintln!("安装 SIGINT handler 失败: {error}");
+            engine.shutdown().await;
+            return ExitCode::FAILURE;
+        }
+    };
+
     engine.spawn_stats_flusher();
     engine.shared().spawn_config_watcher();
     engine.shared().spawn_otlp_exporter();
-    let _model_catalog_task = engine.shared().spawn_model_catalog_scheduler();
+    engine.shared().spawn_model_catalog_scheduler();
 
     let (proxy_local, proxy_task) = if let Some(issue) = engine.runtime_database_issue() {
         tracing::error!("{message}", message = issue.message);
@@ -155,6 +179,7 @@ async fn run(
             Ok((local, task)) => (local, Some(task)),
             Err(e) => {
                 eprintln!("proxy 监听失败 {proxy_addr}: {e}");
+                engine.shutdown().await;
                 return ExitCode::FAILURE;
             }
         }
@@ -166,6 +191,12 @@ async fn run(
         Ok(v) => v,
         Err(e) => {
             eprintln!("admin 监听失败: {e}");
+            if let Some(proxy_task) = proxy_task {
+                proxy_task
+                    .shutdown_graceful(std::time::Duration::from_secs(3))
+                    .await;
+            }
+            engine.shutdown().await;
             return ExitCode::FAILURE;
         }
     };
@@ -189,8 +220,6 @@ async fn run(
     tracing::info!("sumpterd ready: proxy={proxy_local} admin={admin_local}");
 
     // 等待退出信号。
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
     tokio::select! {
         _ = stdin_eof(), if !foreground => {
             tracing::info!("stdin EOF(父进程退出),关停");
@@ -198,7 +227,7 @@ async fn run(
         _ = sigterm.recv() => {
             tracing::info!("SIGTERM,关停");
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = sigint.recv() => {
             tracing::info!("SIGINT,关停");
         }
     }

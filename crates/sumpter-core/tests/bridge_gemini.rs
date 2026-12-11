@@ -308,23 +308,25 @@ fn gemini_stream_bridge_emits_anthropic_events() {
     ))
     .unwrap();
     let events = sse_events(&out);
-    // 文本块先关,再开工具块。
+    // 文本块先关,再开工具块并紧随完整参数后闭合（防止并行工具块交错未关）。
     assert_eq!(events[0].0, "content_block_stop");
     assert_eq!(events[1].1["content_block"]["type"], "tool_use");
     assert_eq!(events[1].1["content_block"]["name"], "read_file");
     assert_eq!(events[2].1["delta"]["type"], "input_json_delta");
+    assert_eq!(events[3].0, "content_block_stop");
 
     let out = String::from_utf8(bridge.finish()).unwrap();
     let events = sse_events(&out);
-    assert_eq!(events[0].0, "content_block_stop");
-    assert_eq!(events[1].0, "message_delta");
+    assert_eq!(events[0].0, "message_delta");
     // 出过工具块就必须报 tool_use:回 end_turn 客户端会以为轮次结束,不去执行工具。
     // Gemini 的 finishReason 仍是 STOP,但那是它的工具轮次常态。
-    assert_eq!(events[1].1["delta"]["stop_reason"], "tool_use");
-    // prompt 含缓存命中 → Anthropic 的 input 是新鲜输入(20-5)。
-    assert_eq!(events[1].1["usage"]["input_tokens"], 15);
-    assert_eq!(events[1].1["usage"]["output_tokens"], 8);
-    assert_eq!(events[2].0, "message_stop");
+    assert_eq!(events[0].1["delta"]["stop_reason"], "tool_use");
+    // prompt 含缓存命中 → Anthropic 的 input 是新鲜输入(20-5)，同时透传 cache_read_input_tokens(5)。
+    assert_eq!(events[0].1["usage"]["input_tokens"], 15);
+    assert_eq!(events[0].1["usage"]["cache_read_input_tokens"], 5);
+    // Anthropic output_tokens 包含思考 token（8 + 3 = 11）。
+    assert_eq!(events[0].1["usage"]["output_tokens"], 11);
+    assert_eq!(events[1].0, "message_stop");
 
     let (input, output, reasoning) = bridge.usage();
     assert_eq!((input, output, reasoning), (15, 8, 3));
@@ -573,11 +575,68 @@ fn gemini_stream_thought_emits_thinking_block_without_polluting_output_tokens() 
         && data["delta"]["thinking"] == "deep thought"));
     assert!(events.iter().any(|(ev, data)| ev == "content_block_delta"
         && data["delta"]["type"] == "signature_delta"
-        && data["delta"]["signature"] == "sig-thought"));
+        && data["delta"]["signature"] == "sumpter.gemini.v1.sig-thought"));
+    // Cross-provider signature must be rejected if replayed to Anthropic.
+    assert!(
+        !sumpter_core::thinking_compat::is_valid_anthropic_signature(Some(
+            "sumpter.gemini.v1.sig-thought"
+        ))
+    );
     assert!(events.iter().any(|(ev, data)| ev == "content_block_start"
         && data["content_block"]["type"] == "tool_use"
         && data["content_block"]["id"] == "call_up_99"));
     assert_eq!(bridge.usage(), (10, 4, 25));
+    // Anthropic message_delta output_tokens includes thoughtsTokenCount (4 + 25 = 29).
+    assert!(
+        events
+            .iter()
+            .any(|(ev, data)| ev == "message_delta" && data["usage"]["output_tokens"] == 29)
+    );
+}
+
+#[test]
+fn gemini_zero_arg_replay_cached_tokens_and_unspecified_finish_reason() {
+    // Zero-arg functionCall (missing `args`) matches Anthropic `{}` input for thoughtSignature replay.
+    let replay = GeminiReplay {
+        parts: vec![json!({"functionCall": {"name": "get_time"}, "thoughtSignature": "sig-z"})],
+    };
+    assert!(replay.matches_tool_use(&json!([
+        {"type": "tool_use", "id": "t1", "name": "get_time", "input": {}}
+    ])));
+
+    // FINISH_REASON_UNSPECIFIED must not mark stream finished; cachedContentTokenCount must survive.
+    let mut bridge = GeminiStreamBridge::new("msg_c".into(), "gemini-2.5-pro".into(), true);
+    let _ = bridge.feed(
+        br#"data: {"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":900,"candidatesTokenCount":10,"thoughtsTokenCount":5}}
+
+"#,
+    );
+    let tail = bridge.finish();
+    assert!(matches!(
+        bridge.terminal(),
+        sumpter_core::bridge::BridgeTerminal::Failed(_)
+    ));
+    assert!(String::from_utf8_lossy(&tail).contains("without a finish reason"));
+
+    // With STOP and subsequent usage chunk omitting thoughtsTokenCount, cache & reasoning survive.
+    let mut ok_bridge = GeminiStreamBridge::new("msg_ok".into(), "gemini-2.5-pro".into(), true);
+    let mut out = ok_bridge.feed(
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":900,"candidatesTokenCount":10,"thoughtsTokenCount":5}}
+
+"#,
+    );
+    out.extend(ok_bridge.feed(
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":900,"candidatesTokenCount":12}}
+
+"#,
+    ));
+    out.extend(ok_bridge.finish());
+    let events = sse_events(&String::from_utf8(out).unwrap());
+    assert!(events.iter().any(|(ev, data)| ev == "message_delta"
+        && data["usage"]["input_tokens"] == 100
+        && data["usage"]["cache_read_input_tokens"] == 900
+        && data["usage"]["output_tokens"] == 17));
+    assert_eq!(ok_bridge.usage(), (100, 12, 5));
 }
 
 #[test]

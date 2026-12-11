@@ -26,8 +26,9 @@ use crate::health;
 use sumpter_admin::diagnostics::{
     self, DiagnosticCaptureBody, ProviderModelsBody, ProviderModelsQuery,
 };
+pub use sumpter_admin::http::validate_config;
 use sumpter_admin::http::{
-    JsonPayload, api_error, json_ok, require_json, require_optional_json_object, validate_config,
+    JsonPayload, api_error, json_ok, require_json, require_optional_json_object,
 };
 use sumpter_admin::runtime::{
     self, ProjectStickyBody, RuntimeAnalyticsQuery, RuntimeCleanupPayload, RuntimeEventsQuery,
@@ -131,6 +132,17 @@ async fn guard(
     next.run(request).await
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 fn admin_access_error(
     engine: &Engine,
     remote: SocketAddr,
@@ -142,7 +154,7 @@ fn admin_access_error(
     let token_ok = headers
         .get("x-control-token")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value == engine.control_token());
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), engine.control_token().as_bytes()));
     (!token_ok).then_some(("bad_token", "X-Control-Token 缺失或不匹配"))
 }
 
@@ -198,7 +210,7 @@ async fn runtime_summary(State(engine): State<Engine>) -> Response {
 #[serde(rename_all = "camelCase")]
 struct SaveConfigBody {
     expected_generation: String,
-    config: sumpter_core::config::AppConfig,
+    config: serde_json::Value,
 }
 
 /// Running Apps save through the daemon so catalog refresh and UI edits share
@@ -211,6 +223,35 @@ async fn save_config(
         Ok(body) => body,
         Err(response) => return response,
     };
+    let raw_config = body.config;
+    let invalid = |message: String| (StatusCode::BAD_REQUEST, "invalid_config", message);
+    if raw_config
+        .get("schemaVersion")
+        .and_then(serde_json::Value::as_u64)
+        != Some(u64::from(sumpter_core::config::SCHEMA_VERSION))
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_config",
+            &format!(
+                "config.schemaVersion 必须显式为 {}",
+                sumpter_core::config::SCHEMA_VERSION
+            ),
+        );
+    }
+    if let Err(message) = sumpter_core::config_store::validate_config_wire(&raw_config) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_config", &message);
+    }
+    let decoded = match serde_json::from_value::<sumpter_core::config::AppConfig>(raw_config) {
+        Ok(config) => config,
+        Err(error) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                &format!("config 解码失败: {error}"),
+            );
+        }
+    };
     let guard = engine.config_transaction().await;
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
@@ -221,8 +262,7 @@ async fn save_config(
                 "配置已变化，请重新加载后保存".to_string(),
             ));
         }
-        let config = body.config;
-        let invalid = |message| (StatusCode::BAD_REQUEST, "invalid_config", message);
+        let config = decoded;
         validate_config(&config).map_err(invalid)?;
         sumpter_engine::inbound_tls::load_listener_tls(&config.listener)
             .map_err(|error| invalid(error.to_string()))?;
@@ -235,15 +275,22 @@ async fn save_config(
                 "配置目录不可用".into(),
             )
         })?;
-        let outcome = dir.save_config(&config).map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "config_write_failed",
-                error.to_string(),
-            )
-        })?;
+        engine.shared().note_config_written_config(&config);
+        let outcome = match dir.save_config(&config) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                engine.shared().clear_suppressed_config_hash();
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "config_write_failed",
+                    error.to_string(),
+                ));
+            }
+        };
+        let durability_warning = outcome.durability_warning();
         let (generation, mut warnings) = engine.replace_config(config);
-        if let Some(warning) = outcome.durability_warning() {
+        engine.set_last_error(durability_warning.clone());
+        if let Some(warning) = durability_warning {
             warnings.push(warning);
         }
         Ok(json!({"reloaded": true, "generation": generation, "warnings": warnings}))
@@ -461,8 +508,10 @@ mod runtime_sse_contract;
 /// SSE 事件流: runtime-change / notify / config-reloaded / stats-reset / config-migrated。
 async fn events(
     State(engine): State<Engine>,
+    graceful: Option<axum::Extension<sumpter_admin::server::GracefulShutdown>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = engine.subscribe();
+    let shutdown = graceful.map(|axum::Extension(g)| g.0);
     let initial_migration_notice = engine.migration_notice();
     let mut live_tick = tokio::time::interval(std::time::Duration::from_millis(400));
     live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -470,7 +519,11 @@ async fn events(
         (initial_migration_notice, rx, live_tick, false),
         move |(mut initial_migration_notice, mut rx, mut live_tick, mut had_active_streams)| {
             let engine = engine.clone();
+            let shutdown = shutdown.clone();
             async move {
+                if shutdown.as_ref().is_some_and(|token| token.is_cancelled()) {
+                    return None;
+                }
                 if let Some(notice) = initial_migration_notice.take() {
                     let event = SseEvent::default()
                         .event("config-migrated")
@@ -483,6 +536,13 @@ async fn events(
                 loop {
                     tokio::select! {
                         biased;
+                        _ = async {
+                            if let Some(token) = &shutdown {
+                                token.cancelled().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => return None,
                         result = rx.recv() => match result {
                             Ok(notice) => {
                                 let (name, data) = match notice {

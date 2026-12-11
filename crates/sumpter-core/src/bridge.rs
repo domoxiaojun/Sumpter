@@ -1333,7 +1333,7 @@ fn anthropic_usage_json(
 ) -> Value {
     if let Some(cached) = cache_read_input_tokens {
         json!({
-            "input_tokens": input_tokens.saturating_sub(cached),
+            "input_tokens": input_tokens.saturating_sub(cached).max(0),
             "output_tokens": output_tokens,
             "cache_read_input_tokens": cached,
         })
@@ -1368,14 +1368,6 @@ pub(crate) fn message_stop_events_with_cache(
             data: json!({"type": "message_stop"}),
         },
     ]
-}
-
-pub(crate) fn message_stop_events(
-    stop_reason: &str,
-    input_tokens: i64,
-    output_tokens: i64,
-) -> Vec<SseEvent> {
-    message_stop_events_with_cache(stop_reason, input_tokens, output_tokens, None)
 }
 
 /// Anthropic error event used when a translated upstream response has an
@@ -1947,14 +1939,12 @@ impl OpenAiStreamBridge {
         if payload == "[DONE]" {
             return self.complete();
         }
-        if let Ok(error) = serde_json::from_str::<Value>(&payload)
-            && error.get("error").is_some_and(|value| !value.is_null())
-        {
-            return self.fail("upstream emitted chat stream error");
-        }
         let Ok(chunk) = serde_json::from_str::<Value>(&payload) else {
             return self.fail("upstream emitted malformed chat JSON");
         };
+        if chunk.get("error").is_some_and(|value| !value.is_null()) {
+            return self.fail("upstream emitted chat stream error");
+        }
         let mut events = Vec::new();
         if !self.started {
             if let Some(model) = chunk.get("model").and_then(Value::as_str) {
@@ -2735,32 +2725,35 @@ impl ResponsesStreamBridge {
                         == Some("response.output_item.added")
                     {
                         self.saw_current_message_text_delta = false;
-                    } else if !self.saw_current_message_text_delta
-                        && let Some(parts) = item.get("content").and_then(Value::as_array)
-                    {
-                        let fallback_text: String = parts
-                            .iter()
-                            .filter(|part| {
-                                matches!(
-                                    part.get("type").and_then(Value::as_str),
-                                    Some("output_text" | "text")
-                                )
-                            })
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .collect();
-                        if !fallback_text.is_empty() {
-                            self.ensure_message_started(&mut events);
-                            self.text.push_str(&fallback_text);
-                            if self
-                                .tool_calls
+                    } else {
+                        if !self.saw_current_message_text_delta
+                            && let Some(parts) = item.get("content").and_then(Value::as_array)
+                        {
+                            let fallback_text: String = parts
                                 .iter()
-                                .all(|call| call.block_index.is_none())
-                            {
-                                let index = self.open_text_block(&mut events);
-                                self.streamed_len = self.text.len();
-                                events.push(text_delta_event(&fallback_text, index));
+                                .filter(|part| {
+                                    matches!(
+                                        part.get("type").and_then(Value::as_str),
+                                        Some("output_text" | "text")
+                                    )
+                                })
+                                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                                .collect();
+                            if !fallback_text.is_empty() {
+                                self.ensure_message_started(&mut events);
+                                self.text.push_str(&fallback_text);
+                                if self
+                                    .tool_calls
+                                    .iter()
+                                    .all(|call| call.block_index.is_none())
+                                {
+                                    let index = self.open_text_block(&mut events);
+                                    self.streamed_len = self.text.len();
+                                    events.push(text_delta_event(&fallback_text, index));
+                                }
                             }
                         }
+                        self.saw_current_message_text_delta = false;
                     }
                 } else if self.websearch
                     && item_type == "web_search_call"

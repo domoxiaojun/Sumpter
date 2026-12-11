@@ -251,6 +251,16 @@ impl CancelSlot {
     fn was_triggered(&self) -> bool {
         self.triggered.load(Ordering::Acquire)
     }
+
+    fn was_cancelled(&self) -> bool {
+        self.triggered.load(Ordering::Acquire)
+            || self
+                .receiver
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|rx| *rx.borrow())
+    }
 }
 
 struct IdleReadConn {
@@ -633,9 +643,11 @@ impl Drop for Connection {
             match session {
                 Session::Connection(db) => {
                     if let (Some(slot), Some(meta)) = (cancel_slot, pool_meta) {
-                        let triggered = slot.was_triggered();
+                        // Never recycle a pooled read connection if cancellation was signalled
+                        // (even when Tokio aborted the task before SQLite's progress handler ran).
+                        let dirty = slot.was_cancelled();
                         slot.clear();
-                        if !triggered {
+                        if !dirty {
                             return_pooled_read_conn(
                                 meta.key,
                                 meta.identity,

@@ -584,7 +584,7 @@ fn redact_text_inner(text: &str, cancel: Option<&CancellationToken>) -> io::Resu
         }
     }
     output.push_str(&text[copied..]);
-    Ok(output)
+    Ok(sumpter_core::config::redact_url_userinfo_in_text(&output))
 }
 
 pub fn redact_json_value(value: &mut Value) {

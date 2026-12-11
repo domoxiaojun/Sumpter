@@ -553,7 +553,8 @@ pub fn check_responses_to_anthropic(body: &Value) -> Result<(), TranslationError
                         // 必须拒绝而不是静默丢弃。
                         if !replayable {
                             let summary_empty = item.get("summary").is_none_or(|summary| {
-                                summary.as_array().is_some_and(|items| items.is_empty())
+                                summary.is_null()
+                                    || summary.as_array().is_some_and(|items| items.is_empty())
                             });
                             let encrypted_empty =
                                 item.get("encrypted_content").is_none_or(Value::is_null);
@@ -1340,11 +1341,15 @@ fn anthropic_tool(function: &Value) -> Option<Value> {
     if let Some(description) = function.get("description").and_then(Value::as_str) {
         tool.insert("description".into(), json!(description));
     }
-    let schema = function
+    let raw_schema = function
         .get("parameters")
         .filter(|p| p.is_object())
         .cloned()
         .unwrap_or_else(|| json!({"type": "object"}));
+    let schema = crate::schema_normalize::normalize_schema(
+        &raw_schema,
+        crate::schema_normalize::SchemaTarget::Standard,
+    );
     tool.insert("input_schema".into(), schema);
     if let Some(strict) = function.get("strict").and_then(Value::as_bool) {
         tool.insert("strict".into(), Value::Bool(strict));
@@ -1401,6 +1406,26 @@ fn tool_choice_with_parallel(
 // ---------------------------------------------------------------------------
 // 响应侧:Anthropic SSE → 客户端方言
 // ---------------------------------------------------------------------------
+
+fn extract_cache_creation_tokens(usage: &Value) -> Option<i64> {
+    if let Some(tokens) = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_i64)
+        .filter(|&value| value >= 0)
+    {
+        return Some(tokens);
+    }
+    let nested = usage.get("cache_creation")?.as_object()?;
+    let mut sum: i64 = 0;
+    let mut saw_any = false;
+    for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+        if let Some(val) = nested.get(key).and_then(Value::as_i64).filter(|&v| v >= 0) {
+            sum = sum.saturating_add(val);
+            saw_any = true;
+        }
+    }
+    saw_any.then_some(sum)
+}
 
 /// 累积中的输出项(anthropic content_block index → 客户端输出项)。
 enum OutItem {
@@ -1561,11 +1586,7 @@ impl ChatClientBridge {
                     {
                         self.cache_read_input_tokens = Some(tokens);
                     }
-                    if let Some(tokens) = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_i64)
-                        .filter(|&value| value >= 0)
-                    {
+                    if let Some(tokens) = extract_cache_creation_tokens(usage) {
                         self.cache_creation_input_tokens = Some(tokens);
                     }
                 }
@@ -1618,8 +1639,16 @@ impl ChatClientBridge {
                         self.items.push((
                             index,
                             OutItem::Thinking {
-                                text: String::new(),
-                                signature: String::new(),
+                                text: block
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                signature: block
+                                    .get("signature")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
                             },
                         ));
                     }
@@ -1748,11 +1777,7 @@ impl ChatClientBridge {
                     {
                         self.cache_read_input_tokens = Some(tokens);
                     }
-                    if let Some(tokens) = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_i64)
-                        .filter(|&value| value >= 0)
-                    {
+                    if let Some(tokens) = extract_cache_creation_tokens(usage) {
                         self.cache_creation_input_tokens = Some(tokens);
                     }
                 }
@@ -2086,11 +2111,7 @@ impl ResponsesClientBridge {
                     {
                         self.cache_read_input_tokens = Some(tokens);
                     }
-                    if let Some(tokens) = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_i64)
-                        .filter(|&value| value >= 0)
-                    {
+                    if let Some(tokens) = extract_cache_creation_tokens(usage) {
                         self.cache_creation_input_tokens = Some(tokens);
                     }
                 }
@@ -2131,8 +2152,16 @@ impl ResponsesClientBridge {
                     "thinking" => (
                         format!("rs_{}_{output_index}", self.id),
                         OutItem::Thinking {
-                            text: String::new(),
-                            signature: String::new(),
+                            text: block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            signature: block
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
                         },
                     ),
                     "redacted_thinking" => (
@@ -2291,10 +2320,19 @@ impl ResponsesClientBridge {
                         }
                         OutItem::Thinking { .. } | OutItem::RedactedThinking { .. } => {}
                     }
+                    let phase = matches!(item, OutItem::Text { .. })
+                        .then(|| {
+                            if self.stop_reason == "tool_use" {
+                                Some("commentary")
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten();
                     out.extend(responses_frame(&json!({
                         "type": "response.output_item.done",
                         "output_index": output_index,
-                        "item": Self::item_json(item_id, item, true, None),
+                        "item": Self::item_json(item_id, item, true, phase),
                     })));
                 }
             }
@@ -2323,11 +2361,7 @@ impl ResponsesClientBridge {
                     {
                         self.cache_read_input_tokens = Some(tokens);
                     }
-                    if let Some(tokens) = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_i64)
-                        .filter(|&value| value >= 0)
-                    {
+                    if let Some(tokens) = extract_cache_creation_tokens(usage) {
                         self.cache_creation_input_tokens = Some(tokens);
                     }
                 }
@@ -2362,16 +2396,20 @@ impl ResponsesClientBridge {
             .iter()
             .enumerate()
             .map(|(idx, (_, item_id, item))| {
-                let phase = matches!(item, OutItem::Text { .. }).then(|| {
-                    let has_following_tool = self.items[idx + 1..]
-                        .iter()
-                        .any(|(_, _, next)| matches!(next, OutItem::Tool { .. }));
-                    if self.stop_reason == "tool_use" || has_following_tool {
-                        "commentary"
-                    } else {
-                        "final_answer"
-                    }
-                });
+                let phase = matches!(item, OutItem::Text { .. })
+                    .then(|| {
+                        let has_following_tool = self.items[idx + 1..]
+                            .iter()
+                            .any(|(_, _, next)| matches!(next, OutItem::Tool { .. }));
+                        if self.stop_reason == "tool_use" || has_following_tool {
+                            Some("commentary")
+                        } else if self.stop_reason == "max_tokens" {
+                            None
+                        } else {
+                            Some("final_answer")
+                        }
+                    })
+                    .flatten();
                 Self::item_json(item_id, item, true, phase)
             })
             .collect();

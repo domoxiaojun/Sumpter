@@ -62,6 +62,11 @@ pub fn track_websocket_shutdown(
     (guard, token)
 }
 
+/// 插入到请求 extensions 中的优雅停机令牌；SSE 等长连接在 `shutdown_graceful`
+/// 触发 `accept_shutdown` 时应立即收敛退出，避免每次停机硬等满排空超时。
+#[derive(Clone)]
+pub struct GracefulShutdown(pub CancellationToken);
+
 /// 同时控制 accept loop 与已接入请求/响应体的服务句柄。
 pub struct ServerHandle {
     accept_shutdown: CancellationToken,
@@ -221,8 +226,14 @@ pub fn serve_bound_proxy(app: Router, listeners: inbound_tls::BoundProxyListener
         drained: Arc::new(tokio::sync::Notify::new()),
     };
     let request_shutdown = websockets.clone();
+    let request_accept_shutdown = GracefulShutdown(accept_shutdown.clone());
     let app = app.layer(middleware::from_fn(move |request, next| {
-        shutdown_aware(request_shutdown.clone(), request, next)
+        shutdown_aware(
+            request_shutdown.clone(),
+            request_accept_shutdown.clone(),
+            request,
+            next,
+        )
     }));
     let serve_shutdown = accept_shutdown.clone();
     let task = tokio::spawn(async move {
@@ -238,11 +249,13 @@ pub fn serve_bound_proxy(app: Router, listeners: inbound_tls::BoundProxyListener
 
 async fn shutdown_aware(
     lifecycle: WebSocketShutdown,
+    graceful_shutdown: GracefulShutdown,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let force_shutdown = lifecycle.cancellation.clone();
     request.extensions_mut().insert(lifecycle);
+    request.extensions_mut().insert(graceful_shutdown);
     let body_shutdown = force_shutdown.clone();
     let response = tokio::select! {
         _ = force_shutdown.cancelled() => {

@@ -91,7 +91,7 @@ impl ResponsesRetryProbe {
             match value.get("type").and_then(Value::as_str) {
                 Some("response.created" | "response.in_progress") if !has_output => continue,
                 Some("response.failed" | "error") => {}
-                Some("response.completed")
+                Some("response.completed" | "response.done")
                     if value.pointer("/response/status").and_then(Value::as_str)
                         == Some("failed") => {}
                 _ => {
@@ -101,7 +101,8 @@ impl ResponsesRetryProbe {
             }
             let error = value
                 .pointer("/response/error")
-                .or_else(|| value.get("error"))
+                .filter(|v| !v.is_null())
+                .or_else(|| value.get("error").filter(|v| !v.is_null()))
                 .unwrap_or(&value);
             let code = error
                 .get("code")
@@ -369,7 +370,10 @@ impl SseTerminalTracker {
         if self.dialect == SseDialect::OpenAiResponses {
             let response = if unary {
                 Some(value)
-            } else if value.get("type").and_then(Value::as_str) == Some("response.completed") {
+            } else if matches!(
+                value.get("type").and_then(Value::as_str),
+                Some("response.completed" | "response.done")
+            ) {
                 value.get("response")
             } else {
                 None
@@ -1047,7 +1051,9 @@ fn observe_response_summary_value(
             .and_then(Value::as_str),
         SseDialect::OpenAiResponses => value
             .pointer("/response/incomplete_details/reason")
+            .or_else(|| value.pointer("/response/incompleteDetails/reason"))
             .or_else(|| value.pointer("/incomplete_details/reason"))
+            .or_else(|| value.pointer("/incompleteDetails/reason"))
             .and_then(Value::as_str),
         SseDialect::Gemini => value
             .pointer("/candidates/0/finishReason")
@@ -1115,7 +1121,7 @@ fn observe_cache_read(
         SseDialect::OpenAiResponses => {
             matches!(
                 event_type,
-                "response.completed" | "response.failed" | "response.incomplete"
+                "response.completed" | "response.done" | "response.failed" | "response.incomplete"
             ) || (unary
                 && matches!(
                     response.get("status").and_then(Value::as_str),

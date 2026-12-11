@@ -960,7 +960,16 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
         "trailer",
         "upgrade",
         "proxy-connection",
-        "proxy-authorization"
+        "proxy-authorization",
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "content-type",
+        "accept-encoding",
+        "expect",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto"
     ]
 
     public static func isForbiddenCustomHeader(_ name: String) -> Bool {
@@ -1000,10 +1009,16 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
             return "出站代理协议仅支持 http、https、socks5 或 socks5h"
         }
         let afterScheme = value[schemeRange.upperBound...]
-        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        if afterScheme.contains("?") || afterScheme.contains("#") {
+            return "出站代理 URL 不允许包含查询参数或片段"
+        }
+        let authorityEnd = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
         let authority = afterScheme[..<authorityEnd]
         guard !authority.isEmpty else {
             return "出站代理 URL 必须包含有效主机名"
+        }
+        if authority.filter({ $0 == "@" }).count > 1 {
+            return "出站代理 URL 凭据部分包含未转义的 @（请使用 %40 编码）"
         }
         let hostPort: Substring
         if let atIndex = authority.lastIndex(of: "@") {
@@ -1098,8 +1113,8 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
             guard value.utf8.count <= 8192 else {
                 throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头 \(key) 的值长度不能超过 8192 字节")
             }
-            guard !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
-                throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头 \(key) 的值不能包含控制字符")
+            guard value.utf8.allSatisfy({ $0 == 0x09 || ($0 >= 0x20 && $0 <= 0x7e) }) else {
+                throw EndpointNetworkValidationError.invalidCustomHeaders("自定义请求头 \(key) 的值不能包含控制字符或非 ASCII 字符")
             }
             cleaned[key] = value
         }

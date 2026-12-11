@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -57,12 +57,6 @@ pub(super) const MAX_RESOURCE_BINDING_ID_BYTES: usize = 128;
 pub(super) const MAX_RESOURCE_BINDING_TEXT_BYTES: usize = 256;
 pub(super) const MAX_COMPACTION_SEALS: usize = 1024;
 pub(super) const COMPACTION_SEAL_TTL_SECS: f64 = 24.0 * 3600.0;
-
-fn persistence_flush_slot() -> Arc<tokio::sync::Semaphore> {
-    static SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    SLOT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
-        .clone()
-}
 
 #[derive(Clone)]
 pub(super) struct RealtimeClientSecretEntry {
@@ -178,7 +172,12 @@ impl Engine {
     /// mutations still call the synchronous method and wait for durability.
     pub(super) fn schedule_session_affinity_flush(&self) {
         if tokio::runtime::Handle::try_current().is_ok() {
-            let Ok(permit) = persistence_flush_slot().try_acquire_owned() else {
+            let Ok(permit) = self
+                .inner
+                .session_affinity_flush_sem
+                .clone()
+                .try_acquire_owned()
+            else {
                 return;
             };
             let engine = self.clone();
@@ -193,7 +192,12 @@ impl Engine {
 
     pub(super) fn schedule_resource_bindings_flush(&self) {
         if tokio::runtime::Handle::try_current().is_ok() {
-            let Ok(permit) = persistence_flush_slot().try_acquire_owned() else {
+            let Ok(permit) = self
+                .inner
+                .resource_bindings_flush_sem
+                .clone()
+                .try_acquire_owned()
+            else {
                 return;
             };
             let engine = self.clone();
@@ -604,11 +608,21 @@ impl Engine {
         {
             return;
         }
-        if let Err(error) = self.flush_session_affinity() {
-            self.inner
+        loop {
+            if let Err(error) = self.flush_session_affinity() {
+                self.inner
+                    .session_affinity_dirty
+                    .store(true, Ordering::Release);
+                tracing::warn!("session_affinity.json 落盘失败: {error}");
+                return;
+            }
+            if !self
+                .inner
                 .session_affinity_dirty
-                .store(true, Ordering::Release);
-            tracing::warn!("session_affinity.json 落盘失败: {error}");
+                .swap(false, Ordering::AcqRel)
+            {
+                return;
+            }
         }
     }
 
@@ -721,6 +735,19 @@ impl Engine {
                     ResourceBinding {
                         endpoint_id: entry.endpoint_id.clone(),
                         model: entry.model.clone(),
+                        expires_at: entry.expires_at,
+                    },
+                );
+            }
+        }
+        {
+            let seals = self.inner.compaction_seals.lock().unwrap();
+            for (digest, entry) in seals.iter().filter(|(_, entry)| entry.expires_at > now) {
+                bindings.insert(
+                    format!("compaction:{digest}"),
+                    ResourceBinding {
+                        endpoint_id: entry.endpoint_id.clone(),
+                        model: String::new(),
                         expires_at: entry.expires_at,
                     },
                 );
@@ -1010,6 +1037,11 @@ impl Engine {
                 expires_at: now + COMPACTION_SEAL_TTL_SECS,
             },
         );
+        drop(seals);
+        self.inner
+            .resource_bindings_dirty
+            .store(true, Ordering::Release);
+        self.schedule_resource_bindings_flush();
     }
 
     pub(super) fn compaction_seal_endpoint(&self, encrypted: &str) -> Option<String> {
@@ -1051,23 +1083,47 @@ impl Engine {
         }
         let mut collected = Vec::new();
         if observe_sse {
+            let mut data_lines: Vec<&str> = Vec::new();
+            let flush_event = |lines: &mut Vec<&str>, collected: &mut Vec<String>| {
+                if lines.is_empty() {
+                    return;
+                }
+                let payload = lines.join("\n");
+                lines.clear();
+                let trimmed = payload.trim();
+                if trimmed.is_empty()
+                    || trimmed == "[DONE]"
+                    || !trimmed.contains("compaction")
+                    || !trimmed.contains("encrypted_content")
+                {
+                    return;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                    collect_compaction_seals_in_value(&value, collected);
+                }
+            };
             for raw_line in body.split(|&byte| byte == b'\n') {
                 let Ok(line) = std::str::from_utf8(raw_line) else {
                     continue;
                 };
-                let trimmed = line.trim();
-                let payload = trimmed.strip_prefix("data:").map_or(trimmed, str::trim);
-                if payload.is_empty()
-                    || payload == "[DONE]"
-                    || !payload.contains("compaction")
-                    || !payload.contains("encrypted_content")
-                {
+                let trimmed = line.trim_end_matches('\r');
+                if trimmed.is_empty() {
+                    flush_event(&mut data_lines, &mut collected);
                     continue;
                 }
-                if let Ok(value) = serde_json::from_str::<Value>(payload) {
-                    collect_compaction_seals_in_value(&value, &mut collected);
+                if let Some(rest) = trimmed.strip_prefix("data:") {
+                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+                } else if trimmed.trim_start().starts_with('{') {
+                    flush_event(&mut data_lines, &mut collected);
+                    if trimmed.contains("compaction")
+                        && trimmed.contains("encrypted_content")
+                        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+                    {
+                        collect_compaction_seals_in_value(&value, &mut collected);
+                    }
                 }
             }
+            flush_event(&mut data_lines, &mut collected);
         } else if let Ok(value) = serde_json::from_slice::<Value>(body) {
             collect_compaction_seals_in_value(&value, &mut collected);
         }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_LIMITS, pruneEndpointPolicy, pruneRequestPolicy, requestPolicy, traceReasons, validateRequestPolicy } from '../src/utils/requestPolicy.js';
+import { isForbiddenCustomHeader, isValidProxyURL, maskProxyURL, normalizeCustomHeaders } from '../src/services/api.js';
 import { mergeRuntimeEvent } from '../src/utils/runtimeEvents.js';
 import { failureKindLabel, formatRetryMaxRounds } from '../src/utils/helpers.js';
 
@@ -94,4 +95,44 @@ test('故障重试最大轮数 0 显示为不限，正数显示轮数', () => {
   assert.equal(formatRetryMaxRounds(0), '不限');
   assert.equal(formatRetryMaxRounds(undefined), '不限');
   assert.equal(formatRetryMaxRounds(3), '3 轮');
+});
+
+test('请求策略剪枝保留阶段 3B 入口 quota 与顶层治理字段', () => {
+  const pruned = pruneRequestPolicy(requestPolicy({
+    maxClientRetryAfterSeconds: 30,
+    uploadStallTimeoutSeconds: 20,
+    toolLoop: { maxConsecutiveIdenticalCalls: 3, maxConsecutiveSameTool: 6 },
+    inboundTokens: { tok1: { allowedModels: ['claude-*'], requestsPerMinute: 10, requestsPerDay: 100, tokensPerDay: 50000 } },
+    otlp: { enabled: true, endpoint: 'https://collector.invalid/v1/traces', headers: { Authorization: '__SUMPTER_REDACTED__' } },
+    endpoints: {
+      quotaOnly: {
+        limits: { ...DEFAULT_LIMITS },
+        quota: { allowedModels: ['gpt-5'], requestsPerMinute: 20, requestsPerDay: 200, tokensPerDay: 100000 },
+        models: {},
+      },
+    },
+  }));
+  assert.equal(pruned.maxClientRetryAfterSeconds, 30);
+  assert.equal(pruned.uploadStallTimeoutSeconds, 20);
+  assert.equal(pruned.toolLoop.maxConsecutiveIdenticalCalls, 3);
+  assert.deepEqual(pruned.inboundTokens.tok1.allowedModels, ['claude-*']);
+  assert.equal(pruned.otlp.enabled, true);
+  assert.deepEqual(pruned.endpoints.quotaOnly.quota, {
+    allowedModels: ['gpt-5'],
+    requestsPerMinute: 20,
+    requestsPerDay: 200,
+    tokensPerDay: 100000,
+  });
+});
+
+test('代理脱敏处理密码中含 @ 且自定义头禁止覆写鉴权/非 ASCII 值', () => {
+  assert.equal(maskProxyURL('http://user:p@ss@proxy.invalid:8080'), 'http://***@proxy.invalid:8080');
+  assert.equal(isValidProxyURL('http://user:p@ss@proxy.invalid:8080'), false);
+  assert.equal(isValidProxyURL('http://user:p%40ss@proxy.invalid:8080'), true);
+  assert.equal(isValidProxyURL('http://proxy.invalid:8080?x=1'), false);
+  assert.equal(isForbiddenCustomHeader('Authorization'), true);
+  assert.equal(isForbiddenCustomHeader('x-api-key'), true);
+  assert.equal(isForbiddenCustomHeader('Content-Type'), true);
+  assert.throws(() => normalizeCustomHeaders({ 'X-Team': '中文' }));
+  assert.deepEqual(normalizeCustomHeaders({ 'X-Team': '__SUMPTER_REDACTED__' }), { 'X-Team': '__SUMPTER_REDACTED__' });
 });

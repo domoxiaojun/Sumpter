@@ -496,6 +496,10 @@ impl AdminState {
         let config = raw_config.clone().normalized();
         validate_config(&config)?;
         if config != raw_config {
+            self.inner
+                .engine
+                .shared()
+                .note_config_written_config(&config);
             let _ = self
                 .inner
                 .config_dir
@@ -541,17 +545,30 @@ impl AdminState {
         config = config.normalized();
         validate_config(&config).map_err(ApiFailure::bad_config)?;
 
-        let write_outcome = self
-            .inner
-            .config_dir
-            .save_config(&config)
-            .map_err(|error| ApiFailure::internal("config_write_failed", error.to_string()))?;
+        self.inner
+            .engine
+            .shared()
+            .note_config_written_config(&config);
+        let write_outcome = match self.inner.config_dir.save_config(&config) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.inner.engine.shared().clear_suppressed_config_hash();
+                return Err(ApiFailure::internal(
+                    "config_write_failed",
+                    error.to_string(),
+                ));
+            }
+        };
         let durability_warning = write_outcome.durability_warning();
 
         let apply_result = self.inner.proxy.apply_config(config).await;
         let (generation, mut warnings, proxy) = match apply_result {
             Ok(result) => result,
             Err(error) => {
+                self.inner
+                    .engine
+                    .shared()
+                    .note_config_written_config(&old_config);
                 let rollback = self.inner.config_dir.save_config(&old_config);
                 let message = match rollback {
                     Ok(outcome) => match outcome.durability_warning() {
@@ -702,6 +719,7 @@ mod runtime_sse_contract;
 pub(crate) async fn events(
     State(state): State<AdminState>,
     axum::Extension(session): axum::Extension<crate::admin_auth::AuthenticatedSession>,
+    graceful: Option<axum::Extension<sumpter_admin::server::GracefulShutdown>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
     struct Receivers {
         engine: tokio::sync::broadcast::Receiver<EngineNotice>,
@@ -709,6 +727,7 @@ pub(crate) async fn events(
         live_tick: tokio::time::Interval,
         had_active_streams: bool,
     }
+    let shutdown = graceful.map(|axum::Extension(g)| g.0);
     let mut live_tick = tokio::time::interval(std::time::Duration::from_millis(400));
     live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let receiver = Receivers {
@@ -721,13 +740,23 @@ pub(crate) async fn events(
     let stream = futures_util::stream::unfold(receiver, move |mut receivers| {
         let inner = inner.clone();
         let session = session.clone();
+        let shutdown = shutdown.clone();
         async move {
             loop {
-                if !session.is_active() {
+                if !session.is_active()
+                    || shutdown.as_ref().is_some_and(|token| token.is_cancelled())
+                {
                     return None;
                 }
                 tokio::select! {
                     biased;
+                    _ = async {
+                        if let Some(token) = &shutdown {
+                            token.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => return None,
                     _ = session.revoked.cancelled() => return None,
                     _ = tokio::time::sleep_until(session.deadline) => { session.revoked.cancel(); return None; },
                     result = receivers.engine.recv() => match result {
@@ -901,7 +930,7 @@ mod tests {
                 .unwrap();
             let state = security_test_state(auth.clone());
             let engine = state.inner.engine.clone();
-            let response = events(State(state), axum::Extension(grant.session.clone()))
+            let response = events(State(state), axum::Extension(grant.session.clone()), None)
                 .await
                 .into_response();
             let mut stream = response.into_body().into_data_stream();

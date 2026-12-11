@@ -117,6 +117,11 @@ impl FailureInfo {
                 ),
                 response_timeout.map(timeout_ms),
             ),
+            TransportError::UploadStall => (
+                RuntimeFailureKind::ConnectionFailed,
+                Some("upstream request body upload stalled before receiving a response".into()),
+                None,
+            ),
             TransportError::ConnectionFailed(detail) => (
                 RuntimeFailureKind::ConnectionFailed,
                 Some(detail.clone()),

@@ -350,77 +350,43 @@ impl Engine {
                 &[("error", "invalid_request"), ("message", message)],
             );
         }
-        if !media_passthrough
-            && let Some(detected) = sumpter_core::tool_loop::detect_tool_loop(
+        if !media_passthrough && !config.request_policy.tool_loop.is_default() {
+            let fallback_raw = if request.messages.is_empty() && translation_body.is_none() {
+                serde_json::from_slice::<Value>(&inbound_body).ok()
+            } else {
+                None
+            };
+            let raw_ref = translation_body.or(fallback_raw.as_ref());
+            if let Some(detected) = sumpter_core::tool_loop::detect_tool_loop_with_raw(
                 &request,
+                raw_ref,
                 &config.request_policy.tool_loop,
-            )
-        {
-            let message = format!(
-                "repeated tool invocation detected ({}, count={})",
-                detected.tool_name, detected.repeat_count
-            );
-            self.record_rejected_client_with_metadata(
-                422,
-                &message,
-                Some(request.model.clone()),
-                Some(purpose),
-                client_kind,
-                codex_metadata.clone(),
-                ClientDeclaredMetadata::from_headers(&headers),
-                Some(source_format),
-            );
-            return super::http_response::json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &serde_json::json!({
-                    "error": "tool_loop_detected",
-                    "reason": detected.reason,
-                    "tool": detected.tool_name,
-                    "repeatCount": detected.repeat_count,
-                    "message": message,
-                }),
-            );
-        }
-        if let Some(token) =
-            current_request_context().and_then(|context| context.inbound_token.clone())
-            && let Some(limits) = config.request_policy.inbound_tokens.get(&token.id)
-            && let Err(rejection) = self.inner.quota.check_and_record_request(
-                &format!("token:{}", token.id),
-                &request.model,
-                limits,
-            )
-        {
-            let status = rejection.status_code();
-            let message = rejection.message();
-            self.record_rejected_client_with_metadata(
-                status.as_u16().into(),
-                message,
-                Some(request.model.clone()),
-                Some(purpose),
-                client_kind,
-                codex_metadata.clone(),
-                ClientDeclaredMetadata::from_headers(&headers),
-                Some(source_format),
-            );
-            let mut response = super::http_response::json_response(
-                status,
-                &serde_json::json!({
-                    "error": rejection.error_code(),
-                    "message": message,
-                }),
-            );
-            if let Some(retry_after) = rejection.retry_after_secs() {
-                let cap = config
-                    .request_policy
-                    .effective_client_retry_after_cap(MAX_RETRY_AFTER_SECS)
-                    .ceil()
-                    .max(1.0) as u64;
-                let capped = retry_after.min(cap);
-                if let Ok(value) = axum::http::HeaderValue::from_str(&capped.to_string()) {
-                    response.headers_mut().insert("retry-after", value);
-                }
+            ) {
+                let message = format!(
+                    "repeated tool invocation detected ({}, count={})",
+                    detected.tool_name, detected.repeat_count
+                );
+                self.record_rejected_client_with_metadata(
+                    422,
+                    &message,
+                    Some(request.model.clone()),
+                    Some(purpose),
+                    client_kind,
+                    codex_metadata.clone(),
+                    ClientDeclaredMetadata::from_headers(&headers),
+                    Some(source_format),
+                );
+                return super::http_response::json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &serde_json::json!({
+                        "error": "tool_loop_detected",
+                        "reason": detected.reason,
+                        "tool": detected.tool_name,
+                        "repeatCount": detected.repeat_count,
+                        "message": message,
+                    }),
+                );
             }
-            return response;
         }
         // dialect 入站(OpenAI chat/Responses)有两种归宿:落到同协议上游可以按字节
         // 透传,落到 Anthropic 上游必须走翻译面。所以不能一看到 passthrough body 就
@@ -960,6 +926,60 @@ impl Engine {
         // passthrough_intent:排在 plan 之后时,route_mode 已经被 plan_for_passthrough
         // 压成 Native,条件永不成立。
 
+        // 入站 Token 配额与模型白名单在路由定型后按 effective_model 校验（覆盖分流规则改写），
+        // 无具体模型的资源透传请求跳过白名单只校验 RPM/日配额。
+        if let Some(token) =
+            current_request_context().and_then(|context| context.inbound_token.clone())
+            && let Some(limits) = config.request_policy.inbound_tokens.get(&token.id)
+        {
+            let synthetic_resource = plan.effective_model.is_empty()
+                || plan.effective_model == sumpter_core::routing::RESOURCE_ROUTING_MODEL;
+            let effective_limits = if synthetic_resource && !limits.allowed_models.is_empty() {
+                let mut cloned = limits.clone();
+                cloned.allowed_models.clear();
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(limits)
+            };
+            if let Err(rejection) = self.inner.quota.check_and_record_request(
+                &format!("token:{}", token.id),
+                &plan.effective_model,
+                effective_limits.as_ref(),
+            ) {
+                let status = rejection.status_code();
+                let message = rejection.message();
+                self.record_rejected_client_with_metadata(
+                    status.as_u16().into(),
+                    message,
+                    Some(plan.effective_model.clone()),
+                    Some(purpose),
+                    client_kind,
+                    codex_metadata.clone(),
+                    ClientDeclaredMetadata::from_headers(&headers),
+                    Some(source_format),
+                );
+                let mut response = super::http_response::json_response(
+                    status,
+                    &serde_json::json!({
+                        "error": rejection.error_code(),
+                        "message": message,
+                    }),
+                );
+                if let Some(retry_after) = rejection.retry_after_secs() {
+                    let cap = config
+                        .request_policy
+                        .effective_client_retry_after_cap(MAX_RETRY_AFTER_SECS)
+                        .ceil()
+                        .max(1.0) as u64;
+                    let capped = retry_after.min(cap);
+                    if let Ok(value) = axum::http::HeaderValue::from_str(&capped.to_string()) {
+                        response.headers_mut().insert("retry-after", value);
+                    }
+                }
+                return response;
+            }
+        }
+
         let observed_session_id = observed_session.map(|(id, _)| id);
         let session_identity =
             sticky::resolve_session_identity(&request, observed_session_id.as_deref());
@@ -993,12 +1013,17 @@ impl Engine {
         } else {
             None
         };
+        let seal_matches_candidate = compaction_seal_endpoint
+            .as_deref()
+            .is_some_and(|id| plan.endpoints.iter().any(|e| e.endpoint_id == id));
         prioritize_compaction_seal_endpoint(
             &mut plan.endpoints,
             compaction_seal_endpoint.as_deref(),
         );
         let candidates = plan.endpoints.clone();
-        let mut initial_ordered = self.ordered_endpoint_candidates(&candidates, &session_key, true);
+        // When a compaction seal pins the first candidate, do not advance unrelated RR cursors.
+        let mut initial_ordered =
+            self.ordered_endpoint_candidates(&candidates, &session_key, !seal_matches_candidate);
         prioritize_compaction_seal_endpoint(
             &mut initial_ordered,
             compaction_seal_endpoint.as_deref(),
@@ -1803,14 +1828,16 @@ impl Engine {
                     );
                     continue;
                 }
-                if let Some(quota) = config
+                let endpoint_quota = config
                     .request_policy
                     .endpoints
                     .get(&endpoint.endpoint_id)
                     .map(|policy| &policy.quota)
-                    .filter(|quota| !quota.is_default())
-                    && let Err(rejection) = self.inner.quota.check_and_record_request(
-                        &format!("endpoint:{}", endpoint.endpoint_id),
+                    .filter(|quota| !quota.is_default());
+                // Check static model allowlist before queueing so disallowed models never consume
+                // admission slots or quota counters.
+                if let Some(quota) = endpoint_quota
+                    && let Err(rejection) = super::quota::QuotaLedger::check_model_allowed(
                         &endpoint.upstream_model,
                         quota,
                     )
@@ -1822,13 +1849,8 @@ impl Engine {
                         None,
                     );
                     let mut failure = FailureInfo::endpoints_exhausted();
-                    failure.kind = match rejection {
-                        super::quota::QuotaRejection::ModelNotAllowed => {
-                            sumpter_core::events::RuntimeFailureKind::ClientRequestRejected
-                        }
-                        _ => sumpter_core::events::RuntimeFailureKind::LocalAdmissionRejected,
-                    };
-                    failure.detail = Some(rejection.message().into());
+                    failure.kind = sumpter_core::events::RuntimeFailureKind::ClientRequestRejected;
+                    failure.detail = Some(rejection.error_code().into());
                     round_state.last_failure = Some(failure);
                     ineligible_endpoints.insert(endpoint.endpoint_id.clone());
                     continue;
@@ -1894,6 +1916,34 @@ impl Engine {
                         "no_response_retry_exhausted",
                         None,
                     );
+                    drop(permit);
+                    continue;
+                }
+                // Consume endpoint RPM/daily quota only after admission and no_response checks pass.
+                if let Some(quota) = endpoint_quota
+                    && let Err(rejection) = self.inner.quota.check_and_record_request(
+                        &format!("endpoint:{}", endpoint.endpoint_id),
+                        &endpoint.upstream_model,
+                        quota,
+                    )
+                {
+                    guard.trace(
+                        "skip",
+                        Some(&endpoint.endpoint_id),
+                        rejection.error_code(),
+                        None,
+                    );
+                    let mut failure = FailureInfo::endpoints_exhausted();
+                    failure.kind = match rejection {
+                        super::quota::QuotaRejection::ModelNotAllowed => {
+                            sumpter_core::events::RuntimeFailureKind::ClientRequestRejected
+                        }
+                        _ => sumpter_core::events::RuntimeFailureKind::LocalAdmissionRejected,
+                    };
+                    failure.detail = Some(rejection.error_code().into());
+                    failure.retry_after_seconds = rejection.retry_after_secs().map(|s| s as f64);
+                    round_state.last_failure = Some(failure);
+                    ineligible_endpoints.insert(endpoint.endpoint_id.clone());
                     drop(permit);
                     continue;
                 }
@@ -2468,15 +2518,41 @@ impl Engine {
                     .detail
                     .clone()
                     .unwrap_or_else(|| "queue_full".to_string());
+                let retry_after_secs = failure
+                    .retry_after_seconds
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| {
+                        let cap = config
+                            .request_policy
+                            .effective_client_retry_after_cap(MAX_RETRY_AFTER_SECS);
+                        s.min(cap).ceil().max(1.0) as u64
+                    })
+                    .unwrap_or(1);
                 guard.complete(429, Some(reason.clone()), failure);
                 let mut response = super::http_response::json_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     &serde_json::json!({"error":reason,"requestID":request_id,"scope":"local"}),
                 );
-                response
-                    .headers_mut()
-                    .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+                if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string())
+                {
+                    response.headers_mut().insert("retry-after", value);
+                }
                 return response;
+            }
+            if failure.kind == RuntimeFailureKind::ClientRequestRejected
+                && failure.detail.as_deref() == Some("model_not_allowed")
+            {
+                let message = "requested model is not permitted by policy allowlist";
+                guard.complete(403, Some(message.into()), failure);
+                return super::http_response::json_response(
+                    StatusCode::FORBIDDEN,
+                    &serde_json::json!({
+                        "error": "model_not_allowed",
+                        "message": message,
+                        "requestID": request_id,
+                        "scope": "local",
+                    }),
+                );
             }
             if total_attempts == 0
                 && let Some(field) = policy_rejection

@@ -436,7 +436,7 @@ pub async fn runtime_dimensions(engine: &Engine, mut query: RuntimePagedQuery) -
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_dimension_kind",
-            "kind 必须是 endpoint、model、clientKind、purpose、failureKind、failurePhase、protocol、streamTerminal、project 或 session",
+            "kind 必须是 endpoint、model、clientKind、requestKind、clientVariant、agentRole、agentName、parentThread、parentTurn、rootTurn、purpose、failureKind、failurePhase、protocol、streamTerminal、project 或 session",
         );
     };
     query.filters.kind = None;
@@ -1250,6 +1250,10 @@ pub fn sse_notice_payload(engine: &Engine, notice: EngineNotice) -> Option<(&'st
         } => Some((
             "proxy-state",
             json!({"running": running, "host": host, "port": port}),
+        )),
+        EngineNotice::PlatformNotice(sumpter_engine::PlatformNotice::Migration(notice)) => Some((
+            "config-migrated",
+            serde_json::to_value(notice).unwrap_or(Value::Null),
         )),
         EngineNotice::PlatformNotice(_) => None,
         EngineNotice::ModelCatalogUpdated {

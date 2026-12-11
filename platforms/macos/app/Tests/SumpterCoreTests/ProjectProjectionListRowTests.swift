@@ -195,4 +195,57 @@ import Testing
         #expect(cleaned.endpoints["ep-keep"]?.protocolModels["openai"]?["claude"] == nil)
         #expect(cleaned.endpoints["ep-keep"]?.protocolModels["openai"]?["gpt-5"]?.strictTools == false)
     }
+
+    @Test func requestPolicyRoundTripPreservesStage3BFieldsAndQuotaOnlyEndpoints() throws {
+        let raw = """
+        {
+          "maxClientRetryAfterSeconds": 45,
+          "uploadStallTimeoutSeconds": 25,
+          "toolLoop": { "maxConsecutiveIdenticalCalls": 3, "maxConsecutiveSameTool": 8 },
+          "inboundTokens": {
+            "tok-a": { "allowedModels": ["claude-*"], "requestsPerMinute": 12, "requestsPerDay": 300, "tokensPerDay": 500000 }
+          },
+          "otlp": {
+            "enabled": true,
+            "endpoint": "https://collector.invalid/v1/traces",
+            "headers": { "Authorization": "Bearer test" },
+            "serviceName": "sumpter-mac",
+            "flushIntervalSeconds": 10,
+            "maxBatchSize": 32,
+            "queueCapacity": 128
+          },
+          "endpoints": {
+            "ep-quota": {
+              "limits": { "maxConcurrent": 0, "maxQueued": 128, "queueTimeoutSeconds": 30, "requestsPerMinute": 0 },
+              "quota": { "allowedModels": ["gpt-5"], "requestsPerMinute": 20, "requestsPerDay": 200, "tokensPerDay": 100000 }
+            }
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(RequestPolicy.self, from: Data(raw.utf8))
+        let pruned = decoded.pruned()
+        let encoded = try JSONEncoder().encode(pruned)
+        let roundTrip = try JSONDecoder().decode(RequestPolicy.self, from: encoded)
+
+        #expect(roundTrip.maxClientRetryAfterSeconds == 45)
+        #expect(roundTrip.uploadStallTimeoutSeconds == 25)
+        #expect(roundTrip.toolLoop.maxConsecutiveIdenticalCalls == 3)
+        #expect(roundTrip.toolLoop.maxConsecutiveSameTool == 8)
+        #expect(roundTrip.inboundTokens["tok-a"]?.allowedModels == ["claude-*"])
+        #expect(roundTrip.inboundTokens["tok-a"]?.tokensPerDay == 500000)
+        #expect(roundTrip.otlp.enabled == true)
+        #expect(roundTrip.otlp.endpoint == "https://collector.invalid/v1/traces")
+        #expect(roundTrip.otlp.headers["Authorization"] == "Bearer test")
+        #expect(roundTrip.endpoints["ep-quota"]?.quota.allowedModels == ["gpt-5"])
+        #expect(roundTrip.endpoints["ep-quota"]?.quota.tokensPerDay == 100000)
+
+        #expect(Endpoint.isForbiddenCustomHeader("Authorization"))
+        #expect(Endpoint.isForbiddenCustomHeader("x-api-key"))
+        #expect(Endpoint.isForbiddenCustomHeader("Content-Type"))
+        #expect(Endpoint.proxyURLValidationError("http://user:p@ss@proxy.invalid:8080") != nil)
+        #expect(Endpoint.proxyURLValidationError("http://proxy.invalid:8080?x=1") != nil)
+        #expect(throws: Error.self) {
+            _ = try Endpoint.validatedCustomHeaders(["X-Team": "中文"])
+        }
+    }
 }

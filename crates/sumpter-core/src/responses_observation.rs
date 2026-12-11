@@ -149,8 +149,9 @@ impl ResponsesRequestObserver {
         }
         let id = value
             .pointer("/response/id")
-            .or_else(|| value.get("response_id"))
-            .or_else(|| value.get("id"))
+            .filter(|v| !v.is_null())
+            .or_else(|| value.get("response_id").filter(|v| !v.is_null()))
+            .or_else(|| value.get("id").filter(|v| !v.is_null()))
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control));
         let matching = id.and_then(|id| {
@@ -198,7 +199,16 @@ impl ResponsesRequestObserver {
             record.response_id = Some(id.into());
         }
         if kind != "response.created" {
-            record.terminal = Some(kind.into());
+            let effective_terminal = if matches!(kind, "response.completed" | "response.done") {
+                match value.pointer("/response/status").and_then(Value::as_str) {
+                    Some("failed") => "response.failed",
+                    Some("incomplete") => "response.incomplete",
+                    _ => kind,
+                }
+            } else {
+                kind
+            };
+            record.terminal = Some(effective_terminal.into());
         }
     }
 

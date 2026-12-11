@@ -356,7 +356,7 @@ async fn relay_reader<R>(
     R: Stream<Item = Result<Option<WebSocketMessage>, &'static str>> + Unpin,
 {
     loop {
-        let message = match reader.next().await {
+        let mut message = match reader.next().await {
             Some(Ok(Some(message))) => message,
             Some(Ok(None)) => continue,
             next => {
@@ -393,6 +393,17 @@ async fn relay_reader<R>(
             ),
         );
         if matches!(peer, Peer::Client) {
+            if let WebSocketMessage::Text(ref text) = message
+                && (text.contains(sumpter_core::thinking_compat::REASONING_ENVELOPE_PREFIX)
+                    || text.contains("rs_resp_"))
+                && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                && sumpter_core::thinking_compat::sanitize_responses_input_for_native_upstream(
+                    &mut parsed,
+                )
+                && let Ok(serialized) = serde_json::to_string(&parsed)
+            {
+                message = WebSocketMessage::Text(serialized.into());
+            }
             if matches!(
                 message,
                 WebSocketMessage::Text(_) | WebSocketMessage::Binary(_)

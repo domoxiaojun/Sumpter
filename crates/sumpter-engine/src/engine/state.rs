@@ -65,11 +65,14 @@ pub struct EngineInner {
     pub(super) dir: Option<ConfigDir>,
     pub(super) stats_writable: AtomicBool,
     pub(super) session_affinity_flush: Mutex<()>,
+    pub(super) session_affinity_flush_sem: Arc<tokio::sync::Semaphore>,
     pub(super) session_affinity_dirty: AtomicBool,
     pub(super) session_affinity_writable: AtomicBool,
     pub(super) resource_bindings_flush: Mutex<()>,
+    pub(super) resource_bindings_flush_sem: Arc<tokio::sync::Semaphore>,
     pub(super) resource_bindings_dirty: AtomicBool,
     pub(super) resource_bindings_writable: AtomicBool,
+    pub(super) suppressed_config_hash: Mutex<Option<[u8; 32]>>,
     pub(super) capture_flush: Mutex<()>,
     pub(super) capture_dirty: AtomicBool,
     pub(super) capture_writable: AtomicBool,
@@ -185,44 +188,61 @@ impl Engine {
                 }
                 None => (HashMap::new(), true, false),
             };
-        let (live_sessions, video_sessions, resource_bindings_writable, resource_bindings_pruned) =
-            match dir.as_ref().map(ConfigDir::load_resource_bindings) {
-                Some(Ok(bindings)) => {
-                    let mut live = HashMap::new();
-                    let mut video = HashMap::new();
-                    let mut pruned = false;
-                    for (key, binding) in bindings {
-                        if binding.expires_at <= now {
-                            pruned = true;
-                            continue;
-                        }
-                        let target = if let Some(id) = key.strip_prefix("live:") {
-                            Some((&mut live, id))
-                        } else if let Some(id) = key.strip_prefix("video:") {
-                            Some((&mut video, id))
-                        } else {
-                            pruned = true;
-                            None
-                        };
-                        if let Some((store, id)) = target {
-                            store.insert(
-                                id.to_string(),
-                                LiveSessionEntry {
-                                    expires_at: binding.expires_at,
-                                    endpoint_id: binding.endpoint_id,
-                                    model: binding.model,
-                                },
-                            );
-                        }
+        let (
+            live_sessions,
+            video_sessions,
+            compaction_seals,
+            resource_bindings_writable,
+            resource_bindings_pruned,
+        ) = match dir.as_ref().map(ConfigDir::load_resource_bindings) {
+            Some(Ok(bindings)) => {
+                let mut live = HashMap::new();
+                let mut video = HashMap::new();
+                let mut compaction = HashMap::new();
+                let mut pruned = false;
+                for (key, binding) in bindings {
+                    if binding.expires_at <= now {
+                        pruned = true;
+                        continue;
                     }
-                    (live, video, true, pruned)
+                    if let Some(id) = key.strip_prefix("live:") {
+                        live.insert(
+                            id.to_string(),
+                            LiveSessionEntry {
+                                expires_at: binding.expires_at,
+                                endpoint_id: binding.endpoint_id,
+                                model: binding.model,
+                            },
+                        );
+                    } else if let Some(id) = key.strip_prefix("video:") {
+                        video.insert(
+                            id.to_string(),
+                            LiveSessionEntry {
+                                expires_at: binding.expires_at,
+                                endpoint_id: binding.endpoint_id,
+                                model: binding.model,
+                            },
+                        );
+                    } else if let Some(digest) = key.strip_prefix("compaction:") {
+                        compaction.insert(
+                            digest.to_string(),
+                            CompactionSealEntry {
+                                endpoint_id: binding.endpoint_id,
+                                expires_at: binding.expires_at,
+                            },
+                        );
+                    } else {
+                        pruned = true;
+                    }
                 }
-                Some(Err(error)) => {
-                    tracing::warn!("resource_bindings.json 加载失败，本次运行拒绝覆盖: {error}");
-                    (HashMap::new(), HashMap::new(), false, false)
-                }
-                None => (HashMap::new(), HashMap::new(), true, false),
-            };
+                (live, video, compaction, true, pruned)
+            }
+            Some(Err(error)) => {
+                tracing::warn!("resource_bindings.json 加载失败，本次运行拒绝覆盖: {error}");
+                (HashMap::new(), HashMap::new(), HashMap::new(), false, false)
+            }
+            None => (HashMap::new(), HashMap::new(), HashMap::new(), true, false),
+        };
         let (capture, capture_writable) = match dir.as_ref().map(ConfigDir::load_diagnostic_capture)
         {
             Some(Ok(snapshot)) => {
@@ -275,11 +295,14 @@ impl Engine {
                 dir,
                 stats_writable: AtomicBool::new(stats_writable),
                 session_affinity_flush: Mutex::new(()),
+                session_affinity_flush_sem: Arc::new(tokio::sync::Semaphore::new(1)),
                 session_affinity_dirty: AtomicBool::new(session_affinity_pruned),
                 session_affinity_writable: AtomicBool::new(session_affinity_writable),
                 resource_bindings_flush: Mutex::new(()),
+                resource_bindings_flush_sem: Arc::new(tokio::sync::Semaphore::new(1)),
                 resource_bindings_dirty: AtomicBool::new(resource_bindings_pruned),
                 resource_bindings_writable: AtomicBool::new(resource_bindings_writable),
+                suppressed_config_hash: Mutex::new(None),
                 capture_flush: Mutex::new(()),
                 capture_dirty: AtomicBool::new(false),
                 capture_writable: AtomicBool::new(capture_writable),
@@ -304,7 +327,7 @@ impl Engine {
                 realtime_client_secrets: Mutex::new(HashMap::new()),
                 live_sessions: Mutex::new(live_sessions),
                 video_sessions: Mutex::new(video_sessions),
-                compaction_seals: Mutex::new(HashMap::new()),
+                compaction_seals: Mutex::new(compaction_seals),
                 live_telemetry: Mutex::new(HashMap::new()),
             }),
         };

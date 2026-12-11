@@ -3,13 +3,35 @@
 use serde_json::{Map, Value, json};
 
 pub const REASONING_ENVELOPE_PREFIX: &str = "sumpter.v1.";
+pub const GEMINI_THOUGHT_SIGNATURE_PREFIX: &str = "sumpter.gemini.v1.";
 pub const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 pub fn is_valid_anthropic_signature(sig: Option<&str>) -> bool {
     let Some(trimmed) = sig.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
+    trimmed != GEMINI_SKIP_THOUGHT_SIGNATURE
+        && !trimmed.starts_with(REASONING_ENVELOPE_PREFIX)
+        && !trimmed.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+}
+
+pub fn is_valid_gemini_thought_signature(sig: Option<&str>) -> bool {
+    let Some(trimmed) = sig.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
     trimmed != GEMINI_SKIP_THOUGHT_SIGNATURE && !trimmed.starts_with(REASONING_ENVELOPE_PREFIX)
+}
+
+/// Tag a Gemini `thoughtSignature` when exposing it inside an Anthropic
+/// `thinking` block so downstream failover to native Anthropic can recognize
+/// and strip the foreign provider signature instead of failing with HTTP 400.
+pub fn wrap_gemini_thought_signature(sig: &str) -> String {
+    let trimmed = sig.trim();
+    if trimmed.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX) {
+        trimmed.to_string()
+    } else {
+        format!("{GEMINI_THOUGHT_SIGNATURE_PREFIX}{trimmed}")
+    }
 }
 
 pub fn is_sumpter_reasoning_envelope(encrypted: &str) -> bool {
@@ -18,9 +40,10 @@ pub fn is_sumpter_reasoning_envelope(encrypted: &str) -> bool {
         .starts_with(REASONING_ENVELOPE_PREFIX)
 }
 
-/// Strip gateway-sealed `sumpter.v1.` envelopes before sending a Responses
-/// payload to a native OpenAI/Codex upstream so it never rejects an unfamiliar
-/// `encrypted_content`. Returns whether `body` was modified.
+/// Drop gateway-synthesized reasoning items (`sumpter.v1.` envelopes or
+/// `rs_resp_*` synthetic IDs) before sending a Responses payload to a native
+/// OpenAI/Codex upstream so it never rejects unfamiliar `encrypted_content` or
+/// synthetic item IDs. Returns whether `body` was modified.
 pub fn sanitize_responses_input_for_native_upstream(body: &mut Value) -> bool {
     let Some(items) = body
         .as_object_mut()
@@ -30,45 +53,35 @@ pub fn sanitize_responses_input_for_native_upstream(body: &mut Value) -> bool {
         return false;
     };
     let mut changed = false;
-    let mut index = 0;
-    while index < items.len() {
-        let mut drop_item = false;
-        if let Some(obj) = items[index].as_object_mut()
-            && obj.get("type").and_then(Value::as_str) == Some("reasoning")
-            && obj
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_some_and(is_sumpter_reasoning_envelope)
-        {
-            obj.remove("encrypted_content");
+    items.retain(|item| {
+        let Some(obj) = item.as_object() else {
+            return true;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return true;
+        }
+        let has_sumpter_envelope = obj
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(is_sumpter_reasoning_envelope);
+        let has_synthetic_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("rs_resp_"));
+        if has_sumpter_envelope || has_synthetic_id {
             changed = true;
-            let has_nonempty_summary =
-                obj.get("summary")
-                    .and_then(Value::as_array)
-                    .is_some_and(|summary| {
-                        summary.iter().any(|entry| {
-                            entry
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.is_empty())
-                        })
-                    });
-            if !has_nonempty_summary {
-                drop_item = true;
-            }
+            return false;
         }
-        if drop_item {
-            items.remove(index);
-        } else {
-            index += 1;
-        }
-    }
+        true
+    });
     changed
 }
 
 /// Sanitize Anthropic `assistant` message history before forwarding upstream:
 /// drop thinking/redacted blocks when thinking is disabled, and drop invalid
-/// (empty, whitespace, or Gemini sentinel) thinking signatures.
+/// (empty, whitespace, Gemini sentinel, or foreign-provider) thinking signatures.
+/// If stripping empties an assistant message, drop the empty message instead of
+/// injecting an invalid empty `{"type":"text","text":""}` block.
 pub fn sanitize_anthropic_messages_for_upstream(
     body: &mut Map<String, Value>,
     thinking_disabled: bool,
@@ -76,7 +89,8 @@ pub fn sanitize_anthropic_messages_for_upstream(
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    for message in messages {
+    let mut empty_assistant_indices = Vec::new();
+    for (idx, message) in messages.iter_mut().enumerate() {
         let Some(msg) = message.as_object_mut() else {
             continue;
         };
@@ -112,7 +126,43 @@ pub fn sanitize_anthropic_messages_for_upstream(
             }
         });
         if original_len > 0 && blocks.is_empty() {
-            blocks.push(json!({"type": "text", "text": ""}));
+            empty_assistant_indices.push(idx);
+        }
+    }
+    if empty_assistant_indices.is_empty() {
+        return;
+    }
+    if empty_assistant_indices.len() == messages.len() {
+        // Degenerate single/all thinking-only assistant turns: keep non-empty
+        // placeholder text so Anthropic neither sees empty messages nor empty text.
+        for idx in empty_assistant_indices {
+            if let Some(blocks) = messages[idx]
+                .as_object_mut()
+                .and_then(|msg| msg.get_mut("content"))
+                .and_then(Value::as_array_mut)
+            {
+                blocks.push(json!({"type": "text", "text": "[thinking omitted]"}));
+            }
+        }
+        return;
+    }
+    for idx in empty_assistant_indices.into_iter().rev() {
+        // Removing an assistant turn between two `user` turns would leave consecutive
+        // `user` messages (which Anthropic rejects with 400); use a non-empty placeholder instead.
+        let prev_is_user =
+            idx > 0 && messages[idx - 1].get("role").and_then(Value::as_str) == Some("user");
+        let next_is_user = idx + 1 < messages.len()
+            && messages[idx + 1].get("role").and_then(Value::as_str) == Some("user");
+        if prev_is_user && next_is_user {
+            if let Some(blocks) = messages[idx]
+                .as_object_mut()
+                .and_then(|msg| msg.get_mut("content"))
+                .and_then(Value::as_array_mut)
+            {
+                blocks.push(json!({"type": "text", "text": "[thinking omitted]"}));
+            }
+        } else {
+            messages.remove(idx);
         }
     }
 }
@@ -130,7 +180,14 @@ mod tests {
             GEMINI_SKIP_THOUGHT_SIGNATURE
         )));
         assert!(!is_valid_anthropic_signature(Some("sumpter.v1.{}")));
+        assert!(!is_valid_anthropic_signature(Some(
+            &wrap_gemini_thought_signature("gemini-sig")
+        )));
         assert!(is_valid_anthropic_signature(Some("EqwB-valid-sig")));
+        assert!(is_valid_gemini_thought_signature(Some("gemini-sig")));
+        assert!(!is_valid_gemini_thought_signature(Some(
+            GEMINI_SKIP_THOUGHT_SIGNATURE
+        )));
     }
 
     #[test]
@@ -146,9 +203,14 @@ mod tests {
                 },
                 {
                     "type": "reasoning",
-                    "id": "rs_with_summary",
+                    "id": "rs_resp_msg_oai_1",
                     "summary": [{"type": "summary_text", "text": "brief"}],
                     "encrypted_content": "sumpter.v1.{\"thinking\":\"t\",\"signature\":\"s\"}"
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_resp_only_summary",
+                    "summary": [{"type": "summary_text", "text": "brief"}]
                 },
                 {
                     "type": "reasoning",
@@ -162,11 +224,10 @@ mod tests {
 
         assert!(sanitize_responses_input_for_native_upstream(&mut payload));
         let input = payload["input"].as_array().unwrap();
-        assert_eq!(input.len(), 3);
-        assert_eq!(input[0]["id"], "rs_with_summary");
-        assert!(input[0].get("encrypted_content").is_none());
-        assert_eq!(input[1]["id"], "rs_native");
-        assert_eq!(input[1]["encrypted_content"], "gAAAA-native-openai-seal");
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["id"], "rs_native");
+        assert_eq!(input[0]["encrypted_content"], "gAAAA-native-openai-seal");
+        assert_eq!(input[1]["type"], "message");
         assert!(!sanitize_responses_input_for_native_upstream(&mut payload));
     }
 
@@ -179,6 +240,7 @@ mod tests {
                     "role": "assistant",
                     "content": [
                         {"type": "thinking", "thinking": "skip", "signature": "skip_thought_signature_validator"},
+                        {"type": "thinking", "thinking": "gemini", "signature": wrap_gemini_thought_signature("g-sig")},
                         {"type": "thinking", "thinking": "empty", "signature": "  "},
                         {"type": "thinking", "thinking": "real", "signature": "sig-ok"},
                         {"type": "redacted_thinking", "data": "cipher"},
@@ -198,16 +260,13 @@ mod tests {
         .clone();
 
         sanitize_anthropic_messages_for_upstream(&mut body, false);
+        // Empty thinking-only assistant turn is removed rather than injecting invalid `{"type":"text","text":""}`.
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
         let first = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(first.len(), 3);
         assert_eq!(first[0]["signature"], "sig-ok");
         assert_eq!(first[1]["type"], "redacted_thinking");
         assert_eq!(first[2]["text"], "answer");
-        // All-thinking message with no valid content preserves turn continuity safely.
-        assert_eq!(
-            body["messages"][2]["content"],
-            json!([{"type": "text", "text": ""}])
-        );
 
         sanitize_anthropic_messages_for_upstream(&mut body, true);
         let disabled = body["messages"][1]["content"].as_array().unwrap();

@@ -38,6 +38,7 @@ use axum::extract::ws::WebSocket;
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::response::Response;
+use base64::Engine as _;
 use serde_json::json;
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -54,6 +55,7 @@ use sumpter_core::routing::RequestPurpose;
 use sumpter_core::routing::RoutePlanner;
 use sumpter_core::routing::RoutingRequest;
 use sumpter_core::routing::sticky;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// A WebSocket upgrade has no HTTP response-body relay where the ordinary
@@ -61,9 +63,299 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 /// handshake independently.
 const REALTIME_WEBSOCKET_CONNECT_TIMEOUT_SECS: f64 = 15.0;
 pub(super) const MAX_WEBSOCKET_METADATA_FRAME_BYTES: usize = 64 * 1024;
+const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 16 * 1024;
+
+fn io_ws_error(
+    kind: std::io::ErrorKind,
+    msg: impl Into<String>,
+) -> tokio_tungstenite::tungstenite::Error {
+    tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+        kind,
+        sumpter_core::config::redact_url_userinfo_in_text(&msg.into()),
+    ))
+}
+
+fn percent_decode_userinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn format_authority_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn connect_via_http_proxy(
+    proxy: &reqwest::Url,
+    target_host: &str,
+    target_port: u16,
+) -> Result<tokio::net::TcpStream, tokio_tungstenite::tungstenite::Error> {
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| io_ws_error(std::io::ErrorKind::InvalidInput, "proxyURL missing host"))?
+        .trim_matches(['[', ']']);
+    let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+    let mut stream = tokio::net::TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| io_ws_error(e.kind(), format!("HTTP proxy TCP connect failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let authority = format_authority_host_port(target_host, target_port);
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !proxy.username().is_empty() || proxy.password().is_some() {
+        let user = percent_decode_userinfo(proxy.username());
+        let pass = proxy
+            .password()
+            .map(percent_decode_userinfo)
+            .unwrap_or_default();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| io_ws_error(e.kind(), format!("HTTP proxy CONNECT write failed: {e}")))?;
+
+    // Read byte-by-byte until `\r\n\r\n` so zero bytes past the HTTP response
+    // boundary are over-read before TLS / WebSocket framing begins.
+    let mut header_buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        if header_buf.len() >= MAX_PROXY_CONNECT_HEADER_BYTES {
+            return Err(io_ws_error(
+                std::io::ErrorKind::InvalidData,
+                "HTTP proxy CONNECT response headers exceeded 16 KiB",
+            ));
+        }
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| io_ws_error(e.kind(), format!("HTTP proxy CONNECT read failed: {e}")))?;
+        header_buf.push(byte[0]);
+        if header_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let status_line = std::str::from_utf8(&header_buf)
+        .ok()
+        .and_then(|s| s.lines().next())
+        .unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..=299).contains(&status_code) {
+        return Err(io_ws_error(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("HTTP proxy CONNECT rejected with status {status_code}"),
+        ));
+    }
+    Ok(stream)
+}
+
+async fn connect_via_socks5_proxy(
+    proxy: &reqwest::Url,
+    remote_dns: bool,
+    target_host: &str,
+    target_port: u16,
+    resolve_ip: Option<IpAddr>,
+) -> Result<tokio::net::TcpStream, tokio_tungstenite::tungstenite::Error> {
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| io_ws_error(std::io::ErrorKind::InvalidInput, "proxyURL missing host"))?
+        .trim_matches(['[', ']']);
+    let proxy_port = proxy.port().unwrap_or(1080);
+    let mut stream = tokio::net::TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 proxy TCP connect failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let has_auth = !proxy.username().is_empty() || proxy.password().is_some();
+    if has_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await
+    }
+    .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 greeting write failed: {e}")))?;
+
+    let mut method_reply = [0u8; 2];
+    stream
+        .read_exact(&mut method_reply)
+        .await
+        .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 greeting read failed: {e}")))?;
+    if method_reply[0] != 0x05 {
+        return Err(io_ws_error(
+            std::io::ErrorKind::InvalidData,
+            "SOCKS5 proxy returned invalid version",
+        ));
+    }
+    match method_reply[1] {
+        0x00 => {}
+        0x02 if has_auth => {
+            let user = percent_decode_userinfo(proxy.username());
+            let pass = proxy
+                .password()
+                .map(percent_decode_userinfo)
+                .unwrap_or_default();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(io_ws_error(
+                    std::io::ErrorKind::InvalidInput,
+                    "SOCKS5 username/password exceeds 255 bytes",
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+            auth_req.push(0x01);
+            auth_req.push(user.len() as u8);
+            auth_req.extend_from_slice(user.as_bytes());
+            auth_req.push(pass.len() as u8);
+            auth_req.extend_from_slice(pass.as_bytes());
+            stream
+                .write_all(&auth_req)
+                .await
+                .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 auth write failed: {e}")))?;
+            let mut auth_reply = [0u8; 2];
+            stream
+                .read_exact(&mut auth_reply)
+                .await
+                .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 auth read failed: {e}")))?;
+            if auth_reply[1] != 0x00 {
+                return Err(io_ws_error(
+                    std::io::ErrorKind::PermissionDenied,
+                    "SOCKS5 proxy authentication failed",
+                ));
+            }
+        }
+        _ => {
+            return Err(io_ws_error(
+                std::io::ErrorKind::PermissionDenied,
+                "SOCKS5 proxy rejected authentication method",
+            ));
+        }
+    }
+
+    let resolved_ip = if let Some(ip) = resolve_ip {
+        Some(ip)
+    } else if let Ok(ip) = target_host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Some(ip)
+    } else if !remote_dns {
+        let mut addrs = tokio::net::lookup_host((target_host, target_port))
+            .await
+            .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 local DNS resolve failed: {e}")))?;
+        Some(
+            addrs
+                .next()
+                .ok_or_else(|| {
+                    io_ws_error(
+                        std::io::ErrorKind::NotFound,
+                        "SOCKS5 local DNS resolve returned no addresses",
+                    )
+                })?
+                .ip(),
+        )
+    } else {
+        None
+    };
+
+    let mut req = vec![0x05, 0x01, 0x00];
+    match resolved_ip {
+        Some(IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Some(IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        None => {
+            let domain = target_host.as_bytes();
+            if domain.len() > 255 {
+                return Err(io_ws_error(
+                    std::io::ErrorKind::InvalidInput,
+                    "SOCKS5H target host exceeds 255 bytes",
+                ));
+            }
+            req.push(0x03);
+            req.push(domain.len() as u8);
+            req.extend_from_slice(domain);
+        }
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 CONNECT write failed: {e}")))?;
+
+    let mut reply_head = [0u8; 4];
+    stream
+        .read_exact(&mut reply_head)
+        .await
+        .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 CONNECT read failed: {e}")))?;
+    if reply_head[0] != 0x05 || reply_head[1] != 0x00 {
+        return Err(io_ws_error(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("SOCKS5 CONNECT failed with reply code {}", reply_head[1]),
+        ));
+    }
+    match reply_head[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream
+                .read_exact(&mut skip)
+                .await
+                .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 reply drain failed: {e}")))?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream
+                .read_exact(&mut skip)
+                .await
+                .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 reply drain failed: {e}")))?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 reply drain failed: {e}")))?;
+            let mut skip = vec![0u8; len[0] as usize + 2];
+            stream
+                .read_exact(&mut skip)
+                .await
+                .map_err(|e| io_ws_error(e.kind(), format!("SOCKS5 reply drain failed: {e}")))?;
+        }
+        _ => {
+            return Err(io_ws_error(
+                std::io::ErrorKind::InvalidData,
+                "SOCKS5 proxy returned unsupported address type",
+            ));
+        }
+    }
+    Ok(stream)
+}
 
 async fn connect_upstream_websocket(
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    proxy_url: &str,
     resolve_ip: &str,
     policy: &sumpter_core::request_policy::WebSocketPolicy,
 ) -> Result<
@@ -76,6 +368,81 @@ async fn connect_upstream_websocket(
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_frame_size(Some(policy.max_frame_mib as usize * crate::ingress::MIB))
         .max_message_size(Some(policy.max_message_mib as usize * crate::ingress::MIB));
+    let proxy_trimmed = proxy_url.trim();
+    if !proxy_trimmed.is_empty() {
+        let proxy = reqwest::Url::parse(proxy_trimmed).map_err(|_| {
+            io_ws_error(
+                std::io::ErrorKind::InvalidInput,
+                "invalid endpoint proxyURL",
+            )
+        })?;
+        let uri = request.uri();
+        let target_host = uri
+            .host()
+            .ok_or_else(|| {
+                io_ws_error(
+                    std::io::ErrorKind::InvalidInput,
+                    "upstream websocket URL has no host",
+                )
+            })?
+            .trim_matches(['[', ']'])
+            .to_string();
+        let target_port = uri.port_u16().unwrap_or_else(|| {
+            if uri.scheme_str() == Some("wss") {
+                443
+            } else {
+                80
+            }
+        });
+        let parsed_resolve_ip = if resolve_ip.trim().is_empty() {
+            None
+        } else {
+            Some(resolve_ip.trim().parse::<IpAddr>().map_err(|error| {
+                io_ws_error(std::io::ErrorKind::InvalidInput, error.to_string())
+            })?)
+        };
+        let stream = match proxy.scheme() {
+            "http" => {
+                let connect_host = parsed_resolve_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| target_host.clone());
+                connect_via_http_proxy(&proxy, &connect_host, target_port).await?
+            }
+            "socks5" => {
+                connect_via_socks5_proxy(
+                    &proxy,
+                    false,
+                    &target_host,
+                    target_port,
+                    parsed_resolve_ip,
+                )
+                .await?
+            }
+            "socks5h" => {
+                connect_via_socks5_proxy(&proxy, true, &target_host, target_port, parsed_resolve_ip)
+                    .await?
+            }
+            "https" => {
+                return Err(io_ws_error(
+                    std::io::ErrorKind::Unsupported,
+                    "https:// proxyURL is not supported for WebSocket tunneling; use http://, socks5://, or socks5h://",
+                ));
+            }
+            _ => {
+                return Err(io_ws_error(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported endpoint proxyURL scheme for WebSocket",
+                ));
+            }
+        };
+        return tokio_tungstenite::client_async_tls_with_config(
+            request,
+            stream,
+            Some(config),
+            None,
+        )
+        .await;
+    }
     if resolve_ip.trim().is_empty() {
         return tokio_tungstenite::connect_async_with_config(request, Some(config), true).await;
     }
@@ -205,9 +572,9 @@ pub fn websocket_prepare_error_response(error: &WebSocketPrepareError) -> Respon
     // same Retry-After contract as an ordinary request.
     if let Some(seconds) = error
         .retry_after_seconds
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
     {
-        let delay = seconds.ceil().min(MAX_RETRY_AFTER_SECS) as u64;
+        let delay = seconds.ceil().clamp(1.0, MAX_RETRY_AFTER_SECS) as u64;
         if let Ok(value) = HeaderValue::from_str(&delay.to_string()) {
             response.headers_mut().insert("retry-after", value);
         }
@@ -694,8 +1061,21 @@ impl Engine {
             }),
             Err(mut error) => {
                 self.record_websocket_prepare_failure(&context, &error);
-                if !self.config().retry.pass_through_retry_delay {
+                let cfg = self.config();
+                let is_local_quota = matches!(
+                    error.error_code(),
+                    "rate_limit_exceeded"
+                        | "daily_request_quota_exceeded"
+                        | "daily_token_quota_exceeded"
+                        | "websocket_limit_reached"
+                );
+                if !is_local_quota && !cfg.retry.pass_through_retry_delay {
                     error.retry_after_seconds = None;
+                } else if let Some(seconds) = error.retry_after_seconds.as_mut() {
+                    let cap = cfg
+                        .request_policy
+                        .effective_client_retry_after_cap(MAX_RETRY_AFTER_SECS);
+                    *seconds = seconds.min(cap);
                 }
                 Err(error)
             }
@@ -930,10 +1310,64 @@ impl Engine {
             value: format!("websocket:{}", request.model),
             persistent: false,
         };
+        if let Some(token) = super::context::matched_inbound_token(headers, &config.listener)
+            .or_else(|| self.realtime_client_secret_inbound_token(headers))
+            && let Some(limits) = config.request_policy.inbound_tokens.get(&token.id)
+        {
+            let synthetic_resource = plan.effective_model.is_empty()
+                || plan.effective_model == sumpter_core::routing::RESOURCE_ROUTING_MODEL;
+            let effective_limits = if synthetic_resource && !limits.allowed_models.is_empty() {
+                let mut cloned = limits.clone();
+                cloned.allowed_models.clear();
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(limits)
+            };
+            if let Err(rejection) = self.inner.quota.check_and_record_request(
+                &format!("token:{}", token.id),
+                &plan.effective_model,
+                effective_limits.as_ref(),
+            ) {
+                let mut err = WebSocketPrepareError::new(
+                    rejection.status_code().as_u16(),
+                    rejection.error_code(),
+                    rejection.message(),
+                );
+                err.retry_after_seconds = rejection.retry_after_secs().map(|s| s as f64);
+                return Err(err);
+            }
+        }
         let ordered = self.ordered_endpoint_candidates(&plan.endpoints, &ordering_key, true);
         let mut last_error = None;
         let mut attempt_count = 0_u64;
         for endpoint in &ordered {
+            if let Some(quota) = config
+                .request_policy
+                .endpoints
+                .get(&endpoint.endpoint_id)
+                .map(|policy| &policy.quota)
+                .filter(|quota| !quota.is_default())
+                && let Err(rejection) = self.inner.quota.check_and_record_request(
+                    &format!("endpoint:{}", endpoint.endpoint_id),
+                    &endpoint.upstream_model,
+                    quota,
+                )
+            {
+                let mut err = WebSocketPrepareError::new(
+                    rejection.status_code().as_u16(),
+                    rejection.error_code(),
+                    rejection.message(),
+                )
+                .with_attempt(
+                    endpoint,
+                    attempt_count,
+                    None,
+                    rejection.retry_after_secs().map(|s| s as f64),
+                );
+                err.retry_after_seconds = rejection.retry_after_secs().map(|s| s as f64);
+                last_error = Some(err);
+                continue;
+            }
             attempt_count = attempt_count.saturating_add(1);
             let attempt_started = Instant::now();
             // avas/quicksilver query markers are WebRTC HTTP-only.  Forwarding
@@ -965,10 +1399,18 @@ impl Engine {
             } else {
                 url
             };
-            let api_key = self
-                .config()
-                .endpoint(&endpoint.endpoint_id)
-                .map(|endpoint| endpoint.api_key.clone())
+            let endpoint_cfg = self.config().endpoint(&endpoint.endpoint_id).cloned();
+            let api_key = endpoint_cfg
+                .as_ref()
+                .map(|ep| ep.api_key.clone())
+                .unwrap_or_default();
+            let proxy_url = endpoint_cfg
+                .as_ref()
+                .map(|ep| ep.proxy_url.clone())
+                .unwrap_or_default();
+            let custom_headers = endpoint_cfg
+                .as_ref()
+                .map(|ep| ep.custom_headers.clone())
                 .unwrap_or_default();
             let mut upstream_request = match url
                 .into_client_request()
@@ -1046,6 +1488,22 @@ impl Engine {
                     .map(|token| vec![("authorization", format!("Bearer {token}"))])
                     .unwrap_or_else(|| request_build::provider_auth_headers(&api_key))
             };
+            for (name, value) in &custom_headers {
+                let key = name.trim();
+                let val = value.trim();
+                if sumpter_core::config::is_forbidden_custom_header(key)
+                    || !sumpter_core::config::is_valid_http_header_name(key)
+                    || !sumpter_core::config::is_valid_http_header_value(val)
+                {
+                    continue;
+                }
+                if let (Ok(name), Ok(value)) = (
+                    http::header::HeaderName::from_bytes(key.as_bytes()),
+                    http::header::HeaderValue::from_str(val),
+                ) {
+                    upstream_request.headers_mut().insert(name, value);
+                }
+            }
             for (name, value) in provider_headers {
                 if let Ok(name) = http::header::HeaderName::from_bytes(name.as_bytes())
                     && let Ok(value) = http::header::HeaderValue::from_str(&value)
@@ -1055,7 +1513,12 @@ impl Engine {
             }
             let connect_result = tokio::time::timeout(
                 Duration::from_secs_f64(REALTIME_WEBSOCKET_CONNECT_TIMEOUT_SECS),
-                connect_upstream_websocket(upstream_request, &endpoint.resolve_ip, policy),
+                connect_upstream_websocket(
+                    upstream_request,
+                    &proxy_url,
+                    &endpoint.resolve_ip,
+                    policy,
+                ),
             )
             .await;
             match connect_result {

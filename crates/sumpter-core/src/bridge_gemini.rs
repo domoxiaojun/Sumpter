@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::bridge::{
     BridgeTerminal, SseBlockBuffer, SseBridge, SseEvent, TranslationError,
     content_block_stop_event, data_payload, error_event, input_json_delta_event,
-    message_start_event, message_stop_events, text_block_start_event, text_delta_event,
+    message_start_event, message_stop_events_with_cache, text_block_start_event, text_delta_event,
 };
 use crate::model_name::ReasoningEffort;
 use crate::routing::RoutingRequest;
@@ -94,9 +94,16 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
             let name = call.get("name").and_then(Value::as_str).ok_or_else(|| {
                 TranslationError::InvalidInput(format!("{part_path}.name is required"))
             })?;
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{name}_{index}"));
             blocks.push(json!({
                 "type": "tool_use",
-                "id": call.get("id").and_then(Value::as_str).unwrap_or(name),
+                "id": id,
                 "name": name,
                 "input": call.get("args").cloned().unwrap_or_else(|| json!({})),
             }));
@@ -109,7 +116,7 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
                 .ok_or_else(|| {
                     TranslationError::InvalidInput(format!("{part_path}.name is required"))
                 })?;
-            let content = response
+            let raw_content = response
                 .get("response")
                 .map(|value| {
                     // Gemini 的 response 是对象(常见 `{"output": ...}`);Anthropic 的
@@ -121,9 +128,22 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
                         .unwrap_or_else(|| value.clone())
                 })
                 .unwrap_or(Value::Null);
+            let content = match raw_content {
+                Value::String(s) => Value::String(s),
+                Value::Array(arr) => Value::Array(arr),
+                Value::Null => Value::String(String::new()),
+                other => Value::String(
+                    serde_json::to_string(&other).unwrap_or_else(|_| other.to_string()),
+                ),
+            };
             blocks.push(json!({
                 "type": "tool_result",
-                "tool_use_id": response.get("id").and_then(Value::as_str).unwrap_or(name),
+                "tool_use_id": response
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(name),
                 "content": content,
             }));
             continue;
@@ -409,13 +429,20 @@ impl GeminiReplay {
         let Some(blocks) = content.as_array() else {
             return false;
         };
+        let empty_args = Value::Object(Map::new());
+        fn normalize_args<'a>(val: Option<&'a Value>, empty: &'a Value) -> &'a Value {
+            match val {
+                None | Some(Value::Null) => empty,
+                Some(v) => v,
+            }
+        }
         let calls: Vec<(&str, &Value)> = self
             .parts
             .iter()
             .filter_map(|part| part.get("functionCall").and_then(Value::as_object))
             .filter_map(|call| {
                 let name = call.get("name").and_then(Value::as_str)?;
-                Some((name, call.get("args").unwrap_or(&Value::Null)))
+                Some((name, normalize_args(call.get("args"), &empty_args)))
             })
             .collect();
         let uses: Vec<(&str, &Value)> = blocks
@@ -423,7 +450,7 @@ impl GeminiReplay {
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
             .filter_map(|block| {
                 let name = block.get("name").and_then(Value::as_str)?;
-                Some((name, block.get("input").unwrap_or(&Value::Null)))
+                Some((name, normalize_args(block.get("input"), &empty_args)))
             })
             .collect();
         !uses.is_empty() && calls == uses
@@ -730,6 +757,15 @@ fn anthropic_blocks_to_parts(
                 })?;
                 match object.get("type").and_then(Value::as_str).unwrap_or("") {
                     "text" => {
+                        if object
+                            .get("citations")
+                            .and_then(Value::as_array)
+                            .is_some_and(|citations| !citations.is_empty())
+                        {
+                            return Err(TranslationError::UnsupportedField(format!(
+                                "{block_path}.citations"
+                            )));
+                        }
                         let text = object.get("text").and_then(Value::as_str).ok_or_else(|| {
                             TranslationError::InvalidInput(format!(
                                 "{block_path}.text must be a string"
@@ -842,7 +878,7 @@ fn apply_replay_signatures(parts: &mut Vec<Value>, replay: &GeminiReplay) {
             part.get("thoughtSignature").filter(|sig| {
                 !sig.is_null()
                     && sig.as_str().is_none_or(|s| {
-                        crate::thinking_compat::is_valid_anthropic_signature(Some(s))
+                        crate::thinking_compat::is_valid_gemini_thought_signature(Some(s))
                     })
             })
         })
@@ -870,7 +906,7 @@ fn apply_replay_signatures(parts: &mut Vec<Value>, replay: &GeminiReplay) {
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
                         .is_some_and(|sig| {
-                            crate::thinking_compat::is_valid_anthropic_signature(Some(sig))
+                            crate::thinking_compat::is_valid_gemini_thought_signature(Some(sig))
                         })
             })
             .cloned()
@@ -997,7 +1033,9 @@ pub struct GeminiStreamBridge {
     json_emitted: bool,
     text: String,
     input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
+    output_includes_reasoning: bool,
     reasoning_tokens: i64,
     stop_reason: &'static str,
     /// 是否见过上游的 finishReason。没见过的 EOF 是截断,不是完成。
@@ -1020,6 +1058,7 @@ struct ToolBlock {
     id: String,
     name: String,
     args: String,
+    closed: bool,
 }
 
 impl GeminiStreamBridge {
@@ -1035,7 +1074,9 @@ impl GeminiStreamBridge {
             json_emitted: false,
             text: String::new(),
             input_tokens: 0,
+            cache_read_input_tokens: None,
             output_tokens: 0,
+            output_includes_reasoning: false,
             reasoning_tokens: 0,
             stop_reason: "end_turn",
             saw_finish: false,
@@ -1055,22 +1096,31 @@ impl GeminiStreamBridge {
     }
 
     /// 逐块累积本轮的 functionCall 及携带 `thoughtSignature` 的思考/正文 parts。
-    /// 同一调用若被上游重复下发(相邻且内容相同)只保留一份,避免匹配时多出并不存在的调用。
+    /// 保留同一分片内的并行相同调用，只对完全相同的连续分片快照去重。
     fn collect_replay_calls(&mut self, parts: &[Value]) {
-        for part in parts {
-            let has_call = part.get("functionCall").is_some();
-            let has_signature = part
-                .get("thoughtSignature")
-                .and_then(Value::as_str)
-                .is_some_and(|sig| crate::thinking_compat::is_valid_anthropic_signature(Some(sig)));
-            if !has_call && !has_signature {
-                continue;
-            }
-            if self.replay_parts.last() == Some(part) {
-                continue;
-            }
-            self.replay_parts.push(part.clone());
+        let chunk_replay: Vec<Value> = parts
+            .iter()
+            .filter(|part| {
+                let has_call = part.get("functionCall").is_some();
+                let has_signature = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sig| {
+                        crate::thinking_compat::is_valid_gemini_thought_signature(Some(sig))
+                    });
+                has_call || has_signature
+            })
+            .cloned()
+            .collect();
+        if chunk_replay.is_empty() {
+            return;
         }
+        if self.replay_parts.len() >= chunk_replay.len()
+            && self.replay_parts[self.replay_parts.len() - chunk_replay.len()..] == chunk_replay[..]
+        {
+            return;
+        }
+        self.replay_parts.extend(chunk_replay);
     }
 
     fn ensure_started(&mut self, events: &mut Vec<SseEvent>) {
@@ -1126,7 +1176,8 @@ impl GeminiStreamBridge {
     fn push_thinking(&mut self, delta: &str, signature: Option<&str>, events: &mut Vec<SseEvent>) {
         let sig = signature
             .map(str::trim)
-            .filter(|s| crate::thinking_compat::is_valid_anthropic_signature(Some(s)));
+            .filter(|s| crate::thinking_compat::is_valid_gemini_thought_signature(Some(s)))
+            .map(crate::thinking_compat::wrap_gemini_thought_signature);
         if delta.is_empty() && sig.is_none() {
             return;
         }
@@ -1136,7 +1187,7 @@ impl GeminiStreamBridge {
                 stored_text.push_str(delta);
             }
             if let Some(sig) = sig {
-                *stored_sig = sig.to_string();
+                *stored_sig = sig;
             }
         }
         if self.stream && !delta.is_empty() {
@@ -1211,12 +1262,14 @@ impl GeminiStreamBridge {
                 }),
             });
             events.push(input_json_delta_event(&arguments, index));
+            events.push(content_block_stop_event(index));
         }
         self.tool_blocks.push(ToolBlock {
             index,
             id: id.clone(),
             name: name.to_string(),
             args: arguments,
+            closed: self.stream,
         });
         index
     }
@@ -1227,10 +1280,26 @@ impl GeminiStreamBridge {
         if !self.stream {
             return;
         }
-        let mut indexes: Vec<usize> = self.tool_blocks.iter().map(|block| block.index).collect();
+        let mut indexes: Vec<usize> = self
+            .tool_blocks
+            .iter_mut()
+            .filter(|block| !block.closed)
+            .map(|block| {
+                block.closed = true;
+                block.index
+            })
+            .collect();
         indexes.sort_unstable();
         for index in indexes {
             events.push(content_block_stop_event(index));
+        }
+    }
+
+    fn anthropic_output_tokens(&self) -> i64 {
+        if self.output_includes_reasoning {
+            self.output_tokens
+        } else {
+            self.output_tokens.saturating_add(self.reasoning_tokens)
         }
     }
 
@@ -1259,10 +1328,14 @@ impl GeminiStreamBridge {
             self.stop_reason = "tool_use";
         }
         self.close_all_blocks(&mut events);
-        events.extend(message_stop_events(
+        let total_prompt = self
+            .input_tokens
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0));
+        events.extend(message_stop_events_with_cache(
             self.stop_reason,
-            self.input_tokens,
-            self.output_tokens,
+            total_prompt,
+            self.anthropic_output_tokens(),
+            self.cache_read_input_tokens,
         ));
         events
     }
@@ -1297,7 +1370,11 @@ impl GeminiStreamBridge {
             return self.fail("upstream emitted malformed JSON");
         };
         if let Some(feedback) = chunk.get("promptFeedback")
-            && let Some(reason) = feedback.get("blockReason").and_then(Value::as_str)
+            && let Some(reason) = feedback
+                .get("blockReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && *r != "BLOCK_REASON_UNSPECIFIED")
         {
             return self.fail(format!("upstream blocked the prompt: {reason}"));
         }
@@ -1335,7 +1412,12 @@ impl GeminiStreamBridge {
                 // 保留前面分片里的调用；文本不属于工具签名回放状态。
                 self.collect_replay_calls(parts);
             }
-            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            if let Some(reason) = candidate
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && *r != "FINISH_REASON_UNSPECIFIED")
+            {
                 self.stop_reason = map_finish_reason(reason);
                 self.saw_finish = true;
                 // finishReason 之后还可能有 usage-only 帧,完成留到流结束时再定。
@@ -1390,28 +1472,36 @@ impl GeminiStreamBridge {
 
     fn capture_usage(&mut self, usage: &Value) {
         let prompt = usage.get("promptTokenCount").and_then(Value::as_i64);
-        let cached = usage
+        if let Some(cached) = usage
             .get("cachedContentTokenCount")
             .and_then(Value::as_i64)
-            .unwrap_or(0);
+            .filter(|&v| v >= 0)
+        {
+            self.cache_read_input_tokens = Some(cached);
+        }
+        let cached = self.cache_read_input_tokens.unwrap_or(0);
         let total = usage.get("totalTokenCount").and_then(Value::as_i64);
-        let thoughts = usage
+        if let Some(thoughts) = usage
             .get("thoughtsTokenCount")
             .and_then(Value::as_i64)
-            .unwrap_or(0);
+            .filter(|&v| v >= 0)
+        {
+            self.reasoning_tokens = thoughts;
+        }
         if let Some(prompt) = prompt {
             // Anthropic 的 input_tokens 是「新鲜输入」,Gemini 的 promptTokenCount
             // 含缓存命中,所以这里减去缓存部分。
             self.input_tokens = (prompt - cached).max(0);
         }
         // 输出优先用 candidatesTokenCount(它不含思考 token);缺失时才用
-        // total-prompt 兜底。
+        // total-prompt 兜底(已包含思考 token)。
         if let Some(candidates) = usage.get("candidatesTokenCount").and_then(Value::as_i64) {
             self.output_tokens = candidates.max(0);
+            self.output_includes_reasoning = false;
         } else if let (Some(total), Some(prompt)) = (total, prompt) {
             self.output_tokens = (total - prompt).max(0);
+            self.output_includes_reasoning = true;
         }
-        self.reasoning_tokens = thoughts;
     }
 
     fn render_non_stream(&mut self) -> Vec<u8> {
@@ -1449,6 +1539,13 @@ impl GeminiStreamBridge {
                             .expect("Gemini tool arguments were serialized from an object"),
                     }));
                 }
+                let mut usage = json!({
+                    "input_tokens": self.input_tokens,
+                    "output_tokens": self.anthropic_output_tokens(),
+                });
+                if let Some(cached) = self.cache_read_input_tokens {
+                    usage["cache_read_input_tokens"] = json!(cached);
+                }
                 crate::bridge::canonical_json(&json!({
                     "id": self.message_id,
                     "type": "message",
@@ -1457,7 +1554,7 @@ impl GeminiStreamBridge {
                     "content": content,
                     "stop_reason": self.stop_reason,
                     "stop_sequence": null,
-                    "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
+                    "usage": usage,
                 }))
                 .into_bytes()
             }
@@ -1568,6 +1665,8 @@ pub struct GeminiClientBridge {
     json_emitted: bool,
     model: String,
     input_tokens: i64,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
     output_tokens: i64,
     /// 已发出的 parts;工具块按 index 累积,收尾时统一落成 functionCall。
     parts: Vec<Value>,
@@ -1587,6 +1686,8 @@ impl GeminiClientBridge {
             json_emitted: false,
             model,
             input_tokens: 0,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
             output_tokens: 0,
             parts: Vec::new(),
             tools: Vec::new(),
@@ -1603,15 +1704,23 @@ impl GeminiClientBridge {
         }
         let mut out = Map::new();
         out.insert("candidates".into(), json!([Value::Object(candidate)]));
+        if !self.model.is_empty() {
+            out.insert("modelVersion".into(), json!(self.model));
+        }
         if finish_reason.is_some() {
-            out.insert(
-                "usageMetadata".into(),
-                json!({
-                    "promptTokenCount": self.input_tokens,
-                    "candidatesTokenCount": self.output_tokens,
-                    "totalTokenCount": self.input_tokens + self.output_tokens,
-                }),
-            );
+            let prompt_tokens = self
+                .input_tokens
+                .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+                .saturating_add(self.cache_creation_input_tokens.unwrap_or(0));
+            let mut usage = json!({
+                "promptTokenCount": prompt_tokens,
+                "candidatesTokenCount": self.output_tokens,
+                "totalTokenCount": prompt_tokens.saturating_add(self.output_tokens),
+            });
+            if let Some(cached) = self.cache_read_input_tokens {
+                usage["cachedContentTokenCount"] = json!(cached);
+            }
+            out.insert("usageMetadata".into(), usage);
         }
         Value::Object(out)
     }
@@ -1698,11 +1807,8 @@ impl GeminiClientBridge {
                 if let Some(model) = event.pointer("/message/model").and_then(Value::as_str) {
                     self.model = model.to_string();
                 }
-                if let Some(tokens) = event
-                    .pointer("/message/usage/input_tokens")
-                    .and_then(Value::as_i64)
-                {
-                    self.input_tokens = tokens;
+                if let Some(usage) = event.pointer("/message/usage") {
+                    self.capture_anthropic_usage(usage);
                 }
                 Vec::new()
             }
@@ -1727,6 +1833,7 @@ impl GeminiClientBridge {
                                 .unwrap_or_default()
                                 .to_string(),
                             args: String::new(),
+                            closed: false,
                         },
                     ));
                 }
@@ -1751,6 +1858,22 @@ impl GeminiClientBridge {
                             Vec::new()
                         };
                     }
+                    "thinking_delta" => {
+                        let Some(thinking) = delta.get("thinking").and_then(Value::as_str) else {
+                            return Vec::new();
+                        };
+                        if thinking.is_empty() {
+                            return Vec::new();
+                        }
+                        let value =
+                            self.event_json(vec![json!({"thought": true, "text": thinking})], None);
+                        return if self.stream {
+                            self.frame(&value)
+                        } else {
+                            self.append_thought(thinking);
+                            Vec::new()
+                        };
+                    }
                     "input_json_delta" => {
                         if let Some(fragment) = delta.get("partial_json").and_then(Value::as_str)
                             && let Some((_, tool)) =
@@ -1772,14 +1895,8 @@ impl GeminiClientBridge {
                         _ => "STOP",
                     };
                 }
-                if let Some(tokens) = event
-                    .pointer("/usage/output_tokens")
-                    .and_then(Value::as_i64)
-                {
-                    self.output_tokens = tokens;
-                }
-                if let Some(tokens) = event.pointer("/usage/input_tokens").and_then(Value::as_i64) {
-                    self.input_tokens = tokens;
+                if let Some(usage) = event.get("usage") {
+                    self.capture_anthropic_usage(usage);
                 }
                 Vec::new()
             }
@@ -1788,9 +1905,52 @@ impl GeminiClientBridge {
         }
     }
 
+    fn capture_anthropic_usage(&mut self, usage: &Value) {
+        if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_i64) {
+            self.input_tokens = tokens;
+        }
+        if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_i64) {
+            self.output_tokens = tokens;
+        }
+        if let Some(tokens) = usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0)
+        {
+            self.cache_read_input_tokens = Some(tokens);
+        }
+        if let Some(tokens) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0)
+        {
+            self.cache_creation_input_tokens = Some(tokens);
+        }
+    }
+
+    fn append_thought(&mut self, text: &str) {
+        match self.parts.last_mut() {
+            Some(part)
+                if part.get("thought").and_then(Value::as_bool) == Some(true)
+                    && part.get("text").is_some() =>
+            {
+                let merged = format!(
+                    "{}{}",
+                    part.get("text").and_then(Value::as_str).unwrap_or_default(),
+                    text
+                );
+                *part = json!({"thought": true, "text": merged});
+            }
+            _ => self.parts.push(json!({"thought": true, "text": text})),
+        }
+    }
+
     fn append_text(&mut self, text: &str) {
         match self.parts.last_mut() {
-            Some(part) if part.get("text").is_some() => {
+            Some(part)
+                if part.get("thought").and_then(Value::as_bool) != Some(true)
+                    && part.get("text").is_some() =>
+            {
                 let merged = format!(
                     "{}{}",
                     part.get("text").and_then(Value::as_str).unwrap_or_default(),

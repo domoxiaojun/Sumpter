@@ -135,8 +135,16 @@ impl ToolLoopPolicy {
     }
 
     pub fn normalize(&mut self) {
-        self.max_consecutive_identical_calls = self.max_consecutive_identical_calls.min(100);
-        self.max_consecutive_same_tool = self.max_consecutive_same_tool.min(100);
+        self.max_consecutive_identical_calls = match self.max_consecutive_identical_calls {
+            0 => 0,
+            1 => 2,
+            n => n.min(100),
+        };
+        self.max_consecutive_same_tool = match self.max_consecutive_same_tool {
+            0 => 0,
+            1 => 2,
+            n => n.min(100),
+        };
     }
 }
 
@@ -257,23 +265,47 @@ impl OtlpExportConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.enabled {
-            let endpoint = self.endpoint.trim();
-            if endpoint.is_empty()
-                || !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
-                || endpoint.chars().any(char::is_control)
-            {
-                return Err(
-                    "requestPolicy.otlp.endpoint 必须为有效的 http(s) URL 且不含控制字符".into(),
-                );
-            }
+        let endpoint = self.endpoint.trim();
+        if self.enabled || !endpoint.is_empty() {
+            crate::config::validate_http_endpoint_url(endpoint, "requestPolicy.otlp.endpoint")?;
         }
+        if self.headers.len() > 64 {
+            return Err("requestPolicy.otlp.headers 数量不得超过 64 条".into());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.headers.len());
         for (name, value) in &self.headers {
-            if name.trim().is_empty()
-                || name.chars().any(char::is_control)
-                || value.chars().any(char::is_control)
-            {
-                return Err("requestPolicy.otlp.headers 包含空键名或非法控制字符".into());
+            if !crate::config::is_valid_http_header_name(name) {
+                return Err(format!(
+                    "requestPolicy.otlp.headers 包含非法请求头名称 `{name}`"
+                ));
+            }
+            if matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "content-type"
+                    | "connection"
+                    | "keep-alive"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+            ) {
+                return Err(format!(
+                    "requestPolicy.otlp.headers 不允许覆盖传输或内容类型头 `{name}`"
+                ));
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(format!(
+                    "requestPolicy.otlp.headers 包含重复请求头名称 `{name}`"
+                ));
+            }
+            if !crate::config::is_valid_http_header_value(value) {
+                return Err(format!(
+                    "requestPolicy.otlp.headers `{name}` 的值长度超限或包含非法控制/非 ASCII 字符"
+                ));
             }
         }
         Ok(())
@@ -407,6 +439,10 @@ impl WebSocketPolicy {
     }
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RequestPolicy {
@@ -423,7 +459,9 @@ pub struct RequestPolicy {
     pub stream_buffer_chunks: u32,
     pub stream_buffer_seconds: u32,
     pub max_buffered_mib: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_client_retry_after_seconds: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub upload_stall_timeout_seconds: u32,
     #[serde(default, skip_serializing_if = "ToolLoopPolicy::is_default")]
     pub tool_loop: ToolLoopPolicy,
@@ -488,7 +526,7 @@ impl RequestPolicy {
         self.stream_buffer_chunks = self.stream_buffer_chunks.clamp(16, 65_536);
         self.stream_buffer_seconds = self.stream_buffer_seconds.min(3600);
         self.max_buffered_mib = self.max_buffered_mib.clamp(1, 4096);
-        self.max_client_retry_after_seconds = self.max_client_retry_after_seconds.min(3600);
+        self.max_client_retry_after_seconds = self.max_client_retry_after_seconds.min(300);
         self.upload_stall_timeout_seconds = self.upload_stall_timeout_seconds.min(3600);
         self.tool_loop.normalize();
         self.otlp.normalize();
@@ -856,13 +894,36 @@ mod tests {
         assert!(bad_otlp.validate().is_err());
         bad_otlp.endpoint = "https://collector.invalid/v1/traces".into();
         assert!(bad_otlp.validate().is_ok());
+        bad_otlp
+            .headers
+            .insert("Authorization".into(), "Bearer secret".into());
+        assert!(bad_otlp.validate().is_ok());
+        bad_otlp
+            .headers
+            .insert("Content-Type".into(), "text/plain".into());
+        assert!(bad_otlp.validate().is_err());
+        bad_otlp.headers.remove("Content-Type");
+        bad_otlp.headers.insert("X-Bad".into(), "非ASCII".into());
+        assert!(bad_otlp.validate().is_err());
+        bad_otlp.headers.remove("X-Bad");
         bad_otlp.headers.insert("bad\nkey".into(), "ok".into());
         assert!(bad_otlp.validate().is_err());
 
-        let policy = RequestPolicy {
-            max_client_retry_after_seconds: 15,
+        let mut loop_policy = ToolLoopPolicy {
+            max_consecutive_identical_calls: 1,
+            max_consecutive_same_tool: 1,
+        };
+        loop_policy.normalize();
+        assert_eq!(loop_policy.max_consecutive_identical_calls, 2);
+        assert_eq!(loop_policy.max_consecutive_same_tool, 2);
+
+        let mut policy = RequestPolicy {
+            max_client_retry_after_seconds: 999,
             ..Default::default()
         };
+        policy.normalize();
+        assert_eq!(policy.max_client_retry_after_seconds, 300);
+        policy.max_client_retry_after_seconds = 15;
         assert_eq!(policy.effective_client_retry_after_cap(300.0), 15.0);
         assert_eq!(
             RequestPolicy::default().effective_client_retry_after_cap(300.0),

@@ -26,6 +26,9 @@ pub enum TransportError {
     /// 响应头截止超时(连接/写/读头整段)。
     #[error("timeout")]
     Timeout,
+    /// 请求体分块上传停顿超时。
+    #[error("upload stalled")]
+    UploadStall,
     /// 连接建立/传输失败(含对端重置、取消)。
     #[error("connection failed: {0}")]
     ConnectionFailed(String),
@@ -38,7 +41,10 @@ impl TransportError {
     /// 只把可能随网络/上游恢复而自愈的首响应前失败带入下一整轮。
     /// InvalidResponse 来自非法 URL/method/header 等确定性本地配置错误，重放无意义。
     pub fn is_retryable_before_response(&self) -> bool {
-        matches!(self, Self::Timeout | Self::ConnectionFailed(_))
+        matches!(
+            self,
+            Self::Timeout | Self::UploadStall | Self::ConnectionFailed(_)
+        )
     }
 }
 
@@ -87,6 +93,9 @@ pub trait UpstreamTransport: Send + Sync {
         let _ = upload_stall_timeout;
         self.send_streaming(request, response_timeout).await
     }
+
+    /// 配置变更（如代理凭据轮换）后清空缓存的专用出站客户端连接池。
+    fn reset_cached_clients(&self) {}
 }
 
 /// 目标地址与端口来自 Base URL；缺省端口由 HTTP(S) scheme 决定。
@@ -298,22 +307,41 @@ struct ChunkedUploadStream {
     body: Bytes,
     offset: usize,
     chunk_size: usize,
+    started: Arc<AtomicBool>,
+    start_notify: Arc<tokio::sync::Notify>,
+    progress: Arc<tokio::sync::Notify>,
+    done: Arc<AtomicBool>,
+}
+
+struct UploadProgressHandles {
+    started: Arc<AtomicBool>,
+    start_notify: Arc<tokio::sync::Notify>,
     progress: Arc<tokio::sync::Notify>,
     done: Arc<AtomicBool>,
 }
 
 impl ChunkedUploadStream {
-    fn new(body: Bytes, chunk_size: usize) -> (Self, Arc<tokio::sync::Notify>, Arc<AtomicBool>) {
+    fn new(body: Bytes, chunk_size: usize) -> (Self, UploadProgressHandles) {
+        let started = Arc::new(AtomicBool::new(false));
+        let start_notify = Arc::new(tokio::sync::Notify::new());
         let progress = Arc::new(tokio::sync::Notify::new());
         let done = Arc::new(AtomicBool::new(false));
         let stream = Self {
             body,
             offset: 0,
             chunk_size: chunk_size.max(1),
+            started: started.clone(),
+            start_notify: start_notify.clone(),
             progress: progress.clone(),
             done: done.clone(),
         };
-        (stream, progress, done)
+        let handles = UploadProgressHandles {
+            started,
+            start_notify,
+            progress,
+            done,
+        };
+        (stream, handles)
     }
 }
 
@@ -321,6 +349,9 @@ impl Stream for ChunkedUploadStream {
     type Item = Result<Bytes, std::io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if !self.started.swap(true, Ordering::AcqRel) {
+            self.start_notify.notify_waiters();
+        }
         if self.offset >= self.body.len() {
             self.done.store(true, Ordering::Release);
             self.progress.notify_waiters();
@@ -361,7 +392,7 @@ fn bounded_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
         }
         current = item.source();
     }
-    let joined = parts.join(": ");
+    let joined = sumpter_core::config::redact_url_userinfo_in_text(&parts.join(": "));
     if joined.chars().count() <= MAX_ERROR_CHAIN_CHARS {
         joined
     } else {
@@ -419,7 +450,7 @@ impl ReqwestTransport {
             {
                 headers.insert(reqwest::header::CONTENT_LENGTH, len);
             }
-            let (upload_stream, progress, done) =
+            let (upload_stream, handles) =
                 ChunkedUploadStream::new(request.body, UPLOAD_CHUNK_BYTES);
             let send_fut = client
                 .request(method, target.url)
@@ -428,16 +459,28 @@ impl ReqwestTransport {
                 .send();
             tokio::pin!(send_fut);
             let stall_monitor = async {
+                // Only start the upload stall clock once the body stream is first polled
+                // (after TCP/proxy/TLS handshake completes).
+                if !handles.started.load(Ordering::Acquire) {
+                    let wait_start = handles.start_notify.notified();
+                    tokio::pin!(wait_start);
+                    wait_start.as_mut().enable();
+                    if !handles.started.load(Ordering::Acquire) {
+                        wait_start.await;
+                    }
+                }
                 loop {
-                    if done.load(Ordering::Acquire) {
+                    if handles.done.load(Ordering::Acquire) {
                         std::future::pending::<()>().await;
                     }
-                    let notified = progress.notified();
-                    if done.load(Ordering::Acquire) {
+                    let notified = handles.progress.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if handles.done.load(Ordering::Acquire) {
                         std::future::pending::<()>().await;
                     }
                     if tokio::time::timeout(stall, notified).await.is_err()
-                        && !done.load(Ordering::Acquire)
+                        && !handles.done.load(Ordering::Acquire)
                     {
                         return;
                     }
@@ -446,7 +489,7 @@ impl ReqwestTransport {
             let guarded_send = async {
                 tokio::select! {
                     res = &mut send_fut => res.map_err(classify),
-                    _ = stall_monitor => Err(TransportError::Timeout),
+                    _ = stall_monitor => Err(TransportError::UploadStall),
                 }
             };
             match response_timeout {
@@ -512,6 +555,12 @@ impl UpstreamTransport for ReqwestTransport {
     ) -> Result<UpstreamResponse, TransportError> {
         self.send_streaming_inner(request, response_timeout, upload_stall_timeout)
             .await
+    }
+
+    fn reset_cached_clients(&self) {
+        let mut cache = self.clients.lock().unwrap();
+        cache.entries.clear();
+        cache.order.clear();
     }
 }
 
@@ -696,19 +745,21 @@ mod tests {
     #[tokio::test]
     async fn chunked_upload_stream_yields_slices_and_signals_completion() {
         let payload = Bytes::from(vec![b'x'; 25_000]);
-        let (mut stream, progress, done) = ChunkedUploadStream::new(payload.clone(), 10_000);
+        let (mut stream, handles) = ChunkedUploadStream::new(payload.clone(), 10_000);
+        assert!(!handles.started.load(Ordering::Acquire));
         let mut collected = Vec::new();
         let mut chunk_count = 0usize;
         while let Some(item) = stream.next().await {
+            assert!(handles.started.load(Ordering::Acquire));
             let chunk = item.unwrap();
             collected.extend_from_slice(&chunk);
             chunk_count += 1;
             if chunk_count < 3 {
-                progress.notified().await;
+                handles.progress.notified().await;
             }
         }
         assert_eq!(chunk_count, 3);
         assert_eq!(collected.len(), payload.len());
-        assert!(done.load(Ordering::Acquire));
+        assert!(handles.done.load(Ordering::Acquire));
     }
 }

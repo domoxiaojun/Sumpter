@@ -685,6 +685,10 @@ fn conditional_catalogs() -> &'static std::sync::Mutex<BTreeMap<String, Conditio
     CACHE.get_or_init(Default::default)
 }
 
+fn sanitize_catalog_error(error: reqwest::Error) -> String {
+    sumpter_core::config::redact_url_userinfo_in_text(&error.without_url().to_string())
+}
+
 /// Scope by transport identity as well as the exact URL and header bytes.
 async fn send_catalog_request(
     client: &reqwest::Client,
@@ -692,7 +696,7 @@ async fn send_catalog_request(
     scope: &str,
 ) -> Result<reqwest::Response, String> {
     use sha2::{Digest, Sha256};
-    let mut request = request.build().map_err(|e| e.to_string())?;
+    let mut request = request.build().map_err(sanitize_catalog_error)?;
     let mut digest = Sha256::new();
     for bytes in [scope.as_bytes(), request.url().as_str().as_bytes()] {
         digest.update(bytes.len().to_be_bytes());
@@ -722,7 +726,10 @@ async fn send_catalog_request(
             .headers_mut()
             .insert(reqwest::header::IF_NONE_MATCH, entry.etag.clone());
     }
-    let response = client.execute(request).await.map_err(|e| e.to_string())?;
+    let response = client
+        .execute(request)
+        .await
+        .map_err(sanitize_catalog_error)?;
     if response.status() == StatusCode::NOT_MODIFIED {
         let cached = cached.ok_or_else(|| "目录返回 304 但没有匹配的缓存".to_string())?;
         if let Some(entry) = conditional_catalogs().lock().unwrap().get_mut(&key) {
@@ -829,8 +836,9 @@ impl ModelCatalogScheduler {
     }
 
     pub fn start(self) -> tokio::task::JoinHandle<()> {
+        let task_guard = self.engine.track_background_task();
         tokio::spawn(async move {
-            let _task_guard = self.engine.track_background_task();
+            let _task_guard = task_guard;
             let shutdown = self.engine.shutdown_token();
             let mut notices = self.engine.subscribe();
             let mut startup = true;
@@ -1362,7 +1370,7 @@ async fn fetch_inner(
             .ok_or_else(|| "baseURL 缺少有效端口".to_string())?;
         builder = builder.resolve(host, std::net::SocketAddr::new(ip, port));
     }
-    let client = builder.build().map_err(|error| error.to_string())?;
+    let client = builder.build().map_err(sanitize_catalog_error)?;
     let cache_scope = endpoint_fingerprint(endpoint);
     let probes =
         crate::request_build::model_catalog_probes(endpoint.protocol, &endpoint.user_agent);
@@ -1390,13 +1398,11 @@ async fn fetch_inner(
                     url.query_pairs_mut().append_pair("pageSize", "1000");
                 }
                 let mut request = client.get(url.clone());
-                for (header, value) in crate::request_build::model_catalog_probe_headers(probe) {
-                    request = request.header(header, value);
-                }
-                for (header, value) in &auth {
-                    request = request.header(*header, value.as_str());
-                }
-                request = apply_catalog_custom_headers(request, &endpoint.custom_headers);
+                request = request.headers(build_catalog_headers(
+                    probe,
+                    &auth,
+                    &endpoint.custom_headers,
+                ));
                 request = request.timeout(remaining.min(Duration::from_secs(3)));
                 match send_catalog_request(&client, request, &cache_scope).await {
                     Ok(response) if response.status() == StatusCode::OK => {
@@ -1471,9 +1477,14 @@ async fn fetch_inner(
                                             let mut capability_url = url.clone();
                                             capability_url.set_query(Some("client_version=cpa"));
                                             let budget = probe_deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
-                                            let mut request = client.get(capability_url).timeout(budget);
-                                            for (header, value) in crate::request_build::model_catalog_probe_headers(probe) { request = request.header(header, value); }
-                                            for (header, value) in &auth { request = request.header(*header, value.as_str()); }
+                                            let request = client
+                                                .get(capability_url)
+                                                .timeout(budget)
+                                                .headers(build_catalog_headers(
+                                                    probe,
+                                                    &auth,
+                                                    &endpoint.custom_headers,
+                                                ));
                                             let enrichment = async {
                                                 let response = send_catalog_request(&client, request, &cache_scope).await.ok()?;
                                                 if response.status() != StatusCode::OK { return None; }
@@ -1532,7 +1543,8 @@ async fn read_body(response: reqwest::Response) -> Result<Bytes, String> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("读取响应失败 {error}"))?;
+        let chunk =
+            chunk.map_err(|error| format!("读取响应失败 {}", sanitize_catalog_error(error)))?;
         if body.len().saturating_add(chunk.len()) > MAX_MODEL_CATALOG_BYTES {
             return Err(format!("响应过大(>{} KiB)", MAX_MODEL_CATALOG_BYTES / 1024));
         }
@@ -1577,23 +1589,45 @@ pub fn model_catalog_paths_for_protocol(
 
 // Page tokens are opaque values, never URLs. Keep the same endpoint, headers,
 // deadline and response/item bounds for every page; never return a partial list.
-fn apply_catalog_custom_headers(
-    mut request: reqwest::RequestBuilder,
+fn build_catalog_headers(
+    probe: &crate::request_build::ModelCatalogProbe,
+    auth: &[(&'static str, String)],
     custom_headers: &std::collections::BTreeMap<String, String>,
-) -> reqwest::RequestBuilder {
+) -> reqwest::header::HeaderMap {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (name, value) in crate::request_build::model_catalog_probe_headers(probe) {
+        if let (Ok(k), Ok(v)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&value),
+        ) {
+            map.insert(k, v);
+        }
+    }
     for (name, value) in custom_headers {
         let key = name.trim();
         let val = value.trim();
-        if key.is_empty()
-            || key.chars().any(char::is_control)
-            || val.chars().any(char::is_control)
+        if !sumpter_core::config::is_valid_http_header_name(key)
+            || !sumpter_core::config::is_valid_http_header_value(val)
             || sumpter_core::config::is_forbidden_custom_header(key)
         {
             continue;
         }
-        request = request.header(key, val);
+        if let (Ok(k), Ok(v)) = (
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+            reqwest::header::HeaderValue::from_str(val),
+        ) {
+            map.insert(k, v);
+        }
     }
-    request
+    for (name, value) in auth {
+        if let (Ok(k), Ok(v)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            map.insert(k, v);
+        }
+    }
+    map
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1635,16 +1669,10 @@ async fn read_catalog_pages(
         }
         let mut next_url = url.clone();
         next_url.query_pairs_mut().append_pair("pageToken", &token);
-        let mut request = client
+        let request = client
             .get(next_url)
-            .timeout(remaining.min(Duration::from_secs(3)));
-        for (name, value) in crate::request_build::model_catalog_probe_headers(probe) {
-            request = request.header(name, value);
-        }
-        for (name, value) in auth {
-            request = request.header(*name, value);
-        }
-        request = apply_catalog_custom_headers(request, custom_headers);
+            .timeout(remaining.min(Duration::from_secs(3)))
+            .headers(build_catalog_headers(probe, auth, custom_headers));
         let response = send_catalog_request(client, request, cache_scope)
             .await
             .map_err(|_| "Gemini 模型目录分页请求失败".to_string())?;

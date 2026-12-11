@@ -165,18 +165,14 @@ impl RelayState {
             }
             return;
         }
-        // SSE 流逐行提取包含 compaction 密文的事件帧，避免长响应累积整段正文内存。
-        let mut pending_lines: Vec<Vec<u8>> = Vec::new();
+        // SSE 流按完整事件块（空行分隔）提取 compaction 密文，支持多行 `data:` 帧。
+        let mut completed_events: Vec<Vec<u8>> = Vec::new();
         if let Some(buffer) = &mut self.compaction_seal_buffer {
             for &byte in data {
-                if byte == b'\n' {
-                    if self.compaction_seal_line_overflow {
-                        buffer.clear();
-                        self.compaction_seal_line_overflow = false;
-                    } else if !buffer.is_empty() {
-                        pending_lines.push(std::mem::take(buffer));
-                    }
-                } else if !self.compaction_seal_line_overflow {
+                if byte == b'\r' {
+                    continue;
+                }
+                if !self.compaction_seal_line_overflow {
                     if buffer.len() < MAX_COMPACTION_CAPTURE_BYTES {
                         buffer.push(byte);
                     } else {
@@ -184,13 +180,31 @@ impl RelayState {
                         self.compaction_seal_line_overflow = true;
                     }
                 }
+                if byte == b'\n' {
+                    if self.compaction_seal_line_overflow {
+                        // Reset overflow on blank-line boundary `\n\n`.
+                        if buffer.last() == Some(&b'\n') {
+                            buffer.clear();
+                            self.compaction_seal_line_overflow = false;
+                        } else {
+                            buffer.push(b'\n');
+                        }
+                    } else if buffer.ends_with(b"\n\n") {
+                        let event = std::mem::take(buffer);
+                        if event.len() > 2 {
+                            completed_events.push(event);
+                        }
+                    }
+                }
             }
         }
         if let Some(endpoint_id) = self.compaction_seal_endpoint_id.as_deref() {
-            for line in pending_lines {
-                self.guard
-                    .engine
-                    .register_compaction_seals_from_response(&line, true, endpoint_id);
+            for event in completed_events {
+                self.guard.engine.register_compaction_seals_from_response(
+                    &event,
+                    true,
+                    endpoint_id,
+                );
             }
         }
     }
@@ -398,6 +412,12 @@ async fn read_next(state: &mut RelayState) -> Result<Option<Bytes>, StreamReadEr
 impl Drop for RelayState {
     fn drop(&mut self) {
         if self.finished {
+            if !self.upstream_eof && tokio::runtime::Handle::try_current().is_ok() {
+                self.upstream_eof = true;
+                let upstream =
+                    std::mem::replace(&mut self.upstream, futures_util::stream::empty().boxed());
+                spawn_bounded_upstream_drain(upstream);
+            }
             return;
         }
         let Some(terminal) = self.delivered_terminal.take() else {
@@ -1004,6 +1024,7 @@ impl Engine {
                     || name.eq_ignore_ascii_case("content-length")
                     || name.eq_ignore_ascii_case("x-sumpter-request-id")
                     || name.eq_ignore_ascii_case("retry-after")
+                    || name.eq_ignore_ascii_case("retry-after-ms")
                 {
                     continue;
                 }
@@ -1031,7 +1052,7 @@ impl Engine {
                 }
             }
             if config.retry.pass_through_retry_delay
-                && let Some(seconds) = response_retry_after
+                && let Some(seconds) = response_retry_after.filter(|s| s.is_finite() && *s > 0.0)
             {
                 let capped = seconds.min(
                     config

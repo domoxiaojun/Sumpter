@@ -618,7 +618,9 @@ pub fn observe(
     let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     if method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("GET") {
         let endpoint_kind = match path {
-            "/v1/responses/compact" | "/responses/compact" => Some("compaction"),
+            "/v1/responses/compact"
+            | "/responses/compact"
+            | "/backend-api/codex/responses/compact" => Some("compaction"),
             "/v1/messages/count_tokens" => Some("token_count"),
             "/v1/images/generations" => Some("image_generation"),
             "/v1/images/edits" => Some("image_edit"),

@@ -34,6 +34,15 @@ function isDefaultLimits(limits) {
   return Object.entries(DEFAULT_LIMITS).every(([key, def]) => (limits[key] ?? def) === def);
 }
 
+function isDefaultQuota(quota) {
+  if (!quota || typeof quota !== 'object') return true;
+  const models = Array.isArray(quota.allowedModels) ? quota.allowedModels.filter((item) => String(item ?? '').trim()) : [];
+  return models.length === 0
+    && (quota.requestsPerMinute ?? 0) === 0
+    && (quota.requestsPerDay ?? 0) === 0
+    && (quota.tokensPerDay ?? 0) === 0;
+}
+
 export function pruneEndpointPolicy(endpoint) {
   if (!endpoint || typeof endpoint !== 'object') return null;
   const limits = { ...DEFAULT_LIMITS, ...(endpoint.limits || {}) };
@@ -45,10 +54,14 @@ export function pruneEndpointPolicy(endpoint) {
       protocolModels[protocolKey] = cleaned;
     }
   }
-  if (isDefaultLimits(limits) && Object.keys(models).length === 0 && Object.keys(protocolModels).length === 0) {
+  const hasQuota = !isDefaultQuota(endpoint.quota);
+  if (isDefaultLimits(limits) && !hasQuota && Object.keys(models).length === 0 && Object.keys(protocolModels).length === 0) {
     return null;
   }
   const result = { limits, models };
+  if (hasQuota) {
+    result.quota = structuredClone(endpoint.quota);
+  }
   if (Object.keys(protocolModels).length > 0) {
     result.protocolModels = protocolModels;
   }
@@ -88,4 +101,4 @@ export function validateRequestPolicy(value) {
 }
 
 export const traceActions = { plan: '规划', candidate: '候选', affinity: '会话归属', rule: '分流规则', queue: '排队', attempt: '发送上游', headers: '响应头', buffer: '缓冲', failure: '失败分类', skip: '跳过', admission_rejected: '本地限流', retry_scheduled: '计划重试', retry_wait: '重试等待', stop: '停止', first_chunk: '首个响应块', complete: '完成' };
-export const traceReasons = { configured_candidates: '按配置选择候选', native: '原生转发', translated: '协议转换', admitted: '获得发送名额', send: '开始发送', received: '已收到响应头', first_chunk_received: '已收到响应块', transport_error: '连接失败', terminal: '已收到终态', first_output: '开始实时转发', time_budget: '达到缓冲时限', global_buffer_budget: '达到总缓冲额度', chunk_budget: '达到响应块数上限', byte_budget: '达到单流缓冲额度', quota_exhausted: '额度耗尽', credential: '鉴权错误', model_unsupported: '模型不支持', rate_limit: '暂时限流', upstream_error: '上游错误', queue_full: '队列已满', queue_timeout: '排队超时', attempt_budget: '达到总尝试上限', response_wait_timeout: '代理响应等待达到上限', no_response_retry_exhausted: '连续未收到响应，已停止向该入口重试', backoff: '退避', wait_completed: '等待结束', same_group_capacity: '优先选择同组空闲入口', session_group: '从当前会话调度组开始', idle_timeout: '缓冲期间流空闲超时', missing_terminal: '上游未发送终态', retryable_terminal: '可重试的协议错误', failed: '失败', finished: '结束', cancelled: '已取消' };
+export const traceReasons = { configured_candidates: '按配置选择候选', native: '原生转发', translated: '协议转换', admitted: '获得发送名额', send: '开始发送', received: '已收到响应头', first_chunk_received: '已收到响应块', transport_error: '连接失败', terminal: '已收到终态', first_output: '开始实时转发', time_budget: '达到缓冲时限', global_buffer_budget: '达到总缓冲额度', chunk_budget: '达到响应块数上限', byte_budget: '达到单流缓冲额度', quota_exhausted: '额度耗尽', credential: '鉴权错误', model_unsupported: '模型不支持', model_not_allowed: '模型不在白名单', rate_limit: '暂时限流', rate_limit_exceeded: '每分钟限流超限', daily_request_quota_exceeded: '日请求配额超限', daily_token_quota_exceeded: '日 Token 配额超限', upstream_error: '上游错误', queue_full: '队列已满', queue_timeout: '排队超时', attempt_budget: '达到总尝试上限', response_wait_timeout: '代理响应等待达到上限', no_response_retry_exhausted: '连续未收到响应，已停止向该入口重试', backoff: '退避', wait_completed: '等待结束', same_group_capacity: '优先选择同组空闲入口', session_group: '从当前会话调度组开始', idle_timeout: '缓冲期间流空闲超时', missing_terminal: '上游未发送终态', retryable_terminal: '可重试的协议错误', failed: '失败', finished: '结束', cancelled: '已取消' };
