@@ -4,6 +4,17 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.95] - 2026-12-11
+
+### 问题修复
+
+- Responses 流保护默认策略由 `complete`（整条缓冲到终态）调整为 `prelude`（前奏保护）：仅在首个业务输出前缓冲以支持前奏阶段透明重试，一旦收到首个正文、思考或工具事件即实时流式下发，恢复 pi 等客户端在 `/v1/responses` 下的实时 `tok/s` 与思考计时并消除整轮缓冲延迟；同步更新 Rust core、WebUI、macOS App、示例配置（`config.example.json`）、「填入交互预设」默认值及说明文案。
+- 修复 `request_allows_retry` / `value_allows_retry` 的重放安全校验边界：兼容显式 `"background": null` / `"tools": null` 与只读 `GET`/`HEAD`/`OPTIONS` 空正文，补齐 `local_shell`、`tool_search`、`web_search_preview_2025_03_11` 与保守递归校验内部工具的 `namespace` 支持；同时保留对 `mcp`/`shell`/`computer_use_preview`/未知服务端工具及 `background: true` 的流式与服务端故障重放禁令，仅允许对明确的执行前拒绝（HTTP `401`/`402`/`403`/`429`）按策略重试或切换候选入口。
+
+### 验证与边界
+
+- 按本次发版指令跳过本地编译与测试；已完成代码静态核对、WebUI 静态资源构建（`platforms/linux/web/`）、文档与元数据同步及 `rustfmt` 格式检查，完整 Rust / Swift / WebUI 测试、多平台打包、macOS 签名公证与容器镜像发布交由 GitHub Actions `CI` 与 `Release` 工作流执行。既有的本地配置若显式保存了 `"streamProtection": "complete"`，仍需在请求策略中切换为前奏保护或手动修改配置。
+
 ## [0.4.94] - 2026-12-11
 
 ### 新增特性
