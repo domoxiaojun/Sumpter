@@ -4,6 +4,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.94] - 2026-12-11
+
+### 新增特性
+
+- 新增内存态实时 TPS 与流阶段遥测：引擎通过 15 × 200ms（3 秒）滑动窗口实时估算每条活跃流的输出速度与当前聚合吞吐，优先使用 Gemini 实时用量、其余方言使用启发式文本估算，并经 Linux / macOS Admin SSE 按 400ms 间隔推送 `live-telemetry` 事件（无活跃流时不推送，不额外写 SQLite）。
+- Linux WebUI「今日事件与遥测日志」与 macOS「最近事件」及事件详情同步展示活跃流聚合吞吐、进行中请求实时状态（等待首字 / 实时 TPS / 工具执行中 / 停顿）、有效输出窗口与扣除说明。
+
+### 问题修复
+
+- 修复隐式思考 Token 未流式输出导致的 TPS 虚高问题：`StreamTrace` 新增 `reasoningOutputObserved` 标记，未观测到思考流时从速度分子中扣除 `reasoningTokens`；SQLite `runtime_events` 原地增补可空列 `output_speed_tokens`（保持 `SCHEMA_VERSION = 5` 与 `PROJECTION_VERSION = 11` 不变），并将 `output_generation_rollup` 升级至 `3` 以自动重建小时级聚合。
+- 扣除服务端内置工具执行等待时长，并拒绝 2 批短突发失真样本（首包占比 > 85% 且跨度 < 250ms）。
+- 修复透传路由方言识别、`completed_at` 毫秒级时间戳解析与非 Gemini 压缩流客户端提前关闭时的样本保留策略；兜底平均速度按 `providerResponseDurationMS` → `upstreamDurationMS` → `durationMS` 优先并排除 0 输出记录。
+
+### 验证与边界
+
+- 配置 schema v7 与运行统计 SQLite `SCHEMA_VERSION = 5` 保持原地兼容；本机已通过 Rust 1.88.0 workspace 全量检查、WebUI 测试与构建、macOS SwiftUI App 编译测试以及文档与发布元数据契约检查。跨平台发布包、macOS 签名公证与容器镜像由 GitHub Actions `Release` 工作流构建与发布。
+
 ## [0.4.93] - 2026-11-30
 
 ### 问题修复
