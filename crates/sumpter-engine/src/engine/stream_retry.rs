@@ -1,12 +1,14 @@
 //! Bounded buffering before committing a retry-enabled Responses stream to the client.
 
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use sumpter_core::stream_terminal::{
     ResponsesRetryProbe, SseDialect, SseTerminalTracker, StreamRetryDecision, StreamRetryError,
 };
+use tokio::time::Instant;
 
 use super::admission::BufferBudget;
 use crate::outbound::UpstreamResponse;
@@ -140,7 +142,7 @@ pub(super) async fn buffer_response_until_terminal(
         .then(|| started + Duration::from_secs(policy.stream_buffer_seconds as u64));
     let mut retry_probe = ResponsesRetryProbe::default();
     let mut terminal_tracker = SseTerminalTracker::new(SseDialect::OpenAiResponses);
-    let mut buffered = Vec::new();
+    let mut buffered = VecDeque::new();
     let mut prefix = Vec::new();
     let mut bytes = 0usize;
     let mut last_read_at = Instant::now();
@@ -153,7 +155,7 @@ pub(super) async fn buffer_response_until_terminal(
         let deadline = idle_deadline.into_iter().chain(buffer_deadline).min();
         let next = match deadline {
             Some(deadline) => {
-                match tokio::time::timeout_at(deadline.into(), response.stream.next()).await {
+                match tokio::time::timeout_at(deadline, response.stream.next()).await {
                     Ok(item) => item,
                     Err(_) => {
                         if buffer_deadline.is_some_and(|limit| {
@@ -180,7 +182,7 @@ pub(super) async fn buffer_response_until_terminal(
             Some(Ok(chunk)) => {
                 bytes = bytes.saturating_add(chunk.len());
                 prefix.push(chunk.clone());
-                buffered.push(Ok(chunk.clone()));
+                buffered.push_back(Ok(chunk.clone()));
                 let reserved = lease.reserve(
                     chunk.len().saturating_add(96),
                     policy.max_buffered_mib as usize * 1024 * 1024,
@@ -220,7 +222,7 @@ pub(super) async fn buffer_response_until_terminal(
             }
             Some(Err(error)) => {
                 release_reason = "transport_error";
-                buffered.push(Err(error));
+                buffered.push_back(Err(error));
                 prelude_error = Some(StreamRetryError {
                     code: "stream_interrupted_before_completion".into(),
                     retry_after: Vec::new(),
@@ -238,13 +240,22 @@ pub(super) async fn buffer_response_until_terminal(
         }
     }
 
-    let upstream = stream::iter(buffered).chain(response.stream).boxed();
-    response.stream = stream::unfold((upstream, lease), |(mut upstream, lease)| async move {
-        upstream
-            .next()
-            .await
-            .map(|chunk| (chunk, (upstream, lease)))
-    })
+    let lease = (!buffered.is_empty()).then_some(lease);
+    response.stream = stream::unfold(
+        (buffered, lease, response.stream),
+        |(mut buffered, mut lease, mut upstream)| async move {
+            if let Some(item) = buffered.pop_front() {
+                if buffered.is_empty() {
+                    lease = None;
+                }
+                return Some((item, (buffered, lease, upstream)));
+            }
+            upstream
+                .next()
+                .await
+                .map(|chunk| (chunk, (buffered, None, upstream)))
+        },
+    )
     .boxed();
     ProbedResponse {
         release_reason,
@@ -537,5 +548,56 @@ mod tests {
             .unwrap();
         assert_eq!(third, tail);
         assert!(probed.response.stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn buffer_lease_is_released_immediately_after_buffered_prefix_drains() {
+        let budget = Arc::new(BufferBudget::default());
+        let (sender, receiver) =
+            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, TransportError>>();
+        let upstream = UpstreamResponse {
+            status: 200,
+            headers: vec![],
+            stream: stream::unfold(receiver, |mut receiver| async move {
+                receiver.recv().await.map(|v| (v, receiver))
+            })
+            .boxed(),
+        };
+        sender
+            .send(Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.created\",\"response\":{\"output\":[]}}\n\n",
+            )))
+            .unwrap();
+        sender
+            .send(Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            )))
+            .unwrap();
+
+        let policy = RequestPolicy {
+            max_buffered_mib: 1,
+            ..Default::default()
+        };
+        let mut probed = tokio::time::timeout(
+            Duration::from_secs(1),
+            buffer_response_until_terminal(upstream, None, &policy, &budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probed.release_reason, "first_output");
+
+        let max_bytes = 1024 * 1024;
+        // 未开始消费已缓冲分片前，BufferLease 仍占用全局配额。
+        assert!(!budget.lease().reserve(max_bytes, max_bytes));
+
+        let _ = probed.response.stream.next().await.unwrap().unwrap();
+        assert!(!budget.lease().reserve(max_bytes, max_bytes));
+
+        // 消费完最后一个已缓冲分片后，即便上游后续仍在挂起，配额也必须立即归零释放。
+        let _ = probed.response.stream.next().await.unwrap().unwrap();
+        assert!(
+            budget.lease().reserve(max_bytes, max_bytes),
+            "buffer lease must drop once buffered prefix is consumed"
+        );
     }
 }

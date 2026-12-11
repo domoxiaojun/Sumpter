@@ -739,10 +739,12 @@ impl PriceBook {
         upstream_model: Option<&str>,
         timestamp: f64,
     ) -> Option<&ResolvedRateEntry> {
-        let manual_models = [effective_model, upstream_model];
+        let effective_keys = effective_model.map(candidate_lookup_keys);
+        let upstream_keys = upstream_model.map(candidate_lookup_keys);
+        let manual_keys = [effective_keys.as_deref(), upstream_keys.as_deref()];
         if let Some(endpoint) = endpoint_id.filter(|id| !id.is_empty()) {
-            for candidate_model in manual_models.into_iter().flatten() {
-                for key in candidate_lookup_keys(candidate_model) {
+            for keys in manual_keys.into_iter().flatten() {
+                for key in keys {
                     let scoped_key = format!("{endpoint}\u{1f}{key}");
                     if let Some(entries) = self.manual_scoped.get(&scoped_key)
                         && let Some(hit) = entries
@@ -754,14 +756,14 @@ impl PriceBook {
                 }
             }
             if let Some(wildcards) = self.manual_scoped_wildcards.get(endpoint)
-                && let Some(hit) = resolve_wildcard(wildcards, manual_models, timestamp)
+                && let Some(hit) = resolve_wildcard(wildcards, &manual_keys, timestamp)
             {
                 return Some(hit);
             }
         }
-        for candidate_model in manual_models.into_iter().flatten() {
-            for key in candidate_lookup_keys(candidate_model) {
-                if let Some(entries) = self.manual_global.get(&key)
+        for keys in manual_keys.into_iter().flatten() {
+            for key in keys {
+                if let Some(entries) = self.manual_global.get(key)
                     && let Some(hit) = entries
                         .iter()
                         .find(|entry| matches_effective_window(entry, timestamp))
@@ -770,16 +772,16 @@ impl PriceBook {
                 }
             }
         }
-        if let Some(hit) = resolve_wildcard(&self.manual_global_wildcards, manual_models, timestamp)
+        if let Some(hit) = resolve_wildcard(&self.manual_global_wildcards, &manual_keys, timestamp)
         {
             return Some(hit);
         }
         // Official baseline catalog: prefer actual upstream billed model when known,
         // falling back to effective_model when upstream_model is an opaque relay alias.
-        let official_models = [upstream_model, effective_model];
-        for candidate_model in official_models.into_iter().flatten() {
-            for key in candidate_lookup_keys(candidate_model) {
-                if let Some(hit) = self.official.get(&key) {
+        let official_keys = [upstream_keys.as_deref(), effective_keys.as_deref()];
+        for keys in official_keys.into_iter().flatten() {
+            for key in keys {
+                if let Some(hit) = self.official.get(key) {
                     return Some(hit);
                 }
             }
@@ -790,14 +792,13 @@ impl PriceBook {
 
 fn resolve_wildcard<'a>(
     wildcards: &'a [(String, ResolvedRateEntry)],
-    models: [Option<&str>; 2],
+    model_keys: &[Option<&[String]>],
     timestamp: f64,
 ) -> Option<&'a ResolvedRateEntry> {
     if wildcards.is_empty() {
         return None;
     }
-    for candidate_model in models.into_iter().flatten() {
-        let keys = candidate_lookup_keys(candidate_model);
+    for keys in model_keys.iter().flatten() {
         let mut best: Option<((usize, usize), &'a ResolvedRateEntry)> = None;
         for (prefix, entry) in wildcards {
             if !matches_effective_window(entry, timestamp) {

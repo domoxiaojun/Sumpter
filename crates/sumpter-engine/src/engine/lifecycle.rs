@@ -19,6 +19,7 @@ pub trait Lifecycle: Send + Sync {
 }
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use sumpter_core::config::AppConfig;
@@ -64,7 +65,24 @@ impl Engine {
     }
 
     pub async fn model_catalog_status(&self) -> ModelCatalogStatus {
-        ModelCatalogScheduler::new(self.clone()).status().await
+        self.inner.model_catalog_status.read().unwrap().clone()
+    }
+
+    pub fn endpoint_catalog_attempted_at(&self, endpoint_id: &str) -> String {
+        if let Some(attempted_at) = self
+            .inner
+            .catalog_attempted_at
+            .read()
+            .unwrap()
+            .get(endpoint_id)
+        {
+            return attempted_at.clone();
+        }
+        self.config()
+            .endpoint(endpoint_id)
+            .and_then(|endpoint| endpoint.catalog.as_ref())
+            .map(|catalog| catalog.attempted_at.clone())
+            .unwrap_or_default()
     }
 
     pub async fn refresh_model_catalog_now(&self) {
@@ -97,6 +115,12 @@ impl Engine {
             {
                 return Ok(CatalogApplyOutcome::Stale);
             }
+            engine
+                .inner
+                .catalog_attempted_at
+                .write()
+                .unwrap()
+                .insert(snapshot.endpoint_id.clone(), snapshot.attempted_at.clone());
             let mut catalog = endpoint.catalog.clone().unwrap_or_default();
             catalog.attempted_at = snapshot.attempted_at.clone();
             if let Some(error) = &snapshot.error {
@@ -109,7 +133,14 @@ impl Engine {
                 catalog.error.clear();
                 catalog.updated_at = snapshot.updated_at.clone();
             }
-            if endpoint.catalog.as_ref() == Some(&catalog) {
+            // 仅当实质目录内容、来源、状态或错误信息变更时才写盘；忽略纯时间戳变化。
+            let unchanged = endpoint.catalog.as_ref().is_some_and(|existing| {
+                existing.models == catalog.models
+                    && existing.source == catalog.source
+                    && existing.status == catalog.status
+                    && existing.error == catalog.error
+            });
+            if unchanged {
                 engine.publish_endpoint_capabilities(&snapshot);
                 return Ok(CatalogApplyOutcome::Unchanged);
             }
@@ -125,7 +156,7 @@ impl Engine {
                     .map_err(|error| format!("模型目录配置写盘失败: {error}"))?;
                 engine.set_last_error(outcome.durability_warning());
             }
-            let (generation, _) = engine.replace_config(next);
+            let (generation, _) = engine.replace_config_internal(next, false);
             engine.publish_endpoint_capabilities(&snapshot);
             let _ = engine
                 .inner
@@ -177,9 +208,18 @@ impl Engine {
     /// 1 秒/条数/字节阈值提交，不能在 Tokio 请求线程重复 fsync。
     pub fn spawn_stats_flusher(&self) {
         let engine = self.clone();
-        tokio::spawn(async move {
+        let shutdown = self.inner.shutdown.clone();
+        let task_guard = self.track_background_task();
+        let handle = tokio::spawn(async move {
+            let _task_guard = task_guard;
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 let flush_engine = engine.clone();
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     flush_engine.flush_session_affinity_if_dirty();
@@ -192,9 +232,63 @@ impl Engine {
                 }
             }
         });
+        self.inner.background_tasks.lock().unwrap().push(handle);
+    }
+
+    pub async fn shutdown(&self) {
+        self.inner.shutdown.cancel();
+        let handles = {
+            let mut tasks = self.inner.background_tasks.lock().unwrap();
+            std::mem::take(&mut *tasks)
+        };
+        let wait_background = async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+            while self.inner.active_background_tasks.load(Ordering::Acquire) > 0 {
+                let notified = self.inner.background_task_notify.notified();
+                if self.inner.active_background_tasks.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), wait_background)
+            .await
+            .is_err()
+        {
+            tracing::warn!("引擎后台任务在 5 秒内未全部退出，继续执行持久化收尾");
+        }
+        let engine = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = engine.flush_stats() {
+                tracing::warn!("关停统计落盘失败: {error}");
+            }
+            if let Err(error) = engine.flush_diagnostic_capture() {
+                tracing::warn!("关停诊断捕获落盘失败: {error}");
+            }
+            if let Err(error) = engine.flush_session_affinity() {
+                tracing::warn!("关停会话粘性落盘失败: {error}");
+            }
+            if let Err(error) = engine.flush_resource_bindings() {
+                tracing::warn!("关停资源绑定落盘失败: {error}");
+            }
+            if let Some(store) = engine.inner.runtime_store.get() {
+                store.shutdown();
+            }
+        })
+        .await;
     }
 
     pub fn replace_config(&self, config: AppConfig) -> (String, Vec<String>) {
+        self.replace_config_internal(config, true)
+    }
+
+    fn replace_config_internal(
+        &self,
+        config: AppConfig,
+        reset_round_robin: bool,
+    ) -> (String, Vec<String>) {
         let warnings = sumpter_core::warnings::evaluate(&config);
         let generation = config_generation(&config);
         // TTL 等调度参数跟随配置替换即时生效；粘性归属本身不动，
@@ -209,11 +303,20 @@ impl Engine {
             status.refresh_on_startup = config.model_catalog.refresh_on_startup;
             status.interval_minutes = config.model_catalog.refresh_interval_minutes;
             status.remote_metadata.enabled = config.model_catalog.remote_metadata_enabled;
+            if reset_round_robin {
+                self.inner
+                    .catalog_attempted_at
+                    .write()
+                    .unwrap()
+                    .retain(|endpoint_id, _| config.endpoint(endpoint_id).is_some());
+            }
         }
         {
             let mut state = self.inner.state.lock().unwrap();
             state.session_sticky_ttl_secs = session_sticky_ttl_secs;
-            state.round_robin_cursors.clear();
+            if reset_round_robin {
+                state.round_robin_cursors.clear();
+            }
         }
         *self.inner.generation.write().unwrap() = generation.clone();
         let _ = self.inner.notices.send(EngineNotice::ConfigReloaded {
@@ -248,5 +351,136 @@ impl Engine {
         })
         .await
         .map_err(|error| format!("配置重载任务失败: {error}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::state::RoundRobinKey;
+    use crate::model_catalog::{CatalogApplyOutcome, endpoint_fingerprint};
+    use crate::outbound::ReqwestTransport;
+    use serde_json::json;
+    use sumpter_core::config_store::ConfigDir;
+
+    #[tokio::test]
+    async fn catalog_status_is_disk_free_and_timestamp_only_updates_skip_write_and_preserve_cursors()
+     {
+        let dir = ConfigDir::new(
+            std::env::temp_dir().join(format!("sumpter-catalog-mem-{}", rand::random::<u64>())),
+        );
+        std::fs::create_dir_all(dir.model_catalog_dir()).unwrap();
+        // 故意写入无法解析的损坏 codex 元数据，验证 status 查询零磁盘加载不会解析或出错。
+        std::fs::write(
+            dir.model_catalog_dir().join("codex_client_models.json"),
+            b"{invalid json",
+        )
+        .unwrap();
+        let config = serde_json::from_value::<AppConfig>(json!({
+            "schemaVersion": 7,
+            "endpoints": [{
+                "id": "ep-a",
+                "enabled": true,
+                "baseURL": "https://synthetic.invalid",
+                "protocol": "auto",
+                "mappings": [{"clientPattern": "synthetic-model"}]
+            }]
+        }))
+        .unwrap()
+        .normalized();
+        let _ = dir.save_config(&config).unwrap();
+
+        let engine = Engine::new(
+            config.clone(),
+            Some(dir.clone()),
+            Arc::new(ReqwestTransport::new()),
+        );
+        let status = engine.model_catalog_status().await;
+        assert_eq!(status.remote_metadata.codex_revision, 1);
+
+        let rr_key = RoundRobinKey {
+            model_group_id: Some("grp".into()),
+            model: "synthetic-model".into(),
+            priority: 1,
+        };
+        engine
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .round_robin_cursors
+            .insert(rr_key.clone(), 42);
+
+        let mut snapshot = ProviderCatalogSnapshot {
+            route_capabilities: Default::default(),
+            endpoint_id: "ep-a".into(),
+            endpoint_fingerprint: endpoint_fingerprint(&config.endpoints[0]),
+            models: vec!["synthetic-model".into()],
+            source: "synthetic".into(),
+            attempted_at: "t1".into(),
+            updated_at: "u1".into(),
+            error: None,
+        };
+        assert_eq!(
+            engine
+                .apply_provider_catalog_snapshot(&snapshot)
+                .await
+                .unwrap(),
+            CatalogApplyOutcome::Applied
+        );
+        assert_eq!(engine.endpoint_catalog_attempted_at("ep-a"), "t1");
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .round_robin_cursors
+                .get(&rr_key)
+                .copied(),
+            Some(42),
+            "catalog snapshot application must preserve round-robin cursors"
+        );
+
+        let saved_bytes = std::fs::read(dir.config_path()).unwrap();
+        let saved_generation = engine.generation();
+
+        snapshot.attempted_at = "t2".into();
+        snapshot.updated_at = "u2".into();
+        assert_eq!(
+            engine
+                .apply_provider_catalog_snapshot(&snapshot)
+                .await
+                .unwrap(),
+            CatalogApplyOutcome::Unchanged
+        );
+        assert_eq!(engine.endpoint_catalog_attempted_at("ep-a"), "t2");
+        assert_eq!(engine.generation(), saved_generation);
+        assert_eq!(std::fs::read(dir.config_path()).unwrap(), saved_bytes);
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .round_robin_cursors
+                .get(&rr_key)
+                .copied(),
+            Some(42)
+        );
+
+        engine.replace_config(config);
+        assert!(
+            engine
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .round_robin_cursors
+                .is_empty()
+        );
+
+        engine.shutdown().await;
+        std::fs::remove_dir_all(dir.root).unwrap();
     }
 }

@@ -70,9 +70,37 @@ struct RelayState {
     video_session_endpoint_id: Option<String>,
     video_session_model: Option<String>,
     idle_timeout: Option<Duration>,
-    prefetched: Option<(usize, Instant)>,
+    prefetched: Option<(usize, tokio::time::Instant)>,
     guard: CompletionGuard,
     finished: bool,
+    upstream_eof: bool,
+}
+
+const UPSTREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const UPSTREAM_DRAIN_MAX_BYTES: usize = 4096;
+
+/// 当下游客户端已经拿到协议终态并结束流时，在后台有界读取上游剩余尾部字节
+/// （例如 chunked terminator 或延迟到达的尾帧），让 `reqwest` 能将连接安全归还
+/// Keep-Alive 池而完全不阻塞客户端响应完成。不携带 `CompletionGuard`。
+fn spawn_bounded_upstream_drain(mut upstream: BoxStream<'static, Result<Bytes, TransportError>>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let deadline = tokio::time::Instant::now() + UPSTREAM_DRAIN_TIMEOUT;
+        let mut drained_bytes = 0usize;
+        while drained_bytes < UPSTREAM_DRAIN_MAX_BYTES {
+            let Ok(item) = tokio::time::timeout_at(deadline, upstream.next()).await else {
+                break;
+            };
+            match item {
+                Some(Ok(chunk)) => {
+                    drained_bytes = drained_bytes.saturating_add(chunk.len());
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    });
 }
 
 impl RelayState {
@@ -90,6 +118,7 @@ impl RelayState {
         }
         let issue = self.observation_issue?;
         self.finished = true;
+        self.upstream_eof = true;
         self.held_bridge_output.clear();
         self.mark_observation_incomplete();
         self.finalize_response_metadata();
@@ -265,12 +294,11 @@ async fn read_next(state: &mut RelayState) -> Result<Option<Bytes>, StreamReadEr
     let prefetched_at = match state.prefetched.as_mut() {
         Some((remaining, _)) if *remaining > 0 => {
             *remaining -= 1;
-            return state
-                .upstream
-                .next()
-                .await
-                .transpose()
-                .map_err(StreamReadError::Upstream);
+            let next = state.upstream.next().await;
+            if !matches!(next, Some(Ok(_))) {
+                state.upstream_eof = true;
+            }
+            return next.transpose().map_err(StreamReadError::Upstream);
         }
         _ => state.prefetched.take().map(|(_, at)| at),
     };
@@ -282,10 +310,24 @@ async fn read_next(state: &mut RelayState) -> Result<Option<Bytes>, StreamReadEr
         )
         .await
         {
-            Ok(item) => item.transpose().map_err(StreamReadError::Upstream),
-            Err(_) => Err(StreamReadError::IdleTimeout(deadline)),
+            Ok(item) => {
+                if !matches!(item, Some(Ok(_))) {
+                    state.upstream_eof = true;
+                }
+                item.transpose().map_err(StreamReadError::Upstream)
+            }
+            Err(_) => {
+                state.upstream_eof = true;
+                Err(StreamReadError::IdleTimeout(deadline))
+            }
         },
-        None => next.await.transpose().map_err(StreamReadError::Upstream),
+        None => {
+            let item = next.await;
+            if !matches!(item, Some(Ok(_))) {
+                state.upstream_eof = true;
+            }
+            item.transpose().map_err(StreamReadError::Upstream)
+        }
     }
 }
 impl Drop for RelayState {
@@ -350,7 +392,7 @@ impl Engine {
         attempt_started: Instant,
         attempt_ttfb_ms: i64,
         output_timing: Option<super::output_timing::ObservedOutputTiming>,
-        prefetched: Option<(usize, Instant)>,
+        prefetched: Option<(usize, tokio::time::Instant)>,
         is_failover: bool,
         capture_attempt_id: String,
         request_declared_stop_sequences: bool,
@@ -649,6 +691,7 @@ impl Engine {
             prefetched,
             guard,
             finished: false,
+            upstream_eof: false,
         };
         let body_stream = futures_util::stream::unfold(state, move |mut st| async move {
             if st.finished {
@@ -659,6 +702,12 @@ impl Engine {
                 // safety net so Live/Video bindings (and client secrets) are
                 // not lost.
                 st.finalize_response_metadata();
+                if !st.upstream_eof {
+                    st.upstream_eof = true;
+                    let upstream =
+                        std::mem::replace(&mut st.upstream, futures_util::stream::empty().boxed());
+                    spawn_bounded_upstream_drain(upstream);
+                }
                 return None;
             }
             loop {
@@ -917,5 +966,61 @@ impl Engine {
                     &[("error", "stream_failed")],
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[tokio::test]
+    async fn bounded_upstream_drain_finishes_trailing_eof_and_times_out_stalled_streams() {
+        // 1. 尾部仍有延迟帧/EOF 时，后台排空将其消费完毕以允许 Keep-Alive 归还连接。
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, TransportError>>();
+        let trailing_stream =
+            stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }).boxed();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(Ok(Bytes::from_static(b"\n")));
+            drop(tx);
+            let _ = done_tx.send(());
+        });
+        spawn_bounded_upstream_drain(trailing_stream);
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. 卡住的上游流在超时上限（250ms）附近被丢弃，不会永久泄漏后台任务。
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let signal = DropSignal(dropped.clone());
+        let stalled = stream::once(async move {
+            let _keep = signal;
+            std::future::pending::<Result<Bytes, TransportError>>().await
+        })
+        .boxed();
+        spawn_bounded_upstream_drain(stalled);
+        let waited = tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "stalled upstream must be dropped within drain timeout"
+        );
     }
 }

@@ -569,6 +569,7 @@ pub(super) fn reset_database(
         set_meta(&transaction, key, 0)?;
     }
     transaction.commit()?;
+    crate::database::invalidate_read_pool(&inner.path);
     refresh_cached_storage(inner, connection, true)?;
     inner.state.lock().unwrap().last_commit_at = Some(now());
     Ok(generation)
@@ -748,6 +749,7 @@ pub(super) fn cleanup_before_database(
         history_generation,
     )?;
     transaction.commit()?;
+    crate::database::invalidate_read_pool(&inner.path);
     refresh_cached_storage(inner, connection, true)?;
     Ok(RuntimeCleanupMutation {
         older_than,
@@ -765,7 +767,9 @@ pub(super) fn recreate_database(
     inner: &Arc<Inner>,
     connection: &mut Connection,
 ) -> Result<i64, crate::database::Error> {
+    crate::database::invalidate_read_pool(&inner.path);
     let generation = rebuild_schema(connection)?;
+    crate::database::invalidate_read_pool(&inner.path);
     refresh_cached_storage(inner, connection, true)?;
     inner.state.lock().unwrap().last_commit_at = Some(now());
     Ok(generation)

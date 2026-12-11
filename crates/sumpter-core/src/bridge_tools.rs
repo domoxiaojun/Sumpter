@@ -66,31 +66,29 @@ pub(crate) fn validate_tools(
                 "{path}.description must be a string"
             )));
         }
-        if let Some(schema) = tool.get("input_schema") {
-            if !schema.is_object()
+        if let Some(schema) = tool.get("input_schema")
+            && (!schema.is_object()
                 || schema
                     .get("type")
-                    .is_some_and(|kind| kind.as_str() != Some("object"))
-            {
-                return Err(TranslationError::InvalidInput(format!(
-                    "{path}.input_schema must describe an object"
-                )));
-            }
+                    .is_some_and(|kind| kind.as_str() != Some("object")))
+        {
+            return Err(TranslationError::InvalidInput(format!(
+                "{path}.input_schema must describe an object"
+            )));
         }
         if target == ProviderProtocol::Gemini
             && tool.get("strict").and_then(Value::as_bool) == Some(true)
         {
             return Err(TranslationError::UnsupportedField(format!("{path}.strict")));
         }
-        if let Some(callers) = tool.get("allowed_callers") {
-            if callers
+        if let Some(callers) = tool.get("allowed_callers")
+            && callers
                 .as_array()
                 .is_none_or(|items| items.len() != 1 || items[0].as_str() != Some("direct"))
-            {
-                return Err(TranslationError::UnsupportedField(format!(
-                    "{path}.allowed_callers"
-                )));
-            }
+        {
+            return Err(TranslationError::UnsupportedField(format!(
+                "{path}.allowed_callers"
+            )));
         }
     }
     for (message_index, message) in request.messages.iter().enumerate() {

@@ -176,6 +176,10 @@ impl ResponseDecoder {
         }
     }
 
+    pub(super) fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     pub(super) fn is_compressed(&self) -> bool {
         self.compressed
     }

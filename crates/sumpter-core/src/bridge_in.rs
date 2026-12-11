@@ -20,6 +20,11 @@ use crate::model_name::{self, ReasoningEffort};
 /// 就不该假装能解 —— 把无法回放的密文当成可回放的历史送上去,比明确拒绝更危险。
 const REASONING_ENVELOPE_PREFIX: &str = "sumpter.v1.";
 
+enum DecodedReasoning {
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+}
+
 /// 把一轮推理连同签名封成不透明字符串,放进 Responses 的 `encrypted_content`。
 ///
 /// Responses 客户端会把它当作不可理解的令牌原样回传,于是下一轮能还原成 Anthropic
@@ -31,13 +36,28 @@ fn encode_reasoning_envelope(thinking: &str, signature: &str) -> String {
     )
 }
 
+fn encode_redacted_thinking_envelope(data: &str) -> String {
+    format!(
+        "{REASONING_ENVELOPE_PREFIX}{}",
+        json!({"redacted_data": data})
+    )
+}
+
 /// 解开本桥自己的封装;不是我们的格式就返回 None(调用方按无法回放处理)。
-fn decode_reasoning_envelope(encrypted: &str) -> Option<(String, String)> {
+fn decode_reasoning_envelope(encrypted: &str) -> Option<DecodedReasoning> {
     let payload = encrypted.strip_prefix(REASONING_ENVELOPE_PREFIX)?;
     let value: Value = serde_json::from_str(payload).ok()?;
+    if let Some(data) = value.get("redacted_data").and_then(Value::as_str) {
+        return Some(DecodedReasoning::Redacted {
+            data: data.to_string(),
+        });
+    }
     let thinking = value.get("thinking").and_then(Value::as_str)?;
     let signature = value.get("signature").and_then(Value::as_str)?;
-    Some((thinking.to_string(), signature.to_string()))
+    Some(DecodedReasoning::Thinking {
+        thinking: thinking.to_string(),
+        signature: signature.to_string(),
+    })
 }
 
 /// 入站客户端方言(由入站路径判定)。
@@ -926,23 +946,40 @@ pub fn responses_to_anthropic(body: &Value) -> Result<Value, String> {
                         push_block(&mut messages, "user", block);
                     }
                     "reasoning" => {
-                        // 回传的是我们上一轮封装的推理:还原成 Anthropic 的 thinking 块,
-                        // 历史推理与签名都保住。别家的推理没有可回签的签名,丢弃
-                        // (宽松转换只服务路由;真正发往异协议上游前的严格检查会拒绝)。
-                        if let Some((thinking, signature)) = item
+                        // 回传的是我们上一轮封装的推理:还原成 Anthropic 的 thinking / redacted_thinking 块,
+                        // 历史推理与签名都保住。无签名 thinking 仅放行跳过,不向 Anthropic 发空签名块。
+                        match item
                             .get("encrypted_content")
                             .and_then(Value::as_str)
                             .and_then(decode_reasoning_envelope)
                         {
-                            push_block(
-                                &mut messages,
-                                "assistant",
-                                json!({
-                                    "type": "thinking",
-                                    "thinking": thinking,
-                                    "signature": signature,
-                                }),
-                            );
+                            Some(DecodedReasoning::Thinking {
+                                thinking,
+                                signature,
+                            }) => {
+                                if !signature.is_empty() {
+                                    push_block(
+                                        &mut messages,
+                                        "assistant",
+                                        json!({
+                                            "type": "thinking",
+                                            "thinking": thinking,
+                                            "signature": signature,
+                                        }),
+                                    );
+                                }
+                            }
+                            Some(DecodedReasoning::Redacted { data }) => {
+                                push_block(
+                                    &mut messages,
+                                    "assistant",
+                                    json!({
+                                        "type": "redacted_thinking",
+                                        "data": data,
+                                    }),
+                                );
+                            }
+                            None => {}
                         }
                     }
                     _ => {}
@@ -1324,6 +1361,9 @@ enum OutItem {
         /// Anthropic 的 thinking 签名。拿到它才能把这一轮推理原样带回去。
         signature: String,
     },
+    RedactedThinking {
+        data: String,
+    },
     Tool {
         id: String,
         name: String,
@@ -1516,6 +1556,14 @@ impl ChatClientBridge {
                             },
                         ));
                     }
+                    "redacted_thinking" => {
+                        let data = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        self.items.push((index, OutItem::RedactedThinking { data }));
+                    }
                     _ => {
                         let initial = block
                             .get("text")
@@ -1670,7 +1718,7 @@ impl ChatClientBridge {
         for (_, item) in &self.items {
             match item {
                 OutItem::Text { text: piece } => text.push_str(piece),
-                OutItem::Thinking { .. } => {}
+                OutItem::Thinking { .. } | OutItem::RedactedThinking { .. } => {}
                 OutItem::Tool {
                     id,
                     name,
@@ -1861,17 +1909,27 @@ impl ResponsesClientBridge {
                 let mut item = json!({
                     "type": "reasoning",
                     "id": item_id,
-                    "summary": if completed {
+                    "summary": if completed && !text.is_empty() {
                         json!([{"type": "summary_text", "text": text}])
                     } else {
                         json!([])
                     },
                 });
-                // 把这一轮推理连同签名封成不透明载荷。Responses 客户端会把它原样回传,
-                // 下一轮才能还原成 Anthropic 的 thinking 块 —— 否则我们发出去的项会被
-                // 自己的入站检查拒收。
-                if completed && !signature.is_empty() {
+                // 把这一轮推理(含空签名摘要)封成不透明载荷。Responses 客户端会把它原样回传,
+                // 避免无签名的 summary_text 在下一轮被自己的入站检查拒收。
+                if completed && (!signature.is_empty() || !text.is_empty()) {
                     item["encrypted_content"] = json!(encode_reasoning_envelope(text, signature));
+                }
+                item
+            }
+            OutItem::RedactedThinking { data } => {
+                let mut item = json!({
+                    "type": "reasoning",
+                    "id": item_id,
+                    "summary": [],
+                });
+                if completed && !data.is_empty() {
+                    item["encrypted_content"] = json!(encode_redacted_thinking_envelope(data));
                 }
                 item
             }
@@ -1964,6 +2022,16 @@ impl ResponsesClientBridge {
                         OutItem::Thinking {
                             text: String::new(),
                             signature: String::new(),
+                        },
+                    ),
+                    "redacted_thinking" => (
+                        format!("rs_{}_{output_index}", self.id),
+                        OutItem::RedactedThinking {
+                            data: block
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
                         },
                     ),
                     _ => (
@@ -2110,7 +2178,7 @@ impl ResponsesClientBridge {
                                 "arguments": args,
                             })));
                         }
-                        OutItem::Thinking { .. } => {}
+                        OutItem::Thinking { .. } | OutItem::RedactedThinking { .. } => {}
                     }
                     out.extend(responses_frame(&json!({
                         "type": "response.output_item.done",

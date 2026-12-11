@@ -442,20 +442,46 @@ pub fn try_make_gemini_body(
     effort: Option<ReasoningEffort>,
     replay: Option<&GeminiReplay>,
 ) -> Result<Value, TranslationError> {
+    try_make_gemini_body_with_history(
+        request,
+        effort,
+        replay.map(std::slice::from_ref).unwrap_or(&[]),
+    )
+}
+
+/// Anthropic 中间格式 → Gemini 请求体（支持多轮 `thoughtSignature` 历史回放）。
+pub fn try_make_gemini_body_with_history(
+    request: &RoutingRequest,
+    effort: Option<ReasoningEffort>,
+    history: &[GeminiReplay],
+) -> Result<Value, TranslationError> {
     crate::bridge_tools::validate_tools(request, crate::config::ProviderProtocol::Gemini)?;
     crate::bridge_tools::validate_choice(request)?;
     crate::bridge::validate_output_config_for_target(
         request,
         crate::config::ProviderProtocol::Gemini,
     )?;
-    // 只有**最后**一轮带工具调用的 assistant 消息才需要回放签名:那正是上一轮
-    // 上游刚签发、且客户端即将回传结果的那一轮。
-    let replay_turn = replay.and_then(|_| {
-        request
-            .messages
-            .iter()
-            .rposition(|message| message.role == "assistant" && has_tool_use(&message.content))
-    });
+    // 从最新一轮带工具调用的 assistant 消息开始往回配对每轮对应的真实 Gemini replay，
+    // 确保多轮/并行工具调用都能拿到准确且未过期的签名，同时兼容单条 replay 只回放最后一轮的语义。
+    let mut matched_replays: Vec<Option<&GeminiReplay>> = vec![None; request.messages.len()];
+    if !history.is_empty() {
+        let mut history_end = history.len();
+        for msg_idx in (0..request.messages.len()).rev() {
+            let message = &request.messages[msg_idx];
+            if message.role == "assistant"
+                && has_tool_use(&message.content)
+                && let Some(pos) = history[..history_end]
+                    .iter()
+                    .rposition(|replay| replay.matches_tool_use(&message.content))
+            {
+                matched_replays[msg_idx] = Some(&history[pos]);
+                history_end = pos;
+                if history_end == 0 {
+                    break;
+                }
+            }
+        }
+    }
     let mut contents: Vec<Value> = Vec::new();
     // Gemini only has a top-level instruction field. Keep every instruction
     // in source order, including compatibility messages, without turning it
@@ -481,13 +507,8 @@ pub fn try_make_gemini_body(
                 )));
             }
         };
-        // 命中回放:整轮用真实 parts(含签名)替换重建结果。
         let mut parts = anthropic_blocks_to_parts(&message.content, &path, &tool_names)?;
-        // 回放只搬运签名本身:正文与顺序仍走正常重建 —— 整轮替换会把上游分片
-        // 累积的文本一起覆盖掉,而匹配又要求逐字相同,等于两边都不成立。
-        if let Some(replay) = replay.filter(|replay| {
-            Some(index) == replay_turn && replay.matches_tool_use(&message.content)
-        }) {
+        if let Some(replay) = matched_replays[index] {
             apply_replay_signatures(&mut parts, replay);
         }
         if parts.is_empty() {
@@ -803,24 +824,45 @@ fn anthropic_blocks_to_parts(
 
 /// 把回放里的真实签名贴到重建出的 functionCall 上。
 ///
-/// 位置由工具调用在各自序列中的出现顺序决定:调用方已经用
-/// [`GeminiReplay::matches_tool_use`] 确认过名称与入参逐字对应。签名只搬不造 ——
-/// 回放里没有对应项时就不写这个字段。
-fn apply_replay_signatures(parts: &mut [Value], replay: &GeminiReplay) {
-    let signatures: Vec<&Value> = replay
+/// 按各 `functionCall` 的槽位严格一一对齐，不跨槽错位；若本轮所有 `functionCall`
+/// 都没有独立签名但上游在前置 `thought` part 中携带了 `thoughtSignature`，则保留该
+/// 带签名的 `thought` part 供多轮校验通过。签名只搬不造，缺失槽位留空。
+fn apply_replay_signatures(parts: &mut Vec<Value>, replay: &GeminiReplay) {
+    let call_signatures: Vec<Option<&Value>> = replay
         .parts
         .iter()
-        .filter_map(|part| part.get("thoughtSignature"))
+        .filter(|part| part.get("functionCall").is_some())
+        .map(|part| part.get("thoughtSignature").filter(|sig| !sig.is_null()))
         .collect();
-    let mut next = 0;
+    let mut call_index = 0usize;
+    let mut applied_call_signature = false;
     for part in parts.iter_mut() {
         if part.get("functionCall").is_none() {
             continue;
         }
-        if let Some(signature) = signatures.get(next) {
+        if let Some(Some(signature)) = call_signatures.get(call_index) {
             part["thoughtSignature"] = (*signature).clone();
+            applied_call_signature = true;
         }
-        next += 1;
+        call_index += 1;
+    }
+    if !applied_call_signature {
+        let signed_thoughts: Vec<Value> = replay
+            .parts
+            .iter()
+            .filter(|part| {
+                part.get("functionCall").is_none()
+                    && part.get("thought").and_then(Value::as_bool) == Some(true)
+                    && part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|sig| !sig.is_empty())
+            })
+            .cloned()
+            .collect();
+        if !signed_thoughts.is_empty() {
+            parts.splice(0..0, signed_thoughts);
+        }
     }
 }
 
@@ -947,12 +989,14 @@ pub struct GeminiStreamBridge {
     saw_finish: bool,
     /// 当前开着的文本块索引。
     text_block_index: Option<usize>,
+    /// 当前开着的 thinking 块索引。
+    thinking_block_index: Option<usize>,
+    /// 已收到的 thinking 块 `(thinking, signature)`，供非流式输出与签名闭合。
+    thinking_blocks: Vec<(String, String)>,
     next_block_index: usize,
     /// 已开出的工具块(按声明顺序)。
     tool_blocks: Vec<ToolBlock>,
-    /// 本轮上游真实返回的 `functionCall` parts(含 `thoughtSignature`),供 engine 回放。
-    ///
-    /// 只收 functionCall，逐块保留工具调用及其签名。
+    /// 本轮上游真实返回的 `functionCall` 或含 `thoughtSignature` 的 parts,供 engine 回放。
     replay_parts: Vec<Value>,
 }
 
@@ -981,6 +1025,8 @@ impl GeminiStreamBridge {
             stop_reason: "end_turn",
             saw_finish: false,
             text_block_index: None,
+            thinking_block_index: None,
+            thinking_blocks: Vec::new(),
             next_block_index: 0,
             tool_blocks: Vec::new(),
             replay_parts: Vec::new(),
@@ -993,11 +1039,16 @@ impl GeminiStreamBridge {
         &self.replay_parts
     }
 
-    /// 逐块累积本轮的 functionCall 部分。同一调用若被上游重复下发(相邻且内容相同)
-    /// 只保留一份,避免匹配时多出并不存在的调用。
+    /// 逐块累积本轮的 functionCall 及携带 `thoughtSignature` 的思考/正文 parts。
+    /// 同一调用若被上游重复下发(相邻且内容相同)只保留一份,避免匹配时多出并不存在的调用。
     fn collect_replay_calls(&mut self, parts: &[Value]) {
         for part in parts {
-            if part.get("functionCall").is_none() {
+            let has_call = part.get("functionCall").is_some();
+            let has_signature = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.is_empty());
+            if !has_call && !has_signature {
                 continue;
             }
             if self.replay_parts.last() == Some(part) {
@@ -1014,10 +1065,80 @@ impl GeminiStreamBridge {
         }
     }
 
+    fn open_thinking_block(&mut self, events: &mut Vec<SseEvent>) -> usize {
+        if let Some(index) = self.thinking_block_index {
+            return index;
+        }
+        self.close_text_block(events);
+        let index = self.next_block_index;
+        self.next_block_index += 1;
+        self.thinking_block_index = Some(index);
+        self.thinking_blocks.push((String::new(), String::new()));
+        if self.stream {
+            events.push(SseEvent {
+                event: "content_block_start".into(),
+                data: json!({
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                }),
+            });
+        }
+        index
+    }
+
+    fn close_thinking_block(&mut self, events: &mut Vec<SseEvent>) {
+        let Some(index) = self.thinking_block_index.take() else {
+            return;
+        };
+        if self.stream {
+            if let Some((_, sig)) = self.thinking_blocks.last()
+                && !sig.is_empty()
+            {
+                events.push(SseEvent {
+                    event: "content_block_delta".into(),
+                    data: json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "signature_delta", "signature": sig},
+                    }),
+                });
+            }
+            events.push(content_block_stop_event(index));
+        }
+    }
+
+    fn push_thinking(&mut self, delta: &str, signature: Option<&str>, events: &mut Vec<SseEvent>) {
+        let sig = signature.map(str::trim).filter(|s| !s.is_empty());
+        if delta.is_empty() && sig.is_none() {
+            return;
+        }
+        let index = self.open_thinking_block(events);
+        if let Some((stored_text, stored_sig)) = self.thinking_blocks.last_mut() {
+            if !delta.is_empty() {
+                stored_text.push_str(delta);
+            }
+            if let Some(sig) = sig {
+                *stored_sig = sig.to_string();
+            }
+        }
+        if self.stream && !delta.is_empty() {
+            events.push(SseEvent {
+                event: "content_block_delta".into(),
+                data: json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": delta},
+                }),
+            });
+        }
+    }
+
     fn open_text_block(&mut self, events: &mut Vec<SseEvent>) -> usize {
         if let Some(index) = self.text_block_index {
             return index;
         }
+        self.close_thinking_block(events);
         let index = self.next_block_index;
         self.next_block_index += 1;
         self.text_block_index = Some(index);
@@ -1045,13 +1166,23 @@ impl GeminiStreamBridge {
         events.push(text_delta_event(delta, index));
     }
 
-    fn open_tool_block(&mut self, name: &str, args: &Value, events: &mut Vec<SseEvent>) -> usize {
+    fn open_tool_block(
+        &mut self,
+        call_id: Option<&str>,
+        name: &str,
+        args: &Value,
+        events: &mut Vec<SseEvent>,
+    ) -> usize {
+        self.close_thinking_block(events);
         self.close_text_block(events);
         let index = self.next_block_index;
         self.next_block_index += 1;
-        // Gemini 的 functionCall 常常没有 id;按声明顺序合成一个稳定 id,让客户端的
-        // 工具结果能配回来。
-        let id = format!("gemini_call_{index}");
+        // 优先保留上游 functionCall.id；缺失时按声明顺序合成稳定 id。
+        let id = call_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("gemini_call_{index}"));
         let arguments = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
         if self.stream {
             events.push(SseEvent {
@@ -1074,6 +1205,7 @@ impl GeminiStreamBridge {
     }
 
     fn close_all_blocks(&mut self, events: &mut Vec<SseEvent>) {
+        self.close_thinking_block(events);
         self.close_text_block(events);
         if !self.stream {
             return;
@@ -1098,7 +1230,10 @@ impl GeminiStreamBridge {
         self.terminal = BridgeTerminal::Completed;
         let mut events = Vec::new();
         self.ensure_started(&mut events);
-        if self.text_block_index.is_none() && self.tool_blocks.is_empty() {
+        if self.text_block_index.is_none()
+            && self.thinking_blocks.is_empty()
+            && self.tool_blocks.is_empty()
+        {
             // 没有块时补一个空文本块:客户端总要收到至少一个 content_block。
             self.open_text_block(&mut events);
         }
@@ -1149,7 +1284,7 @@ impl GeminiStreamBridge {
         {
             return self.fail(format!("upstream blocked the prompt: {reason}"));
         }
-        if let Some(error) = chunk.get("error") {
+        if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
@@ -1200,10 +1335,12 @@ impl GeminiStreamBridge {
             return;
         };
         if object.get("thought").and_then(Value::as_bool) == Some(true) {
-            // 思考摘要不回放给 Anthropic 客户端(没有对应块类型),但计数保留。
-            if let Some(text) = object.get("text").and_then(Value::as_str) {
-                self.output_tokens += text.len() as i64;
-            }
+            let delta = object
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let signature = object.get("thoughtSignature").and_then(Value::as_str);
+            self.push_thinking(delta, signature, events);
             return;
         }
         if let Some(text) = object.get("text").and_then(Value::as_str) {
@@ -1215,6 +1352,7 @@ impl GeminiStreamBridge {
                 events.extend(self.fail("upstream functionCall must be an object"));
                 return;
             };
+            let call_id = call.get("id").and_then(Value::as_str);
             let name = call
                 .get("name")
                 .and_then(Value::as_str)
@@ -1229,7 +1367,7 @@ impl GeminiStreamBridge {
                 events.extend(self.fail("upstream tool arguments must be a JSON object"));
                 return;
             }
-            self.open_tool_block(&name, &args, events);
+            self.open_tool_block(call_id, &name, &args, events);
         }
     }
 
@@ -1273,6 +1411,15 @@ impl GeminiStreamBridge {
             }
             BridgeTerminal::Completed => {
                 let mut content: Vec<Value> = Vec::new();
+                for (thinking, sig) in &self.thinking_blocks {
+                    if !thinking.is_empty() || !sig.is_empty() {
+                        let mut block = json!({"type": "thinking", "thinking": thinking});
+                        if !sig.is_empty() {
+                            block["signature"] = json!(sig);
+                        }
+                        content.push(block);
+                    }
+                }
                 if !self.text.is_empty() {
                     content.push(json!({"type": "text", "text": self.text}));
                 }
@@ -1355,6 +1502,19 @@ impl SseBridge for GeminiStreamBridge {
             return Vec::new();
         }
         let mut output = Vec::new();
+        if !self.finished
+            && let Some(rest) = self.buffer.drain_rest()
+            && let Some(payload) = data_payload(&rest)
+        {
+            if self.stream {
+                for event in self.handle_chunk(&payload) {
+                    output.extend(event.to_bytes());
+                }
+            } else {
+                self.handle_chunk(&payload);
+            }
+            output.extend(self.render_non_stream());
+        }
         if self.stream {
             for event in self.complete() {
                 output.extend(event.to_bytes());
@@ -1454,6 +1614,9 @@ impl GeminiClientBridge {
         let mut parts = std::mem::take(&mut self.parts);
         for (_, tool) in std::mem::take(&mut self.tools) {
             let mut call = Map::new();
+            if !tool.id.is_empty() {
+                call.insert("id".into(), json!(tool.id));
+            }
             call.insert("name".into(), json!(tool.name));
             call.insert(
                 "args".into(),
@@ -1517,6 +1680,12 @@ impl GeminiClientBridge {
             "message_start" => {
                 if let Some(model) = event.pointer("/message/model").and_then(Value::as_str) {
                     self.model = model.to_string();
+                }
+                if let Some(tokens) = event
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(Value::as_i64)
+                {
+                    self.input_tokens = tokens;
                 }
                 Vec::new()
             }
@@ -1648,15 +1817,28 @@ impl SseBridge for GeminiClientBridge {
         if self.finished {
             return Vec::new();
         }
-        // 上游没给 message_stop 也算截断:不能把不完整的流当成功尾。
-        self.terminal = BridgeTerminal::Failed("upstream stream ended without a terminal".into());
-        if self.stream {
-            self.finished = true;
-            return Vec::new();
+        let mut out = Vec::new();
+        if let Some(rest) = self.buffer.drain_rest()
+            && let Some(payload) = data_payload(&rest)
+        {
+            if let Ok(event) = serde_json::from_str::<Value>(&payload) {
+                out.extend(self.handle_event(&event));
+            } else {
+                out.extend(self.handle_event(&json!({
+                    "type": "error",
+                    "error": {"message": "upstream emitted malformed Anthropic JSON"}
+                })));
+            }
         }
-        self.finished = true;
-        self.json_emitted = true;
-        Vec::new()
+        if self.finished {
+            return out;
+        }
+        // 上游没给 message_stop 也算截断:不能把不完整的流当成功尾,需返回标准错误体而非 0 字节。
+        out.extend(self.handle_normalized_event(&json!({
+            "type": "error",
+            "error": {"message": "upstream stream ended without a terminal"}
+        })));
+        out
     }
 
     fn terminal(&self) -> BridgeTerminal {

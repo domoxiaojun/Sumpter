@@ -1,7 +1,7 @@
 //! Shared state ownership, construction and recovery of persisted engine data.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,6 @@ use super::capture::{
     CAPTURE_STOP_CAPACITY, DiagnosticCaptureIndexCache, DiagnosticCaptureState,
     capture_index_cache_from_capture, diagnostic_capture_size,
 };
-use super::dispatch::ProviderModelHealth;
 use super::events::EngineNotice;
 use super::sessions::{
     LiveSessionEntry, RealtimeClientSecretEntry, SessionStickyEntry, prune_session_sticky,
@@ -36,9 +35,6 @@ pub(super) struct EngineState {
     pub(super) runtime: RuntimeSnapshot,
     pub(super) last_error: Option<String>,
     pub(super) stats_durability_warning: Option<String>,
-    /// `(endpoint_id, routed_model)` health isolates a rejected model from
-    /// other models served by the same provider.
-    pub(super) provider_model_health: HashMap<(String, String), ProviderModelHealth>,
     /// affinityID → 调度组；稳定会话不超时并持久化，内容指纹仅进程内兼容。
     pub(super) session_sticky: HashMap<String, SessionStickyEntry>,
     /// In-memory round-robin cursors keyed by model group, model and priority.
@@ -74,6 +70,8 @@ pub struct EngineInner {
     pub(super) capture_flush: Mutex<()>,
     pub(super) capture_dirty: AtomicBool,
     pub(super) capture_writable: AtomicBool,
+    pub(super) capture_enabled: AtomicBool,
+    pub(super) capture_has_records: AtomicBool,
     pub(super) capture: Mutex<DiagnosticCaptureState>,
     pub(super) capture_index: Mutex<DiagnosticCaptureIndexCache>,
     pub(super) notices: tokio::sync::broadcast::Sender<EngineNotice>,
@@ -83,6 +81,12 @@ pub struct EngineInner {
     pub(super) runtime_write: Mutex<()>,
     pub(super) config_persistence: Arc<tokio::sync::Mutex<()>>,
     pub(super) model_catalog_status: Arc<RwLock<ModelCatalogStatus>>,
+    pub(crate) catalog_hydrated: AtomicBool,
+    pub(super) catalog_attempted_at: RwLock<HashMap<String, String>>,
+    pub(super) shutdown: tokio_util::sync::CancellationToken,
+    pub(super) background_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub(super) active_background_tasks: Arc<AtomicUsize>,
+    pub(super) background_task_notify: Arc<tokio::sync::Notify>,
     pub(super) endpoint_capabilities: RwLock<crate::model_catalog::EndpointCapabilities>,
     pub(super) realtime_client_secrets: Mutex<HashMap<String, RealtimeClientSecretEntry>>,
     pub(super) live_sessions: Mutex<HashMap<String, LiveSessionEntry>>,
@@ -142,11 +146,15 @@ impl Engine {
             },
             None => (None, RuntimeSnapshot::default(), true, None),
         };
-        let runtime_database_issue = dir.as_ref().and_then(|dir| {
-            RuntimeStore::database_issue(&dir.root.join("runtime.sqlite3"))
-                .ok()
-                .flatten()
-        });
+        let runtime_database_issue = if runtime_store.is_none() {
+            dir.as_ref().and_then(|dir| {
+                RuntimeStore::database_issue(&dir.root.join("runtime.sqlite3"))
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let now = now_unix();
         let (session_sticky, session_affinity_writable, session_affinity_pruned) =
             match dir.as_ref().map(ConfigDir::load_session_affinity) {
@@ -252,7 +260,6 @@ impl Engine {
                     runtime,
                     last_error: stats_error,
                     stats_durability_warning: None,
-                    provider_model_health: HashMap::new(),
                     gemini_replay: Default::default(),
                     session_sticky,
                     round_robin_cursors: HashMap::new(),
@@ -270,6 +277,8 @@ impl Engine {
                 capture_flush: Mutex::new(()),
                 capture_dirty: AtomicBool::new(false),
                 capture_writable: AtomicBool::new(capture_writable),
+                capture_enabled: AtomicBool::new(capture.enabled),
+                capture_has_records: AtomicBool::new(!capture.records.is_empty()),
                 notices,
                 started_at: Instant::now(),
                 capture_index: Mutex::new(capture_index_cache_from_capture(&capture)),
@@ -279,6 +288,12 @@ impl Engine {
                 runtime_write: Mutex::new(()),
                 config_persistence: Arc::new(tokio::sync::Mutex::new(())),
                 model_catalog_status,
+                catalog_hydrated: AtomicBool::new(false),
+                catalog_attempted_at: RwLock::new(HashMap::new()),
+                shutdown: tokio_util::sync::CancellationToken::new(),
+                background_tasks: Mutex::new(Vec::new()),
+                active_background_tasks: Arc::new(AtomicUsize::new(0)),
+                background_task_notify: Arc::new(tokio::sync::Notify::new()),
                 endpoint_capabilities: RwLock::new(HashMap::new()),
                 realtime_client_secrets: Mutex::new(HashMap::new()),
                 live_sessions: Mutex::new(live_sessions),
@@ -316,6 +331,20 @@ impl Engine {
 
     pub fn uptime_seconds(&self) -> u64 {
         self.inner.started_at.elapsed().as_secs()
+    }
+
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.inner.shutdown.clone()
+    }
+
+    pub(crate) fn track_background_task(&self) -> BackgroundTaskGuard {
+        self.inner
+            .active_background_tasks
+            .fetch_add(1, Ordering::AcqRel);
+        BackgroundTaskGuard {
+            active: self.inner.active_background_tasks.clone(),
+            notify: self.inner.background_task_notify.clone(),
+        }
     }
 
     pub(super) fn register_live_telemetry(
@@ -359,5 +388,17 @@ impl Engine {
             total_output_tokens_per_second,
             streams,
         }
+    }
+}
+
+pub(crate) struct BackgroundTaskGuard {
+    active: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for BackgroundTaskGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 }

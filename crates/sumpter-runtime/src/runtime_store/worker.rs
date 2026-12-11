@@ -522,11 +522,15 @@ pub(super) fn rotate_retention(
         if event_ids.is_empty() {
             break;
         }
-        for event_id in &event_ids {
-            connection.execute(
-                "DELETE FROM runtime_events WHERE event_id=?1 AND is_in_flight=0",
-                params![event_id],
-            )?;
+        for chunk in event_ids.chunks(200) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM runtime_events WHERE is_in_flight=0 AND event_id IN ({placeholders})"
+            );
+            connection.execute(&sql, crate::database::params_from_iter(chunk.iter()))?;
         }
         rotation.deleted_event_ids.extend(event_ids);
     }
@@ -629,44 +633,45 @@ pub(super) fn write_batch(
     for message in batch {
         let previous = transaction
             .query_row(
-                "SELECT kind,is_in_flight,timestamp,outcome,COALESCE(failover,0),completed_change_seq
+                "SELECT seq,kind,is_in_flight,timestamp,outcome,COALESCE(failover,0),completed_change_seq
                  FROM runtime_events WHERE event_id=?1",
                 params![message.event.id],
                 |row| {
                     Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, f64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, f64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, bool>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((kind, is_in_flight, timestamp, _, _, _)) = previous.as_ref()
+        if let Some((_, kind, is_in_flight, timestamp, _, _, _)) = previous.as_ref()
             && kind == KIND_CLIENT
             && *is_in_flight == 0
         {
             mark_hourly_rollup_bucket(&transaction, hourly_bucket_start(*timestamp))?;
         }
-        let payload = serde_json::to_string(&message.event)
-            .map_err(|error| crate::database::Error::Conversion(Box::new(error)))?;
-        let mut projection = EventProjection::from_event(&message.event, payload.len());
+        let payload = message.payload_json.clone();
+        let mut projection = EventProjection::from_event(&message.event, message.bytes);
         apply_session_project_fallback(&transaction, &mut projection)?;
         let created_at = now();
         use crate::entities::runtime_events;
         use sea_orm::{EntityTrait, Iterable, Set, sea_query::OnConflict};
         let mut model = projection.active_model();
+        let effective_seq = previous.as_ref().map_or(message.seq, |row| row.0);
         model.seq = Set(message.seq);
         model.change_seq = Set(message.change_seq);
         model.completed_change_seq = Set(previous
             .as_ref()
-            .and_then(|row| row.5)
+            .and_then(|row| row.6)
             .or_else(|| (!message.event.is_in_flight()).then_some(message.change_seq)));
         let previous_contribution = previous.as_ref().map_or_else(
             super::RuntimeCounters::default,
-            |(kind, in_flight, _, outcome, failover, _)| {
+            |(_, kind, in_flight, _, outcome, failover, _)| {
                 super::RuntimeCounters::row_contribution(
                     kind,
                     *in_flight != 0,
@@ -708,6 +713,7 @@ pub(super) fn write_batch(
                 .await
                 .map(|_| ())
         })?;
+        crate::codex_observation::write(&transaction, effective_seq, &message.event)?;
         mark_event_hourly_rollup_dirty(&transaction, &message.event)?;
         if previous.is_none() {
             retained_event_count = retained_event_count.saturating_add(1);

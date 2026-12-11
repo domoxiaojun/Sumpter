@@ -3720,6 +3720,7 @@ fn pending_batch_resets_local_byte_accounting_after_take() {
             Some(RuntimeEventOutcome::Succeeded),
             event_now(),
         ),
+        payload_json: "{}".into(),
         bytes: 17,
     };
     let inner = Arc::new(Inner {
@@ -4454,6 +4455,114 @@ fn output_generation_speed_matches_across_raw_scan_and_hourly_rollup() {
         page.rows[0].output_tokens_per_second.unwrap()
             > page.rows[1].output_tokens_per_second.unwrap()
     );
+    drop(store);
+    remove_test_dir(&dir);
+}
+
+#[test]
+fn live_codex_write_populates_codex_requests_and_inbound_token_columns() {
+    let dir = test_dir("live-codex-write-and-token-cols");
+    let path = dir.join("runtime.sqlite3");
+    let (store, _) = RuntimeStore::new(&path).unwrap();
+    let mut value = event(
+        "codex-live-1",
+        KIND_CLIENT,
+        200,
+        RuntimeEventPhase::Completed,
+        Some(RuntimeEventOutcome::Succeeded),
+        event_now(),
+    );
+    value.client_kind = Some(sumpter_core::events::ClientKind::Codex);
+    value.inbound_token = Some(sumpter_core::config::InboundTokenIdentity {
+        id: "tok-live".into(),
+        name: "Live Token".into(),
+    });
+    value.stream_trace = serde_json::from_value(json!({
+        "websocketTrace": {
+            "stage": "relay",
+            "handshakeStatus": 101,
+            "clientHandshakeStatus": 101,
+            "firstMessageWaitMS": 50,
+            "clientMessageCount": 2,
+            "upstreamMessageCount": 2,
+            "requests": {
+                "counts": {"turn": 2, "prewarm": 1},
+                "controls": {},
+                "recent": [],
+                "dropped": 0,
+                "unobservedFrames": 0,
+                "unassociatedEvents": 0
+            }
+        }
+    }))
+    .ok();
+    store.enqueue(value, RuntimeCounters::default()).unwrap();
+    store.flush().unwrap();
+
+    let connection = Connection::open(&path).unwrap();
+    let (turn, prewarm): (i64, i64) = connection
+        .query_row(
+            "SELECT r.turn, r.prewarm FROM runtime_codex_requests r JOIN runtime_events e ON e.seq = r.event_seq WHERE e.event_id = 'codex-live-1'",
+            params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((turn, prewarm), (2, 1));
+    let (tok_id, tok_name): (Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT inbound_token_id, inbound_token_name FROM runtime_events WHERE event_id = 'codex-live-1'",
+            params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(tok_id.as_deref(), Some("tok-live"));
+    assert_eq!(tok_name.as_deref(), Some("Live Token"));
+    drop(connection);
+
+    let facets =
+        crate::runtime_query::facets(&path, &crate::runtime_query::RuntimeFilter::default())
+            .unwrap();
+    assert!(
+        facets
+            .facets
+            .inbound_tokens
+            .iter()
+            .any(|t| t.value == "tok-live" && t.name == "Live Token")
+    );
+
+    store.shutdown();
+    drop(store);
+    remove_test_dir(&dir);
+}
+
+#[test]
+fn runtime_store_shutdown_commits_pending_and_is_idempotent() {
+    let dir = test_dir("runtime-store-shutdown-idempotent");
+    let path = dir.join("runtime.sqlite3");
+    let (store, _) = RuntimeStore::new(&path).unwrap();
+    let value = event(
+        "shutdown-evt-1",
+        KIND_CLIENT,
+        200,
+        RuntimeEventPhase::Completed,
+        Some(RuntimeEventOutcome::Succeeded),
+        event_now(),
+    );
+    store.enqueue(value, RuntimeCounters::default()).unwrap();
+
+    store.shutdown();
+    store.shutdown();
+
+    let connection = Connection::open(&path).unwrap();
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM runtime_events WHERE event_id = 'shutdown-evt-1'",
+            params![],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(connection);
     drop(store);
     remove_test_dir(&dir);
 }

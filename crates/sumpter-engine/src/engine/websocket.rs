@@ -23,7 +23,6 @@ use super::protocol::realtime_client_secret_models_match;
 use super::protocol::resolve_realtime_route_model;
 use super::protocol::validate_realtime_call_target;
 use super::sessions::realtime_ephemeral_token;
-use super::state::now_unix;
 use super::websocket_relay::WebSocketEventContext;
 use super::websocket_relay::WebSocketRelayMetrics;
 use super::websocket_relay::relay_native_websocket;
@@ -78,7 +77,7 @@ async fn connect_upstream_websocket(
         .max_frame_size(Some(policy.max_frame_mib as usize * crate::ingress::MIB))
         .max_message_size(Some(policy.max_message_mib as usize * crate::ingress::MIB));
     if resolve_ip.trim().is_empty() {
-        return tokio_tungstenite::connect_async_with_config(request, Some(config), false).await;
+        return tokio_tungstenite::connect_async_with_config(request, Some(config), true).await;
     }
     let ip = resolve_ip.trim().parse::<IpAddr>().map_err(|error| {
         tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
@@ -103,6 +102,7 @@ async fn connect_upstream_websocket(
     let socket = tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
         .await
         .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+    let _ = socket.set_nodelay(true);
     tokio_tungstenite::client_async_tls_with_config(request, socket, Some(config), None).await
 }
 
@@ -549,6 +549,7 @@ impl Engine {
 
     /// Dial a standard Realtime/Live upstream before the adapter sends the
     /// downstream 101 response. Responses upgrades never enter this path.
+    #[allow(clippy::result_large_err)]
     pub async fn prepare_realtime_websocket(
         &self,
         remote: Option<IpAddr>,
@@ -749,6 +750,7 @@ impl Engine {
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
     }
 
+    #[allow(clippy::result_large_err)]
     async fn connect_native_websocket(
         &self,
         path: &str,
@@ -928,9 +930,7 @@ impl Engine {
             value: format!("websocket:{}", request.model),
             persistent: false,
         };
-        // Local provider health must not synthesize a 503. Always attempt the
-        // compatible upstream and preserve its handshake status/error.
-        let ordered = self.ordered_endpoint_candidates(&plan.endpoints, &ordering_key, false, true);
+        let ordered = self.ordered_endpoint_candidates(&plan.endpoints, &ordering_key, true);
         let mut last_error = None;
         let mut attempt_count = 0_u64;
         for endpoint in &ordered {
@@ -1081,10 +1081,8 @@ impl Engine {
                                 None,
                             ),
                         );
-                        self.note_provider_model_failure(endpoint, None, None, now_unix());
                         continue;
                     }
-                    self.note_provider_model_success(endpoint);
                     return Ok(ConnectedWebSocket {
                         upstream: Some(upstream),
                         endpoint: endpoint.clone(),
@@ -1096,14 +1094,6 @@ impl Engine {
                 Ok(Err(error)) => {
                     let (status, message) = websocket_connect_error(&error);
                     let retry_after = websocket_connect_retry_after(&error);
-                    if status == 0 || RetryPolicy::is_endpoint_retryable_status(status) {
-                        self.note_provider_model_failure(
-                            endpoint,
-                            (status > 0).then_some(status),
-                            retry_after,
-                            now_unix(),
-                        );
-                    }
                     let prepared_error =
                         WebSocketPrepareError::new(status, "upstream_error", message).with_attempt(
                             endpoint,
@@ -1117,7 +1107,6 @@ impl Engine {
                     last_error = Some(prepared_error);
                 }
                 Err(_) => {
-                    self.note_provider_model_failure(endpoint, None, None, now_unix());
                     last_error = Some(
                         WebSocketPrepareError::new(
                             0,

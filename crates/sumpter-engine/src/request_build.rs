@@ -409,6 +409,33 @@ pub(crate) fn build_outbound_with_json(
     gemini_replay: Option<&bridge_gemini::GeminiReplay>,
     parsed_json: Option<&Value>,
 ) -> OutboundBuild {
+    build_outbound_with_history_and_json(
+        endpoint,
+        request,
+        inbound_headers,
+        inbound_method,
+        inbound_path_and_query,
+        api_key,
+        purpose,
+        passthrough,
+        gemini_replay.map(std::slice::from_ref).unwrap_or(&[]),
+        parsed_json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_outbound_with_history_and_json(
+    endpoint: &PlannedEndpoint,
+    request: &RoutingRequest,
+    inbound_headers: &[(String, String)],
+    inbound_method: &str,
+    inbound_path_and_query: &str,
+    api_key: &str,
+    purpose: RequestPurpose,
+    passthrough: Option<PassthroughRequest<'_>>,
+    gemini_replay: &[bridge_gemini::GeminiReplay],
+    parsed_json: Option<&Value>,
+) -> OutboundBuild {
     let raw_passthrough = passthrough.as_ref().is_some_and(|request| {
         matches!(
             request.kind,
@@ -430,40 +457,16 @@ pub(crate) fn build_outbound_with_json(
     let protocol = endpoint.protocol;
     let safe_inbound_headers = crate::http_headers::without_admin_cookie(inbound_headers);
     let inbound_headers = safe_inbound_headers.as_slice();
-    // 1. 桥接路径透传非黑名单 header 并去重；Raw 路径在下方从
-    // 已清理 Cookie 的 header 对重建，保留可转发字段的顺序与重复值。
+    // 1. 构造出站 HTTP 头：Raw 路径直接从已清理 Cookie 的 header 对按原始顺序保留
+    //    媒体协商头；非 Raw 路径去重并强制覆盖 accept-encoding/content-type。
     let connection_fields = crate::http_headers::connection_fields(inbound_headers);
     let mut headers: Vec<(String, String)> = Vec::new();
-    for (name, value) in inbound_headers {
-        let lower = name.to_lowercase();
-        if connection_fields.contains(&lower)
-            || is_private_inbound_header(&lower)
-            || HEADER_BLOCKLIST.contains(&lower.as_str())
-        {
-            continue;
-        }
-        set_header(&mut headers, &lower, value);
-    }
-
-    // 2. 强制写入(先删同名再写,严防双份 —— DashScope 对重复 MIME 直接 500)。
-    //    空 key = 无鉴权上游:不发任何鉴权头(入站的 authorization/x-api-key 已被黑名单剥除)。
-    for (name, value) in auth_headers_for_target(
+    let target_auth = auth_headers_for_target(
         api_key,
         protocol,
         passthrough.as_ref().map(|request| request.kind),
-    ) {
-        set_header(&mut headers, name, &value);
-    }
-    set_header(&mut headers, "accept-encoding", IDENTITY_ACCEPT_ENCODING);
-    set_header(&mut headers, "content-type", "application/json");
-
+    );
     if raw_passthrough {
-        // Rebuild the raw header list from the original pairs so duplicate
-        // negotiation/vendor headers and their order survive the proxy. The
-        // two media-negotiation headers are intentionally included here even
-        // though the legacy blocklist uses them for its synthetic defaults;
-        // all other blocked transport/auth/private headers stay removed.
-        headers.clear();
         for (name, value) in inbound_headers {
             let lower = name.to_ascii_lowercase();
             if connection_fields.contains(&lower)
@@ -475,13 +478,28 @@ pub(crate) fn build_outbound_with_json(
             }
             headers.push((lower, value.clone()));
         }
-        for (name, value) in auth_headers_for_target(
-            api_key,
-            protocol,
-            passthrough.as_ref().map(|request| request.kind),
-        ) {
+        for (name, value) in target_auth {
             headers.push((name.to_string(), value));
         }
+    } else {
+        for (name, value) in inbound_headers {
+            let lower = name.to_lowercase();
+            if connection_fields.contains(&lower)
+                || is_private_inbound_header(&lower)
+                || HEADER_BLOCKLIST.contains(&lower.as_str())
+            {
+                continue;
+            }
+            set_header(&mut headers, &lower, value);
+        }
+
+        // 2. 强制写入(先删同名再写,严防双份 —— DashScope 对重复 MIME 直接 500)。
+        //    空 key = 无鉴权上游:不发任何鉴权头(入站的 authorization/x-api-key 已被黑名单剥除)。
+        for (name, value) in target_auth {
+            set_header(&mut headers, name, &value);
+        }
+        set_header(&mut headers, "accept-encoding", IDENTITY_ACCEPT_ENCODING);
+        set_header(&mut headers, "content-type", "application/json");
     }
 
     apply_user_agent(
@@ -702,10 +720,11 @@ pub(crate) fn build_outbound_with_json(
                 &base_path,
                 &format!("/v1beta/models/{model}:streamGenerateContent?alt=sse"),
             );
-            let body = bridge_gemini::try_make_gemini_body(request, effort, gemini_replay)
-                .map(|body| Bytes::from(crate::ingress::to_vec(&body).unwrap_or_default()))
-                // checker 已用同一份映射校验过这条请求,构建失败在正常路径上不可达。
-                .unwrap_or_default();
+            let body =
+                bridge_gemini::try_make_gemini_body_with_history(request, effort, gemini_replay)
+                    .map(|body| Bytes::from(crate::ingress::to_vec(&body).unwrap_or_default()))
+                    // checker 已用同一份映射校验过这条请求,构建失败在正常路径上不可达。
+                    .unwrap_or_default();
             (path, body)
         }
     };

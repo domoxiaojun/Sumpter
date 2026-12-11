@@ -11,18 +11,27 @@ use super::{
 const COMPATIBLE_PREVIOUS_PROJECTION_VERSION: i64 = 10;
 
 pub(super) fn setup_connection(connection: &mut Connection) -> crate::database::Result<()> {
-    if let Some(issue) =
-        database_issue_on(connection).map_err(crate::database::Error::InvalidParameterName)?
+    setup_connection_with_preflight(connection, false)
+}
+
+pub(super) fn setup_connection_with_preflight(
+    connection: &mut Connection,
+    skip_issue_check: bool,
+) -> crate::database::Result<()> {
+    if !skip_issue_check
+        && let Some(issue) =
+            database_issue_on(connection).map_err(crate::database::Error::InvalidParameterName)?
     {
         return Err(crate::database::Error::InvalidParameterName(issue.message));
     }
     connection.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA wal_autocheckpoint = 1000;
-         PRAGMA cache_size = -2048;",
+         PRAGMA cache_size = -16384;
+         PRAGMA temp_store = MEMORY;",
     )?;
     crate::entities::create_schema(connection)?;
     ensure_output_generation_columns(connection)?;
@@ -33,14 +42,22 @@ pub(super) fn setup_connection(connection: &mut Connection) -> crate::database::
         .prepare("PRAGMA table_info(runtime_events)")?
         .query_map(crate::database::params![], |row| row.get::<_, String>(1))?
         .collect::<Result<HashSet<_>, _>>()?;
-    for column in ["request_kind", "client_attribution_json"] {
+    for column in [
+        "request_kind",
+        "client_attribution_json",
+        "inbound_token_id",
+        "inbound_token_name",
+    ] {
         if !attribution_columns.contains(column) {
             connection.execute_batch(&format!(
                 "ALTER TABLE runtime_events ADD COLUMN {column} TEXT"
             ))?;
         }
     }
-    connection.execute_batch("CREATE INDEX IF NOT EXISTS runtime_events_request_kind ON runtime_events(request_kind,seq) WHERE request_kind IS NOT NULL")?;
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS runtime_events_request_kind ON runtime_events(request_kind,seq) WHERE request_kind IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS runtime_events_inbound_token_id ON runtime_events(inbound_token_id,seq) WHERE inbound_token_id IS NOT NULL;",
+    )?;
     let upstream_timing_backfilled = backfill_upstream_timing(connection)?;
     let previous_version = meta_i64(connection, "schema_version")?.unwrap_or(0);
     if previous_version > SCHEMA_VERSION && !runtime_schema_supported(previous_version) {
@@ -52,126 +69,147 @@ pub(super) fn setup_connection(connection: &mut Connection) -> crate::database::
     crate::storage_metrics::ensure(connection)?;
     crate::codex_observation::ensure(connection)?;
     refresh_codex_roles(connection)?;
-    let hourly_rollup_meta_exists = meta_i64(connection, "hourly_rollup_complete")?.is_some();
-    // Schema stays at 5. Add the nullable observed span in place and rebuild
-    // derived hourly buckets once. Older events have no measured output span.
-    let output_generation_ready = meta_i64(connection, "output_generation_rollup")? == Some(3);
-    let pricing_matcher_ready = meta_i64(connection, "pricing_matcher_rollup")?
-        == Some(crate::pricing_matcher::PRICING_MATCHER_VERSION);
-    let unprojected_exists = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events
-                       WHERE projection_version>=0 AND projection_version<>?1 LIMIT 1)",
-        params![PROJECTION_VERSION],
-        |row| row.get::<_, bool>(0),
-    )?;
-    let retained_event_count = crate::storage_metrics::read(connection)?.event_count;
-    let retained_from_seq = connection.query_row(
-        "SELECT COALESCE(MIN(seq), COALESCE((SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='next_seq'), 1)) FROM runtime_events", crate::database::params![],
-        |row| row.get::<_, i64>(0),
-    )?;
-    let defaults = [
-        ("reset_generation", "0".to_string()),
-        ("next_seq", "1".to_string()),
-        ("next_change_seq", "1".to_string()),
-        ("history_generation", "0".to_string()),
-        ("retained_from_seq", retained_from_seq.to_string()),
-        ("projection_backfill_cursor", "0".to_string()),
-        (
-            "projection_backfill_complete",
-            i64::from(!unprojected_exists).to_string(),
-        ),
-        ("projection_indexes_ready", "0".to_string()),
-        ("projection_backfill_failed", "0".to_string()),
-        ("hourly_rollup_complete", "0".to_string()),
-        ("hourly_rollup_max_seq", "0".to_string()),
-        (
-            "hourly_rollup_history_generation",
-            meta_i64(connection, "history_generation")?
-                .unwrap_or(0)
-                .to_string(),
-        ),
-        ("hourly_rollup_failed", "0".to_string()),
-        ("user_deleted_events", "0".to_string()),
-        ("user_deleted_requests", "0".to_string()),
-        ("retained_event_count", retained_event_count.to_string()),
-    ];
-    for (key, value) in defaults {
-        connection.execute(
-            "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
-            params![key, value],
-        )?;
-    }
-    if unprojected_exists {
-        set_meta(connection, "projection_backfill_complete", 0)?;
-    }
-    connection.execute(
-        "INSERT INTO runtime_counters VALUES(1,0,0,0,0,0,0,0) ON CONFLICT(id) DO NOTHING",
-        crate::database::params![],
-    )?;
-    connection.execute(
-        "INSERT INTO runtime_retention(
-            id,revision,updated_at
-         ) VALUES(1,1,?1)
-         ON CONFLICT(id) DO NOTHING",
-        params![now()],
-    )?;
-    connection.execute(
-        "INSERT INTO runtime_pricing_meta(id,revision,currency,updated_at)
-         VALUES(1,1,'USD',?1) ON CONFLICT(id) DO NOTHING",
-        params![now()],
-    )?;
-    let official_pricing_seeded =
-        ensure_builtin_official_pricing(connection, retained_event_count > 0)?;
-    if previous_version < SCHEMA_VERSION
-        || !hourly_rollup_meta_exists
-        || !output_generation_ready
-        || !pricing_matcher_ready
-        || upstream_timing_backfilled
-        || official_pricing_seeded
-    {
-        // Rollup columns and threshold semantics changed in v3. Rebuild all
-        // retained buckets from projection columns; never read payload_json
-        // for analytics.
-        connection.execute(
-            "DELETE FROM runtime_hourly_rollups",
-            crate::database::params![],
-        )?;
-        connection.execute(
-            "INSERT OR IGNORE INTO runtime_hourly_rollup_dirty(bucket_start)
-             SELECT DISTINCT (CAST(timestamp AS INTEGER) / 3600) * 3600
-             FROM runtime_events
-             WHERE is_in_flight=0 AND kind IN (?1,?2)",
-            params![KIND_CLIENT, KIND_UPSTREAM],
-        )?;
-        let dirty_exists = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_hourly_rollup_dirty LIMIT 1)",
-            crate::database::params![],
+    let (
+        hourly_rollup_meta_exists,
+        output_generation_ready,
+        pricing_matcher_ready,
+        unprojected_exists,
+        retained_event_count,
+    ) = {
+        let tx = connection.transaction()?;
+        let hourly_rollup_meta_exists = meta_i64(&tx, "hourly_rollup_complete")?.is_some();
+        // Schema stays at 5. Add the nullable observed span in place and rebuild
+        // derived hourly buckets once. Older events have no measured output span.
+        let output_generation_ready = meta_i64(&tx, "output_generation_rollup")? == Some(3);
+        let pricing_matcher_ready = meta_i64(&tx, "pricing_matcher_rollup")?
+            == Some(crate::pricing_matcher::PRICING_MATCHER_VERSION);
+        let unprojected_exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events
+                           WHERE projection_version>=0 AND projection_version<>?1 LIMIT 1)",
+            params![PROJECTION_VERSION],
             |row| row.get::<_, bool>(0),
         )?;
-        set_meta(
-            connection,
-            "hourly_rollup_complete",
-            i64::from(!unprojected_exists && !dirty_exists),
+        let retained_event_count = crate::storage_metrics::read(&tx)?.event_count;
+        let retained_from_seq = tx.query_row(
+            "SELECT COALESCE(MIN(seq), COALESCE((SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='next_seq'), 1)) FROM runtime_events", crate::database::params![],
+            |row| row.get::<_, i64>(0),
         )?;
-    }
-    set_meta(connection, "schema_version", SCHEMA_VERSION)?;
-    set_meta(connection, "output_generation_rollup", 3)?;
-    set_meta(
-        connection,
-        "pricing_matcher_rollup",
-        crate::pricing_matcher::PRICING_MATCHER_VERSION,
-    )?;
-    set_meta(connection, "projection_version", PROJECTION_VERSION)?;
-    if !unprojected_exists {
-        set_meta(connection, "projection_backfill_complete", 1)?;
-        if retained_event_count == 0 {
-            create_projection_indexes(connection)?;
+        let defaults = [
+            ("reset_generation", "0".to_string()),
+            ("next_seq", "1".to_string()),
+            ("next_change_seq", "1".to_string()),
+            ("history_generation", "0".to_string()),
+            ("retained_from_seq", retained_from_seq.to_string()),
+            ("projection_backfill_cursor", "0".to_string()),
+            (
+                "projection_backfill_complete",
+                i64::from(!unprojected_exists).to_string(),
+            ),
+            ("projection_indexes_ready", "0".to_string()),
+            ("projection_backfill_failed", "0".to_string()),
+            ("hourly_rollup_complete", "0".to_string()),
+            ("hourly_rollup_max_seq", "0".to_string()),
+            (
+                "hourly_rollup_history_generation",
+                meta_i64(&tx, "history_generation")?
+                    .unwrap_or(0)
+                    .to_string(),
+            ),
+            ("hourly_rollup_failed", "0".to_string()),
+            ("user_deleted_events", "0".to_string()),
+            ("user_deleted_requests", "0".to_string()),
+            ("retained_event_count", retained_event_count.to_string()),
+        ];
+        for (key, value) in defaults {
+            tx.execute(
+                "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+                params![key, value],
+            )?;
         }
+        if unprojected_exists {
+            set_meta(&tx, "projection_backfill_complete", 0)?;
+        }
+        tx.execute(
+            "INSERT INTO runtime_counters VALUES(1,0,0,0,0,0,0,0) ON CONFLICT(id) DO NOTHING",
+            crate::database::params![],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_retention(
+                id,revision,updated_at
+             ) VALUES(1,1,?1)
+             ON CONFLICT(id) DO NOTHING",
+            params![now()],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_pricing_meta(id,revision,currency,updated_at)
+             VALUES(1,1,'USD',?1) ON CONFLICT(id) DO NOTHING",
+            params![now()],
+        )?;
+        tx.commit()?;
+        (
+            hourly_rollup_meta_exists,
+            output_generation_ready,
+            pricing_matcher_ready,
+            unprojected_exists,
+            retained_event_count,
+        )
+    };
+    let official_pricing_seeded =
+        ensure_builtin_official_pricing(connection, retained_event_count > 0)?;
+    {
+        let tx = connection.transaction()?;
+        if previous_version < SCHEMA_VERSION
+            || !hourly_rollup_meta_exists
+            || !output_generation_ready
+            || !pricing_matcher_ready
+            || upstream_timing_backfilled
+            || official_pricing_seeded
+        {
+            // Rollup columns and threshold semantics changed in v3. Rebuild all
+            // retained buckets from projection columns; never read payload_json
+            // for analytics.
+            tx.execute(
+                "DELETE FROM runtime_hourly_rollups",
+                crate::database::params![],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO runtime_hourly_rollup_dirty(bucket_start)
+                 SELECT DISTINCT (CAST(timestamp AS INTEGER) / 3600) * 3600
+                 FROM runtime_events
+                 WHERE is_in_flight=0 AND kind IN (?1,?2)",
+                params![KIND_CLIENT, KIND_UPSTREAM],
+            )?;
+            let dirty_exists = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_hourly_rollup_dirty LIMIT 1)",
+                crate::database::params![],
+                |row| row.get::<_, bool>(0),
+            )?;
+            set_meta(
+                &tx,
+                "hourly_rollup_complete",
+                i64::from(!unprojected_exists && !dirty_exists),
+            )?;
+        }
+        set_meta(&tx, "schema_version", SCHEMA_VERSION)?;
+        set_meta(&tx, "output_generation_rollup", 3)?;
+        set_meta(
+            &tx,
+            "pricing_matcher_rollup",
+            crate::pricing_matcher::PRICING_MATCHER_VERSION,
+        )?;
+        set_meta(&tx, "projection_version", PROJECTION_VERSION)?;
+        if !unprojected_exists {
+            set_meta(&tx, "projection_backfill_complete", 1)?;
+            if retained_event_count == 0 {
+                create_projection_indexes(&tx)?;
+            }
+        }
+        // Index-only upgrades must also reach databases whose projection was
+        // already marked ready. This only schedules the missing DDL; it never
+        // resets projection data or replays historical payloads.
+        ensure_sticky_index_maintenance(&tx)?;
+        tx.commit()?;
     }
-    // Index-only upgrades must also reach databases whose projection was
-    // already marked ready. This only schedules the missing DDL; it never
-    // resets projection data or replays historical payloads.
-    ensure_sticky_index_maintenance(connection)?;
     Ok(())
 }
 
@@ -409,6 +447,9 @@ fn ensure_builtin_official_pricing(
 /// latest successful upstream attempt is the source of the generation window;
 /// client timing remains untouched for latency diagnostics.
 fn backfill_upstream_timing(connection: &Connection) -> crate::database::Result<bool> {
+    if meta_i64(connection, "upstream_timing_backfilled")? == Some(1) {
+        return Ok(false);
+    }
     let changed = connection.execute(
         "UPDATE runtime_events AS client
          SET payload_json=json_set(payload_json,
@@ -447,6 +488,7 @@ fn backfill_upstream_timing(connection: &Connection) -> crate::database::Result<
              )",
         crate::database::params![],
     )?;
+    set_meta(connection, "upstream_timing_backfilled", 1)?;
     Ok(changed > 0)
 }
 
@@ -653,9 +695,16 @@ pub(super) fn split_rollup_price_key(value: String) -> (Option<String>, String) 
     }
 }
 
-pub(super) fn load_rollup_prices(
+pub(super) fn load_rollup_prices_cached(
     transaction: &crate::database::Transaction<'_>,
-) -> crate::database::Result<(Option<i64>, crate::pricing_matcher::PriceBook)> {
+    cache: &mut Option<(
+        Option<i64>,
+        std::sync::Arc<crate::pricing_matcher::PriceBook>,
+    )>,
+) -> crate::database::Result<(
+    Option<i64>,
+    std::sync::Arc<crate::pricing_matcher::PriceBook>,
+)> {
     let revision = transaction
         .query_row(
             "SELECT revision FROM runtime_pricing_meta WHERE id=1",
@@ -663,6 +712,19 @@ pub(super) fn load_rollup_prices(
             |row| row.get::<_, i64>(0),
         )
         .optional()?;
+    if let Some((cached_revision, book)) = cache
+        && *cached_revision == revision
+    {
+        return Ok((revision, book.clone()));
+    }
+    let book = std::sync::Arc::new(load_rollup_price_book(transaction)?);
+    *cache = Some((revision, book.clone()));
+    Ok((revision, book))
+}
+
+fn load_rollup_price_book(
+    transaction: &crate::database::Transaction<'_>,
+) -> crate::database::Result<crate::pricing_matcher::PriceBook> {
     let mut book = crate::pricing_matcher::PriceBook::default();
     let mut statement = transaction.prepare(
         "SELECT model_key,effective_from,effective_to,input_per_million_micros,
@@ -718,7 +780,7 @@ pub(super) fn load_rollup_prices(
         let (model_key, entry) = row?;
         book.insert_official(&model_key, entry);
     }
-    Ok((revision, book))
+    Ok(book)
 }
 
 #[cfg(test)]
@@ -821,14 +883,18 @@ pub(super) fn add_optional_token(total: &mut i64, presence: &mut i64, value: Opt
     }
 }
 
-pub(super) fn rebuild_hourly_rollup_bucket(
+pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
     connection: &mut Connection,
     bucket_start: i64,
+    price_cache: &mut Option<(
+        Option<i64>,
+        std::sync::Arc<crate::pricing_matcher::PriceBook>,
+    )>,
 ) -> crate::database::Result<bool> {
     let transaction = connection.transaction()?;
     let bucket_end = bucket_start.saturating_add(3_600);
     let mut accumulator = HourlyRollupAccumulator::default();
-    let (price_revision, prices) = load_rollup_prices(&transaction)?;
+    let (price_revision, prices) = load_rollup_prices_cached(&transaction, price_cache)?;
     {
         let mut statement = transaction.prepare(
             "SELECT seq,kind,outcome,failover,duration_ms,ttfb_ms,upstream_duration_ms,upstream_ttfb_ms,request_purpose,usage_present,
@@ -1320,8 +1386,12 @@ pub(super) fn advance_projection_indexes(connection: &Connection) -> crate::data
     Ok(false)
 }
 
-pub(super) fn run_projection_maintenance(
+pub(super) fn run_projection_maintenance_with_prices(
     connection: &mut Connection,
+    price_cache: &mut Option<(
+        Option<i64>,
+        std::sync::Arc<crate::pricing_matcher::PriceBook>,
+    )>,
 ) -> crate::database::Result<bool> {
     if meta_i64(connection, "projection_backfill_complete")?.unwrap_or(0) == 0 {
         let more = backfill_projection_batch(connection)?;
@@ -1360,7 +1430,7 @@ pub(super) fn run_projection_maintenance(
         )
         .optional()?;
     if let Some(bucket_start) = dirty_bucket {
-        return rebuild_hourly_rollup_bucket(connection, bucket_start);
+        return rebuild_hourly_rollup_bucket_with_prices(connection, bucket_start, price_cache);
     }
     if meta_i64(connection, "hourly_rollup_complete")?.unwrap_or(0) == 0 {
         let max_seq = connection.query_row(

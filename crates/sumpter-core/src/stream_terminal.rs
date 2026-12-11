@@ -257,11 +257,16 @@ impl SseTerminalTracker {
     /// Gemini may send usage-only frames after finishReason. Observe until
     /// transport EOF so those frames reach the client and the accounting.
     pub fn finish(&mut self) -> Option<SseTerminal> {
-        if self.dialect != SseDialect::Gemini {
+        if self.terminal_seen {
             return None;
         }
-        if !self.pending.is_empty() {
-            let _ = self.push(b"\n\n");
+        let flushed = if !self.pending.is_empty() {
+            self.push(b"\n\n")
+        } else {
+            None
+        };
+        if self.dialect != SseDialect::Gemini {
+            return flushed;
         }
         if self.gemini_terminal.is_some() {
             self.cache_read_evidence.complete = true;
@@ -1147,7 +1152,7 @@ fn observe_cache_read(
 fn classify_json(dialect: SseDialect, value: &Value) -> Option<SseTerminal> {
     match dialect {
         SseDialect::Anthropic => {
-            if value.get("error").is_some()
+            if value.get("error").is_some_and(|error| !error.is_null())
                 || value.get("type").and_then(Value::as_str) == Some("error")
             {
                 return Some(SseTerminal::Failed {
@@ -1163,7 +1168,7 @@ fn classify_json(dialect: SseDialect, value: &Value) -> Option<SseTerminal> {
                 .map(|_| SseTerminal::Completed)
         }
         SseDialect::OpenAiChat => {
-            if value.get("error").is_some() {
+            if value.get("error").is_some_and(|error| !error.is_null()) {
                 return Some(SseTerminal::Failed {
                     detail: failed_detail(value, "chat response error"),
                 });
@@ -1192,9 +1197,11 @@ fn classify_json(dialect: SseDialect, value: &Value) -> Option<SseTerminal> {
                     detail: incomplete_detail(value),
                 }),
                 Some("completed") => Some(SseTerminal::Completed),
-                _ if value.get("error").is_some() => Some(SseTerminal::Failed {
-                    detail: failed_detail(value, "responses response error"),
-                }),
+                _ if value.get("error").is_some_and(|error| !error.is_null()) => {
+                    Some(SseTerminal::Failed {
+                        detail: failed_detail(value, "responses response error"),
+                    })
+                }
                 _ => None,
             }
         }
@@ -1495,7 +1502,9 @@ fn classify_value(dialect: SseDialect, value: &Value) -> Option<SseTerminal> {
             // terminal response as `response.completed` with the real status
             // nested under `response.status`. Treat those statuses as terminal
             // failures instead of counting the HTTP 200 stream as successful.
-            Some("response.completed") => Some(classify_responses_completed(value)),
+            Some("response.completed" | "response.done") => {
+                Some(classify_responses_completed(value))
+            }
             Some("response.incomplete") => Some(SseTerminal::Incomplete {
                 detail: incomplete_detail(value),
             }),
@@ -1504,9 +1513,12 @@ fn classify_value(dialect: SseDialect, value: &Value) -> Option<SseTerminal> {
             }),
             _ => None,
         },
-        SseDialect::OpenAiChat => value.get("error").map(|_| SseTerminal::Failed {
-            detail: failed_detail(value, "chat stream error"),
-        }),
+        SseDialect::OpenAiChat => value
+            .get("error")
+            .filter(|error| !error.is_null())
+            .map(|_| SseTerminal::Failed {
+                detail: failed_detail(value, "chat stream error"),
+            }),
         SseDialect::OpenAiImages => match event_type {
             Some("image_generation.completed" | "image_edit.completed") => {
                 Some(SseTerminal::Completed)
@@ -1565,7 +1577,7 @@ fn classify_gemini(value: &Value) -> Option<SseTerminal> {
             _ => None,
         };
     }
-    if value.get("error").is_some() {
+    if value.get("error").is_some_and(|error| !error.is_null()) {
         return Some(SseTerminal::Failed {
             detail: "gemini response error".into(),
         });
@@ -1656,6 +1668,8 @@ fn incomplete_detail(value: &Value) -> String {
     let reason = value
         .pointer("/response/incomplete_details/reason")
         .or_else(|| value.pointer("/response/incompleteDetails/reason"))
+        .or_else(|| value.pointer("/incomplete_details/reason"))
+        .or_else(|| value.pointer("/incompleteDetails/reason"))
         .and_then(Value::as_str)
         .and_then(safe_token);
     reason.map_or_else(
@@ -1667,7 +1681,8 @@ fn incomplete_detail(value: &Value) -> String {
 fn failed_detail(value: &Value, fallback: &str) -> String {
     let error = value
         .pointer("/response/error")
-        .or_else(|| value.get("error"));
+        .filter(|error| !error.is_null())
+        .or_else(|| value.get("error").filter(|error| !error.is_null()));
     let code = error
         .and_then(|error| error.get("code").or_else(|| error.get("type")))
         .and_then(Value::as_str)
@@ -2033,5 +2048,34 @@ mod tests {
         tracker.observe_json(&vec![b' '; MAX_PENDING_BYTES + 1]);
         assert!(tracker.observation_truncated());
         assert!(tracker.usage().is_none());
+    }
+
+    #[test]
+    fn null_error_response_done_and_non_gemini_finish_flush() {
+        let mut chat = SseTerminalTracker::new(SseDialect::OpenAiChat);
+        assert_eq!(
+            chat.push(b"data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"),
+            None
+        );
+        // 末尾未补 `\n\n` 的残留帧应在 finish() 时冲刷完成。
+        assert_eq!(chat.push(b"data: [DONE]"), None);
+        assert_eq!(chat.finish(), Some(SseTerminal::Completed));
+
+        let mut done = SseTerminalTracker::new(SseDialect::OpenAiResponses);
+        assert_eq!(
+            done.push(
+                b"data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}"
+            ),
+            None
+        );
+        assert_eq!(done.finish(), Some(SseTerminal::Completed));
+
+        let mut root_incomplete = SseTerminalTracker::new(SseDialect::OpenAiResponses);
+        assert_eq!(
+            root_incomplete.push(b"data: {\"type\":\"response.incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}\n\n"),
+            Some(SseTerminal::Incomplete {
+                detail: "upstream emitted response.incomplete (max_output_tokens)".into(),
+            })
+        );
     }
 }

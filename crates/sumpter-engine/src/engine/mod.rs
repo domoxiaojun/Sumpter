@@ -119,6 +119,13 @@ impl Engine {
     pub(crate) fn notice_sender(&self) -> &tokio::sync::broadcast::Sender<EngineNotice> {
         &self.inner.notices
     }
+
+    pub(crate) fn claim_catalog_hydration(&self) -> bool {
+        !self
+            .inner
+            .catalog_hydrated
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
 }
 
 mod runtime_async;

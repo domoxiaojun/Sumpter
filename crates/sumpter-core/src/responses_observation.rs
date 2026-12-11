@@ -150,6 +150,7 @@ impl ResponsesRequestObserver {
         let id = value
             .pointer("/response/id")
             .or_else(|| value.get("response_id"))
+            .or_else(|| value.get("id"))
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control));
         let matching = id.and_then(|id| {
@@ -207,5 +208,29 @@ impl ResponsesRequestObserver {
 
     pub fn has_requests(&self) -> bool {
         self.sequence > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn root_id_correlates_created_and_terminal_responses_events() {
+        let mut observer = ResponsesRequestObserver::default();
+        observer.client(&json!({"type": "response.create"}), None);
+        observer.upstream(&json!({
+            "type": "response.created",
+            "id": "resp_root"
+        }));
+        observer.upstream(&json!({
+            "type": "response.completed",
+            "id": "resp_root"
+        }));
+        let summary = observer.summary();
+        assert_eq!(summary.unassociated_events, 0);
+        assert_eq!(summary.terminal_event(), Some("response.completed"));
+        assert_eq!(summary.recent[0].response_id.as_deref(), Some("resp_root"));
     }
 }

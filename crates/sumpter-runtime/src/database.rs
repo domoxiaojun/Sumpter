@@ -12,14 +12,14 @@ use sea_orm::{
     TryGetable,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     marker::PhantomData,
     ops::Deref,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -181,11 +181,242 @@ impl StreamTrait for Session {
     }
 }
 
+const MAX_READ_POOL_PATHS: usize = 8;
+const MAX_READ_POOL_CONNS_PER_PATH: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified_nanos: u128,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(FileIdentity {
+            len: meta.len(),
+            modified_nanos,
+        })
+    }
+}
+
+struct CancelSlot {
+    armed: AtomicBool,
+    triggered: AtomicBool,
+    receiver: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+}
+
+impl CancelSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            triggered: AtomicBool::new(false),
+            receiver: Mutex::new(None),
+        })
+    }
+
+    fn reset(&self, receiver: Option<tokio::sync::watch::Receiver<bool>>) {
+        self.triggered.store(false, Ordering::Release);
+        let has_receiver = receiver.is_some();
+        *self.receiver.lock().unwrap() = receiver;
+        self.armed.store(has_receiver, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.armed.store(false, Ordering::Release);
+        *self.receiver.lock().unwrap() = None;
+    }
+
+    fn was_triggered(&self) -> bool {
+        self.triggered.load(Ordering::Acquire)
+    }
+}
+
+struct IdleReadConn {
+    db: DatabaseConnection,
+    cancel_slot: Arc<CancelSlot>,
+}
+
+struct ReadPoolBucket {
+    identity: FileIdentity,
+    last_used_seq: u64,
+    conns: Vec<IdleReadConn>,
+}
+
+#[derive(Default)]
+struct ReadPool {
+    next_seq: u64,
+    path_epochs: HashMap<PathBuf, u64>,
+    buckets: HashMap<PathBuf, ReadPoolBucket>,
+}
+
+fn read_pool() -> &'static Mutex<ReadPool> {
+    static POOL: OnceLock<Mutex<ReadPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(ReadPool::default()))
+}
+
+fn canonical_pool_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn close_idle_conns(conns: Vec<IdleReadConn>) {
+    if conns.is_empty() {
+        return;
+    }
+    let _ = crate::query_executor::without_cancellation(|| {
+        run(async move {
+            for conn in conns {
+                let _ = conn.db.close().await;
+            }
+            Ok(())
+        })
+    });
+}
+
+fn take_pooled_read_conn(path: &Path) -> Option<(IdleReadConn, PathBuf, FileIdentity, u64)> {
+    let key = canonical_pool_path(path);
+    let identity = file_identity(&key)?;
+    let (evicted, hit, epoch) = {
+        let mut pool = read_pool().lock().unwrap();
+        let epoch = *pool.path_epochs.get(&key).unwrap_or(&0);
+        pool.next_seq = pool.next_seq.wrapping_add(1);
+        let seq = pool.next_seq;
+        let mut evicted = Vec::new();
+        let hit = if let Some(bucket) = pool.buckets.get_mut(&key) {
+            if bucket.identity != identity {
+                if let Some(old) = pool.buckets.remove(&key) {
+                    evicted = old.conns;
+                }
+                None
+            } else {
+                bucket.last_used_seq = seq;
+                let conn = bucket.conns.pop();
+                if bucket.conns.is_empty() {
+                    pool.buckets.remove(&key);
+                }
+                conn
+            }
+        } else {
+            None
+        };
+        (evicted, hit, epoch)
+    };
+    close_idle_conns(evicted);
+    hit.map(|conn| (conn, key, identity, epoch))
+}
+
+fn return_pooled_read_conn(key: PathBuf, identity: FileIdentity, epoch: u64, conn: IdleReadConn) {
+    if file_identity(&key).is_none_or(|current| current != identity) {
+        close_idle_conns(vec![conn]);
+        return;
+    }
+    let mut to_close = Vec::new();
+    {
+        let mut pool = read_pool().lock().unwrap();
+        let current_epoch = *pool.path_epochs.get(&key).unwrap_or(&0);
+        if current_epoch != epoch {
+            to_close.push(conn);
+        } else {
+            pool.next_seq = pool.next_seq.wrapping_add(1);
+            let seq = pool.next_seq;
+            if let Some(bucket) = pool.buckets.get_mut(&key) {
+                if bucket.identity != identity {
+                    to_close.extend(std::mem::take(&mut bucket.conns));
+                    bucket.identity = identity;
+                }
+                bucket.last_used_seq = seq;
+                if bucket.conns.len() < MAX_READ_POOL_CONNS_PER_PATH {
+                    bucket.conns.push(conn);
+                } else {
+                    to_close.push(conn);
+                }
+            } else {
+                while pool.buckets.len() >= MAX_READ_POOL_PATHS {
+                    let oldest_key = pool
+                        .buckets
+                        .iter()
+                        .min_by_key(|(_, b)| b.last_used_seq)
+                        .map(|(k, _)| k.clone());
+                    let Some(oldest_key) = oldest_key else {
+                        break;
+                    };
+                    if let Some(removed) = pool.buckets.remove(&oldest_key) {
+                        to_close.extend(removed.conns);
+                    }
+                }
+                pool.buckets.insert(
+                    key,
+                    ReadPoolBucket {
+                        identity,
+                        last_used_seq: seq,
+                        conns: vec![conn],
+                    },
+                );
+            }
+        }
+    }
+    close_idle_conns(to_close);
+}
+
+pub(crate) fn invalidate_read_pool(path: &Path) {
+    let canonical = canonical_pool_path(path);
+    let raw = path.to_path_buf();
+    let evicted = {
+        let mut pool = read_pool().lock().unwrap();
+        let next_epoch_canonical = pool.path_epochs.get(&canonical).copied().unwrap_or(0) + 1;
+        pool.path_epochs
+            .insert(canonical.clone(), next_epoch_canonical);
+        if raw != canonical {
+            let next_epoch_raw = pool.path_epochs.get(&raw).copied().unwrap_or(0) + 1;
+            pool.path_epochs.insert(raw.clone(), next_epoch_raw);
+        }
+        let mut out = Vec::new();
+        if let Some(bucket) = pool.buckets.remove(&canonical) {
+            out.extend(bucket.conns);
+        }
+        if raw != canonical
+            && let Some(bucket) = pool.buckets.remove(&raw)
+        {
+            out.extend(bucket.conns);
+        }
+        out
+    };
+    close_idle_conns(evicted);
+}
+
+struct ReadPoolMeta {
+    key: PathBuf,
+    identity: FileIdentity,
+    epoch: u64,
+}
+
 /// One physical SQLite connection. Each read transaction keeps its snapshot;
 /// the writer never competes with another writer inside an implicit pool.
 pub struct Connection {
     session: Option<Arc<Session>>,
-    progress_enabled: Option<Arc<AtomicBool>>,
+    cancel_slot: Option<Arc<CancelSlot>>,
+    read_pool_meta: Option<ReadPoolMeta>,
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +432,19 @@ impl Connection {
         Self::connect(path.as_ref(), false, false)
     }
     pub fn open_with_flags(path: impl AsRef<Path>, _flags: OpenFlags) -> Result<Self> {
+        if let Some((conn, key, identity, epoch)) = take_pooled_read_conn(path.as_ref()) {
+            conn.cancel_slot
+                .reset(crate::query_executor::cancellation());
+            return Ok(Self {
+                session: Some(Arc::new(Session::Connection(conn.db))),
+                cancel_slot: Some(conn.cancel_slot),
+                read_pool_meta: Some(ReadPoolMeta {
+                    key,
+                    identity,
+                    epoch,
+                }),
+            });
+        }
         Self::connect(path.as_ref(), true, false)
     }
     #[cfg(test)]
@@ -209,7 +453,24 @@ impl Connection {
     }
 
     fn connect(path: &Path, read_only: bool, in_memory: bool) -> Result<Self> {
-        let path = path.to_owned();
+        let pool_meta = if read_only && !in_memory {
+            let key = canonical_pool_path(path);
+            let identity = file_identity(&key);
+            identity.map(|identity| {
+                let epoch = {
+                    let pool = read_pool().lock().unwrap();
+                    *pool.path_epochs.get(&key).unwrap_or(&0)
+                };
+                ReadPoolMeta {
+                    key,
+                    identity,
+                    epoch,
+                }
+            })
+        } else {
+            None
+        };
+        let path_owned = path.to_owned();
         let mut options = ConnectOptions::new("sqlite://runtime");
         options
             .max_connections(1)
@@ -218,23 +479,27 @@ impl Connection {
             .connect_timeout(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(5));
         options.map_sqlx_sqlite_opts(move |options| {
-            options
-                .filename(&path)
+            let opts = options
+                .filename(&path_owned)
                 .in_memory(in_memory)
                 .shared_cache(false)
                 .read_only(read_only)
                 .create_if_missing(!read_only)
                 .busy_timeout(Duration::from_secs(5))
                 .pragma("foreign_keys", "ON")
-                .pragma("cache_size", "-2048")
+                .pragma("cache_size", "-16384")
+                .pragma("temp_store", "MEMORY");
+            if read_only {
+                opts.pragma("query_only", "ON")
+            } else {
+                opts
+            }
         });
         let db = run(async move { Database::connect(options).await })?;
-        let progress_enabled = if let Some(cancelled) = read_only
-            .then(crate::query_executor::cancellation)
-            .flatten()
-        {
-            let enabled = Arc::new(AtomicBool::new(true));
-            let callback_enabled = enabled.clone();
+        let cancel_slot = if read_only {
+            let slot = CancelSlot::new();
+            slot.reset(crate::query_executor::cancellation());
+            let callback_slot = slot.clone();
             let pool = db.get_sqlite_connection_pool().clone();
             run(async move {
                 let mut connection = pool
@@ -245,28 +510,36 @@ impl Connection {
                     .lock_handle()
                     .await
                     .map_err(|error| DbErr::Custom(error.to_string()))?;
-                let mut interrupted = false;
                 handle.set_progress_handler(10_000, move || {
-                    if interrupted
-                        || !callback_enabled.load(Ordering::Relaxed)
-                        || !*cancelled.borrow()
+                    if !callback_slot.armed.load(Ordering::Relaxed) || callback_slot.was_triggered()
                     {
+                        return true;
+                    }
+                    let cancelled = callback_slot
+                        .receiver
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|rx| *rx.borrow());
+                    if !cancelled {
                         return true;
                     }
                     // Stop the current statement once; allow the queued
                     // read-transaction rollback to finish after SQLITE_INTERRUPT.
-                    interrupted = true;
+                    callback_slot.triggered.store(true, Ordering::Release);
+                    callback_slot.armed.store(false, Ordering::Release);
                     false
                 });
                 Ok(())
             })?;
-            Some(enabled)
+            Some(slot)
         } else {
             None
         };
         Ok(Self {
             session: Some(Arc::new(Session::Connection(db))),
-            progress_enabled,
+            cancel_slot,
+            read_pool_meta: pool_meta,
         })
     }
 
@@ -327,8 +600,9 @@ impl Connection {
     }
 
     pub fn transaction_with_behavior(&mut self, _: TransactionBehavior) -> Result<Transaction<'_>> {
-        if let Some(enabled) = &self.progress_enabled {
-            enabled.store(true, Ordering::Relaxed);
+        if let Some(slot) = &self.cancel_slot {
+            let has_receiver = slot.receiver.lock().unwrap().is_some();
+            slot.armed.store(has_receiver, Ordering::Release);
         }
         let transaction = self.orm(|db| async move {
             match db.as_ref() {
@@ -339,7 +613,8 @@ impl Connection {
         Ok(Transaction {
             connection: Connection {
                 session: Some(Arc::new(Session::Transaction(transaction))),
-                progress_enabled: self.progress_enabled.clone(),
+                cancel_slot: self.cancel_slot.clone(),
+                read_pool_meta: None,
             },
             parent: PhantomData,
         })
@@ -353,21 +628,44 @@ impl Drop for Connection {
             .take()
             .and_then(|session| Arc::try_unwrap(session).ok())
         {
-            let enabled = self.progress_enabled.take();
-            let _ = crate::query_executor::without_cancellation(|| {
-                run(async move {
-                    // Do not disable the handler before the SQLite worker has
-                    // drained the cancelled statement ahead of this cleanup.
-                    let result = match session {
-                        Session::Connection(db) => db.close().await,
-                        Session::Transaction(db) => db.rollback().await,
-                    };
-                    if let Some(enabled) = enabled {
-                        enabled.store(false, Ordering::Relaxed);
+            let cancel_slot = self.cancel_slot.take();
+            let pool_meta = self.read_pool_meta.take();
+            match session {
+                Session::Connection(db) => {
+                    if let (Some(slot), Some(meta)) = (cancel_slot, pool_meta) {
+                        let triggered = slot.was_triggered();
+                        slot.clear();
+                        if !triggered {
+                            return_pooled_read_conn(
+                                meta.key,
+                                meta.identity,
+                                meta.epoch,
+                                IdleReadConn {
+                                    db,
+                                    cancel_slot: slot,
+                                },
+                            );
+                            return;
+                        }
                     }
-                    result
-                })
-            });
+                    let _ = crate::query_executor::without_cancellation(|| {
+                        run(async move { db.close().await })
+                    });
+                }
+                Session::Transaction(tx) => {
+                    let _ = crate::query_executor::without_cancellation(|| {
+                        run(async move {
+                            // Do not disable the handler before the SQLite worker has
+                            // drained the cancelled statement ahead of this cleanup.
+                            let result = tx.rollback().await;
+                            if let Some(slot) = cancel_slot {
+                                slot.armed.store(false, Ordering::Release);
+                            }
+                            result
+                        })
+                    });
+                }
+            }
         }
     }
 }
@@ -388,8 +686,8 @@ impl Deref for Transaction<'_> {
 }
 impl Transaction<'_> {
     pub fn commit(mut self) -> Result<()> {
-        if let Some(enabled) = &self.connection.progress_enabled {
-            enabled.store(false, Ordering::Relaxed);
+        if let Some(slot) = &self.connection.cancel_slot {
+            slot.armed.store(false, Ordering::Release);
         }
         let session = self.connection.session.take().expect("open transaction");
         let session = Arc::try_unwrap(session).map_err(|_| {
@@ -861,5 +1159,69 @@ mod tests {
         assert_eq!(row.input_tokens, None);
         assert_eq!(row.agent_role, None);
         assert!(connection.execute("INSERT INTO runtime_events(seq,change_seq,event_id,timestamp,kind,status_code,is_in_flight,payload_json,created_at,updated_at) VALUES(2,2,'nullable',0,'client',200,0,'{}',0,0)", params![]).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_pool_reuses_healthy_connections_and_discards_interrupted_ones() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "sumpter-read-pool-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("pool.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE sentinel(value INTEGER); INSERT INTO sentinel VALUES(1);",
+            )
+            .unwrap();
+
+        // 正常读取：归还并复用池中同一物理连接。
+        let reader1 = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count1: i64 = reader1
+            .query_row("SELECT COUNT(*) FROM sentinel", params![], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count1, 1);
+        drop(reader1);
+
+        // 取消读取：中断之后不得归还池中污染下一次读取。
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let query_path = path.clone();
+        let cancelled_task = tokio::spawn(crate::query_executor::run(move || {
+            let mut reader =
+                Connection::open_with_flags(query_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let tx = reader.transaction().unwrap();
+            let _ = started.send(());
+            let res = tx.query_row(
+                "WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+                 SELECT COUNT(*) FROM n a,n b,n c",
+                params![],
+                |row| row.get::<_, i64>(0),
+            );
+            res.is_err()
+        }));
+        ready.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancelled_task.abort();
+        let _ = cancelled_task.await;
+
+        writer
+            .execute("INSERT INTO sentinel VALUES(2)", params![])
+            .unwrap();
+        drop(writer);
+
+        let reader2 = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count2: i64 = reader2
+            .query_row("SELECT COUNT(*) FROM sentinel", params![], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count2, 2);
+        drop(reader2);
+        invalidate_read_pool(&path);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

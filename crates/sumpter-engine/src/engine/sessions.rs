@@ -567,26 +567,34 @@ impl Engine {
             return Ok(());
         };
         let _flush = self.inner.session_affinity_flush.lock().unwrap();
-        let assignments = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .session_sticky
-            .iter()
-            .filter(|(_, entry)| entry.persistent)
-            .map(|(key, entry)| {
-                (
-                    key.clone(),
-                    StickySessionAssignment {
-                        scheduling_group: entry.label.clone(),
-                        updated_at: entry.at,
-                    },
-                )
-            })
-            .collect();
-        dir.save_session_affinity(&assignments)
-            .map_err(|error| error.to_string())
+        let assignments = {
+            let state = self.inner.state.lock().unwrap();
+            // Clear dirty before releasing state so concurrent claims stay dirty.
+            self.inner
+                .session_affinity_dirty
+                .store(false, Ordering::Release);
+            state
+                .session_sticky
+                .iter()
+                .filter(|(_, entry)| entry.persistent)
+                .map(|(key, entry)| {
+                    (
+                        key.clone(),
+                        StickySessionAssignment {
+                            scheduling_group: entry.label.clone(),
+                            updated_at: entry.at,
+                        },
+                    )
+                })
+                .collect()
+        };
+        if let Err(error) = dir.save_session_affinity(&assignments) {
+            self.inner
+                .session_affinity_dirty
+                .store(true, Ordering::Release);
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 
     pub fn flush_resource_bindings_if_dirty(&self) {
@@ -697,18 +705,18 @@ impl Engine {
         );
     }
 
-    /// 取本会话可复用的签名回放状态。键含入口与真实上游模型,所以不会跨入口错配。
-    pub(super) fn gemini_replay(
+    /// 取本会话可复用的多轮签名回放状态。键含入口与真实上游模型,所以不会跨入口错配。
+    pub(super) fn gemini_replay_history(
         &self,
         endpoint_id: &str,
         upstream_model: &str,
         session: &str,
-    ) -> Option<sumpter_core::bridge_gemini::GeminiReplay> {
+    ) -> Vec<sumpter_core::bridge_gemini::GeminiReplay> {
         if session.is_empty() {
-            return None;
+            return Vec::new();
         }
         let mut state = self.inner.state.lock().unwrap();
-        state.gemini_replay.lookup(
+        state.gemini_replay.lookup_history(
             &super::gemini_replay::GeminiReplayKey {
                 endpoint_id: endpoint_id.to_string(),
                 upstream_model: upstream_model.to_string(),

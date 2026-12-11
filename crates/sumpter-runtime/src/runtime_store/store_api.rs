@@ -11,13 +11,14 @@ use super::{
     export_session_json, harden_database_file, load_snapshot, load_state, meta_i64, mpsc,
     normalize_startup, now, option_token, params, projection_maintenance_needed, read_connection,
     recreate_database, refresh_cached_storage, replace_pricing_database, reset_database,
-    rotate_retention_now, run_projection_maintenance, run_retention_maintenance, set_meta,
-    set_retention_database, setup_connection, thread, validate_cleanup_cutoff,
-    validate_pricing_update, validate_retention_update,
+    rotate_retention_now, run_projection_maintenance_with_prices, run_retention_maintenance,
+    set_meta, set_retention_database, setup_connection_with_preflight, thread,
+    validate_cleanup_cutoff, validate_pricing_update, validate_retention_update,
 };
 
 /// Checkpoint WAL, close the writer, then remove sidecar files left behind.
 fn release_sqlite_sidecars(connection: Connection, path: &Path) {
+    crate::database::invalidate_read_pool(path);
     let mut idle = false;
     for _ in 0..8 {
         match connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", params![], |row| {
@@ -46,9 +47,13 @@ impl RuntimeStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        check_existing_schema(&path)?;
+        let existed = path.exists();
+        if existed {
+            check_existing_schema(&path)?;
+        }
         let mut connection = Connection::open(&path).map_err(|error| error.to_string())?;
-        setup_connection(&mut connection).map_err(|error| error.to_string())?;
+        setup_connection_with_preflight(&mut connection, true)
+            .map_err(|error| error.to_string())?;
         harden_database_file(&path);
         let normalized_changes =
             normalize_startup(&mut connection).map_err(|error| error.to_string())?;
@@ -66,6 +71,8 @@ impl RuntimeStore {
             state.remember_change(change);
         }
         let snapshot = load_snapshot(&connection)?;
+        let initial_projection_maintenance =
+            projection_maintenance_needed(&connection).unwrap_or(true);
         let (sender, receiver) = mpsc::sync_channel::<Command>(PENDING_EVENTS_LIMIT);
         let worker_path = path.clone();
         let inner = Arc::new(Inner {
@@ -86,36 +93,34 @@ impl RuntimeStore {
         let worker_thread = thread::Builder::new()
             .name("runtime-sqlite".into())
             .spawn(move || {
-                let mut connection = match Connection::open(&worker_path) {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        if let Some(worker_inner) = worker_ref.upgrade() {
-                            worker_inner.state.lock().unwrap().last_error = Some(error.to_string());
-                        }
-                        return;
-                    }
-                };
-                if let Err(error) = setup_connection(&mut connection) {
-                    if let Some(worker_inner) = worker_ref.upgrade() {
-                        worker_inner.state.lock().unwrap().last_error = Some(error.to_string());
-                    }
-                    release_sqlite_sidecars(connection, &worker_path);
-                    return;
-                }
-                let mut projection_maintenance =
-                    projection_maintenance_needed(&connection).unwrap_or(true);
+                let mut connection = connection;
+                let mut projection_maintenance = initial_projection_maintenance;
+                let mut rollup_prices_cache: Option<(
+                    Option<i64>,
+                    Arc<crate::pricing_matcher::PriceBook>,
+                )> = None;
+                let mut rollup_debounce_until: Option<std::time::Instant> = None;
                 let mut pending = PendingBatch::default();
                 let mut retry_delay = RETRY_INITIAL;
                 loop {
                     let command = if pending.is_empty() {
                         if projection_maintenance {
-                            match receiver.recv_timeout(Duration::from_millis(25)) {
+                            let wait = rollup_debounce_until
+                                .map(|until| {
+                                    until.saturating_duration_since(std::time::Instant::now())
+                                })
+                                .unwrap_or_else(|| Duration::from_millis(25));
+                            match receiver.recv_timeout(wait) {
                                 Ok(command) => command,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
                                     let Some(worker_inner) = worker_ref.upgrade() else {
                                         break;
                                     };
-                                    match run_projection_maintenance(&mut connection) {
+                                    rollup_debounce_until = None;
+                                    match run_projection_maintenance_with_prices(
+                                        &mut connection,
+                                        &mut rollup_prices_cache,
+                                    ) {
                                         Ok(more) => {
                                             projection_maintenance = more;
                                             let _ = refresh_cached_storage(
@@ -180,6 +185,9 @@ impl RuntimeStore {
                                     Ok(()) => {
                                         retry_delay = RETRY_INITIAL;
                                         projection_maintenance = true;
+                                        rollup_debounce_until = Some(
+                                            std::time::Instant::now() + Duration::from_millis(250),
+                                        );
                                     }
                                     Err(error) => {
                                         worker_inner.state.lock().unwrap().last_error =
@@ -194,7 +202,13 @@ impl RuntimeStore {
                         }
                     };
                     match command {
-                        Command::Shutdown => break,
+                        Command::Shutdown => {
+                            if let Some(worker_inner) = worker_ref.upgrade() {
+                                let _ =
+                                    commit_pending(&worker_inner, &mut connection, &mut pending);
+                            }
+                            break;
+                        }
                         Command::Write(message) => {
                             let Some(worker_inner) = worker_ref.upgrade() else {
                                 break;
@@ -205,6 +219,9 @@ impl RuntimeStore {
                                     Ok(()) => {
                                         retry_delay = RETRY_INITIAL;
                                         projection_maintenance = true;
+                                        rollup_debounce_until = Some(
+                                            std::time::Instant::now() + Duration::from_millis(250),
+                                        );
                                     }
                                     Err(error) => {
                                         worker_inner.state.lock().unwrap().last_error =
@@ -226,6 +243,7 @@ impl RuntimeStore {
                             if result.is_ok() {
                                 retry_delay = RETRY_INITIAL;
                                 projection_maintenance = true;
+                                rollup_debounce_until = None;
                             } else if let Err(error) = &result {
                                 worker_inner.state.lock().unwrap().last_error = Some(error.clone());
                             }
@@ -399,7 +417,7 @@ impl RuntimeStore {
             .map_err(|error| error.to_string())?;
         let worker = Arc::new(super::WorkerLifecycle {
             inner: inner.clone(),
-            thread: Some(worker_thread),
+            thread: Mutex::new(Some(worker_thread)),
         });
         Ok((
             Self {
@@ -416,6 +434,10 @@ impl RuntimeStore {
 
     pub fn database_path(&self) -> &Path {
         &self.inner.path
+    }
+
+    pub fn shutdown(&self) {
+        self._worker.shutdown();
     }
 
     pub fn recent_changes_for_request(&self, request_id: &str) -> Vec<RuntimeChange> {
@@ -445,9 +467,8 @@ impl RuntimeStore {
         counters: RuntimeCounters,
     ) -> Result<RuntimeChange, String> {
         event.refresh_cache_read();
-        let payload_size = serde_json::to_vec(&event)
-            .map_err(|error| error.to_string())?
-            .len();
+        let payload_json = serde_json::to_string(&event).map_err(|error| error.to_string())?;
+        let payload_size = payload_json.len();
         let mut state = self.inner.state.lock().unwrap();
         let previous_counters = state.counters;
         let mut counter_delta = RuntimeCounters::default();
@@ -505,6 +526,7 @@ impl RuntimeStore {
             seq,
             change_seq,
             event: event.clone(),
+            payload_json,
             bytes: payload_size,
         };
         if let Err(error) = self.inner.sender.try_send(Command::Write(message)) {

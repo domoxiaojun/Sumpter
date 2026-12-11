@@ -204,10 +204,9 @@ fn ua_client(ua: &str) -> Option<ClientKind> {
     if let Some(kind) = crate::client_registry::product(ua)
         .as_deref()
         .and_then(crate::client_registry::kind_for_product)
+        && !matches!(kind, ClientKind::Pi | ClientKind::ClaudeCode)
     {
-        if !matches!(kind, ClientKind::Pi | ClientKind::ClaudeCode) {
-            return Some(kind);
-        }
+        return Some(kind);
     }
     let value = ua.to_ascii_lowercase();
     let first = value.split_whitespace().next()?;
@@ -1001,19 +1000,17 @@ pub fn observe_configured(
         } else if client(candidate) != Some(result.client_kind) {
             result.attribution.conflicts.push("clientKind".into());
         }
-        if let Some(b) = binding {
-            if (can_fill || client(&b.client) == Some(result.client_kind))
-                && result.client_variant == "unknown"
-                && !result
-                    .attribution
-                    .conflicts
-                    .iter()
-                    .any(|v| v == "clientVariant")
-            {
-                if let Some(v) = &b.variant {
-                    result.client_variant = v.clone();
-                }
-            }
+        if let Some(b) = binding
+            && (can_fill || client(&b.client) == Some(result.client_kind))
+            && result.client_variant == "unknown"
+            && !result
+                .attribution
+                .conflicts
+                .iter()
+                .any(|v| v == "clientVariant")
+            && let Some(v) = &b.variant
+        {
+            result.client_variant = v.clone();
         }
         result.attribution.evidence.push(AttributionEvidence {
             field: "clientKind".into(),
@@ -1104,12 +1101,12 @@ fn fill_known_client(
     result.agent_role = recovered.agent_role;
     result.agent_name = recovered.agent_name;
     result.request_kind = recovered.request_kind;
-    if let Some(identity) = result.attribution.identity.as_mut() {
-        if let Some(native) = recovered.attribution.identity {
-            identity.engine = native.engine;
-            identity.agent_id = native.agent_id;
-            identity.parent_agent_id = native.parent_agent_id;
-        }
+    if let Some(identity) = result.attribution.identity.as_mut()
+        && let Some(native) = recovered.attribution.identity
+    {
+        identity.engine = native.engine;
+        identity.agent_id = native.agent_id;
+        identity.parent_agent_id = native.parent_agent_id;
     }
     for e in recovered
         .attribution

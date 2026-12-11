@@ -552,3 +552,102 @@ fn gemini_client_bridge_error_is_json_for_non_stream_clients() {
     .unwrap();
     assert!(out.starts_with("data: "), "{out}");
 }
+
+#[test]
+fn gemini_stream_thought_emits_thinking_block_without_polluting_output_tokens() {
+    let mut bridge = GeminiStreamBridge::new("msg_t".into(), "gemini-2.5-pro".into(), true);
+    let mut bytes = bridge.feed(
+        br#"data: {"error":null,"candidates":[{"content":{"role":"model","parts":[{"text":"deep thought","thought":true,"thoughtSignature":"sig-thought"}]}}]}
+
+"#,
+    );
+    bytes.extend(bridge.feed(
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_up_99","name":"read_file","args":{"path":"a"}},"thoughtSignature":"sig-call"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":25}}
+
+"#,
+    ));
+    bytes.extend(bridge.finish());
+    let events = sse_events(&String::from_utf8(bytes).unwrap());
+    assert!(events.iter().any(|(ev, data)| ev == "content_block_delta"
+        && data["delta"]["type"] == "thinking_delta"
+        && data["delta"]["thinking"] == "deep thought"));
+    assert!(events.iter().any(|(ev, data)| ev == "content_block_delta"
+        && data["delta"]["type"] == "signature_delta"
+        && data["delta"]["signature"] == "sig-thought"));
+    assert!(events.iter().any(|(ev, data)| ev == "content_block_start"
+        && data["content_block"]["type"] == "tool_use"
+        && data["content_block"]["id"] == "call_up_99"));
+    assert_eq!(bridge.usage(), (10, 4, 25));
+}
+
+#[test]
+fn gemini_replay_preserves_parallel_slots_and_multi_turn_history() {
+    use sumpter_core::bridge_gemini::try_make_gemini_body_with_history;
+
+    // 第一轮有两个并行 functionCall，只有第二个带 thoughtSignature，不应错位填到第一个上。
+    let turn1_replay = GeminiReplay {
+        parts: vec![
+            json!({"functionCall": {"name": "a_tool", "args": {"x": 1}}}),
+            json!({"functionCall": {"name": "b_tool", "args": {"y": 2}}, "thoughtSignature": "sig-b"}),
+        ],
+    };
+    let turn2_replay = GeminiReplay {
+        parts: vec![
+            json!({"functionCall": {"name": "c_tool", "args": {"z": 3}}, "thoughtSignature": "sig-c"}),
+        ],
+    };
+    let req = request(json!({
+        "model": "gemini-2.5-pro",
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "c1", "name": "a_tool", "input": {"x": 1}},
+                {"type": "tool_use", "id": "c2", "name": "b_tool", "input": {"y": 2}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": "r1"},
+                {"type": "tool_result", "tool_use_id": "c2", "content": "r2"},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "c3", "name": "c_tool", "input": {"z": 3}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c3", "content": "r3"},
+            ]},
+        ],
+    }));
+    let body =
+        try_make_gemini_body_with_history(&req, None, &[turn1_replay, turn2_replay]).unwrap();
+    let t1_parts = body["contents"][0]["parts"].as_array().unwrap();
+    assert!(t1_parts[0].get("thoughtSignature").is_none());
+    assert_eq!(t1_parts[1]["thoughtSignature"], "sig-b");
+    let t2_parts = body["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(t2_parts[0]["thoughtSignature"], "sig-c");
+}
+
+#[test]
+fn gemini_client_bridge_reads_message_start_usage_preserves_id_and_emits_error_on_truncation() {
+    let mut bridge = GeminiClientBridge::new("gemini-2.5-pro".into(), false);
+    let sse = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"gemini-2.5-pro\",\"usage\":{\"input_tokens\":42}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_custom_9\",\"name\":\"read\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]
+    .concat();
+    let mut out = bridge.feed(sse.as_bytes());
+    out.extend(bridge.finish());
+    let body: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(body["usageMetadata"]["promptTokenCount"], 42);
+    assert_eq!(
+        body["candidates"][0]["content"]["parts"][0]["functionCall"]["id"],
+        "toolu_custom_9"
+    );
+
+    let mut truncated = GeminiClientBridge::new("gemini-2.5-pro".into(), true);
+    let err_bytes = truncated.finish();
+    assert!(!err_bytes.is_empty());
+    let err_text = String::from_utf8(err_bytes).unwrap();
+    assert!(err_text.contains("\"error\""), "{err_text}");
+}

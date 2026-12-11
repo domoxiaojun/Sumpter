@@ -850,3 +850,59 @@ fn foreign_reasoning_ciphertext_is_still_rejected() {
     });
     assert!(check_responses_to_anthropic(&malformed).is_err());
 }
+
+#[test]
+fn redacted_thinking_and_unsigned_thinking_round_trip_cleanly() {
+    let sse = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"up\",\"usage\":{\"input_tokens\":3}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-xyz\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"unsigned\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]
+    .concat();
+
+    // Chat 端不得将 redacted_thinking 变成文本内容。
+    let mut chat = ChatClientBridge::new("m_chat".into(), "up".into(), false);
+    let chat_out: Value = serde_json::from_str(&feed_in_pieces(&mut chat, &sse, 11)).unwrap();
+    assert_eq!(chat_out["choices"][0]["message"]["content"], "done");
+
+    // Responses 端应封装 redacted_thinking 与无签名 thinking，回传时 checker 放行且不向 Anthropic 发送空签名块。
+    let mut resp = ResponsesClientBridge::new("m_resp".into(), "up".into(), false);
+    let resp_out: Value = serde_json::from_str(&feed_in_pieces(&mut resp, &sse, 11)).unwrap();
+    let mut roundtrip_input = vec![json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hi"}]
+    })];
+    for item in resp_out["output"].as_array().unwrap() {
+        roundtrip_input.push(item.clone());
+    }
+    let echoed = json!({
+        "model": "claude-opus-5",
+        "input": roundtrip_input,
+    });
+    assert!(
+        check_responses_to_anthropic(&echoed).is_ok(),
+        "redacted_thinking and bridge-enveloped unsigned thinking must pass inbound check"
+    );
+    let converted = responses_to_anthropic(&echoed).unwrap();
+    let assistant_blocks = converted["messages"][1]["content"].as_array().unwrap();
+    assert!(
+        assistant_blocks
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking" && b["data"] == "opaque-xyz")
+    );
+    assert!(
+        !assistant_blocks
+            .iter()
+            .any(|b| b["type"] == "thinking" && b["signature"] == ""),
+        "must not emit unsigned thinking block to Anthropic"
+    );
+}

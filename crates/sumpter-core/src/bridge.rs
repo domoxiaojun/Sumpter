@@ -1822,7 +1822,7 @@ impl OpenAiStreamBridge {
             return self.complete();
         }
         if let Ok(error) = serde_json::from_str::<Value>(&payload)
-            && error.get("error").is_some()
+            && error.get("error").is_some_and(|value| !value.is_null())
         {
             return self.fail("upstream emitted chat stream error");
         }
@@ -2637,18 +2637,34 @@ impl ResponsesStreamBridge {
                     events.push(text_delta_event(delta, index));
                 }
             }
-            "response.completed" => {
-                let response = object.get("response");
-                let status = response
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("completed");
-                if status == "incomplete" || status == "failed" {
+            "response.completed" | "response.done" | "response.incomplete" => {
+                let event_type = object.get("type").and_then(Value::as_str).unwrap_or("");
+                let response = object.get("response").unwrap_or(&object);
+                let status = response.get("status").and_then(Value::as_str).unwrap_or(
+                    if event_type == "response.incomplete" {
+                        "incomplete"
+                    } else {
+                        "completed"
+                    },
+                );
+                let incomplete_reason = response
+                    .pointer("/incomplete_details/reason")
+                    .or_else(|| response.pointer("/incompleteDetails/reason"))
+                    .or_else(|| object.pointer("/incomplete_details/reason"))
+                    .or_else(|| object.pointer("/incompleteDetails/reason"))
+                    .and_then(Value::as_str);
+                if status == "failed"
+                    || (status == "incomplete" && incomplete_reason != Some("max_output_tokens"))
+                {
                     let detail = if status == "incomplete" {
-                        response
-                            .and_then(|r| r.pointer("/incomplete_details/reason"))
-                            .and_then(Value::as_str)
-                            .map(|reason| format!("upstream response incomplete ({reason})"))
+                        incomplete_reason
+                            .map(|reason| {
+                                if event_type == "response.incomplete" {
+                                    format!("upstream emitted response.incomplete ({reason})")
+                                } else {
+                                    format!("upstream response incomplete ({reason})")
+                                }
+                            })
                             .unwrap_or_else(|| "upstream response incomplete".into())
                     } else {
                         "upstream response failed".into()
@@ -2656,10 +2672,7 @@ impl ResponsesStreamBridge {
                     return self.fail(detail);
                 }
                 self.ensure_message_started(&mut events);
-                if let Some(output) = response
-                    .and_then(|r| r.get("output"))
-                    .and_then(Value::as_array)
-                {
+                if let Some(output) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in output.iter().enumerate() {
                         if item.get("type").and_then(Value::as_str) == Some("function_call")
                             && let Err(detail) = self.open_function_call_block(
@@ -2685,34 +2698,21 @@ impl ResponsesStreamBridge {
                     self.tool_calls[slot].finalized = true;
                     self.flush_tool_arguments(slot, &mut events);
                 }
-                if let Some(model) = response
-                    .and_then(|r| r.get("model"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(model) = response.get("model").and_then(Value::as_str) {
                     self.model = model.to_string();
                 }
                 if let Some(tokens) = response
-                    .and_then(|r| r.get("usage"))
-                    .and_then(|u| u.get("output_tokens"))
+                    .pointer("/usage/output_tokens")
                     .and_then(Value::as_i64)
                 {
                     self.output_tokens = tokens;
                 }
                 if let Some(tokens) = response
-                    .and_then(|r| r.get("usage"))
-                    .and_then(|u| u.get("input_tokens"))
+                    .pointer("/usage/input_tokens")
                     .and_then(Value::as_i64)
                 {
                     self.input_tokens = tokens;
                 }
-                let status = response
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("completed");
-                let incomplete_reason = response
-                    .and_then(|r| r.get("incomplete_details"))
-                    .and_then(|d| d.get("reason"))
-                    .and_then(Value::as_str);
                 self.stop_reason = if status == "incomplete" {
                     if incomplete_reason == Some("max_output_tokens") {
                         "max_tokens"
@@ -2747,14 +2747,6 @@ impl ResponsesStreamBridge {
                     self.finished = true;
                     self.terminal = BridgeTerminal::Completed;
                 }
-            }
-            "response.incomplete" => {
-                let reason = object
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream response incomplete");
-                events
-                    .extend(self.fail(format!("upstream emitted response.incomplete ({reason})")));
             }
             "response.failed" | "error" => {
                 events.extend(self.fail("upstream emitted response.failed"));
@@ -3462,7 +3454,33 @@ mod tests {
         let events = parse_events(
             &bridge.feed(b"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"),
         );
-        assert!(events.iter().any(|(e, _)| e == "error"));
+        let delta = events.iter().find(|(e, _)| e == "message_delta").unwrap();
+        assert_eq!(delta.1["delta"]["stop_reason"], "max_tokens");
+        assert!(events.iter().any(|(e, _)| e == "message_stop"));
+        assert_eq!(bridge.terminal(), BridgeTerminal::Completed);
+
+        // response.done 同样视为正常完成；非 max_output_tokens 的 incomplete 仍报错。
+        let mut done_bridge =
+            ResponsesStreamBridge::new("m_done".into(), "seed-model".into(), false);
+        done_bridge.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n");
+        let done_events = parse_events(
+            &done_bridge.feed(b"data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n"),
+        );
+        assert!(done_events.iter().any(|(e, _)| e == "message_stop"));
+        assert_eq!(done_bridge.terminal(), BridgeTerminal::Completed);
+
+        let mut filtered = ResponsesStreamBridge::new("m_cf".into(), "seed-model".into(), false);
+        let cf_events = parse_events(
+            &filtered.feed(b"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n"),
+        );
+        assert!(cf_events.iter().any(|(e, _)| e == "error"));
+
+        // Chat stream `"error": null` 不得误判为流错误。
+        let mut chat = OpenAiStreamBridge::new("m_null".into(), "seed".into(), false, false);
+        let chat_events = parse_events(
+            &chat.feed(b"data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        );
+        assert!(chat_events.iter().any(|(e, _)| e == "message_stop"));
 
         // 上游中断没发 completed:finish 兜底补齐。
         let mut dropped = ResponsesStreamBridge::new("m2".into(), String::new(), false);

@@ -315,6 +315,87 @@ impl Default for DiagnosticCaptureState {
         }
     }
 }
+struct EncodedStart {
+    inbound_headers: Vec<DiagnosticHeader>,
+    inbound_body: String,
+    inbound_body_encoding: DiagnosticDataEncoding,
+    body_truncated: bool,
+    truncated: bool,
+    encoded_bytes: usize,
+}
+
+fn encode_capture_start_parts(
+    headers: &[(String, String)],
+    body: &[u8],
+    remaining: usize,
+) -> EncodedStart {
+    let (inbound_headers, headers_truncated) = diagnostic_headers(headers, remaining);
+    let header_bytes = inbound_headers
+        .iter()
+        .map(|header| header.name.len() + header.value.len())
+        .sum::<usize>();
+    let _timer = super::performance::StageTimer::new("capture_inbound", body.len());
+    let (inbound_body, inbound_body_encoding, body_truncated) = diagnostic_payload(
+        body,
+        remaining.saturating_sub(header_bytes),
+        encoded_headers(&inbound_headers),
+    );
+    let encoded_bytes = header_bytes + inbound_body.len() + inbound_body_encoding.storage_bytes();
+    EncodedStart {
+        inbound_headers,
+        inbound_body,
+        inbound_body_encoding,
+        body_truncated,
+        truncated: headers_truncated || body_truncated,
+        encoded_bytes,
+    }
+}
+
+struct EncodedAttempt {
+    outbound_url: String,
+    outbound_headers: Vec<DiagnosticHeader>,
+    outbound_body: String,
+    outbound_body_encoding: DiagnosticDataEncoding,
+    body_truncated: bool,
+    truncated: bool,
+    encoded_bytes: usize,
+}
+
+fn encode_attempt_parts(
+    outbound_url_raw: &str,
+    request_headers: &[(String, String)],
+    request_body: &[u8],
+    remaining: usize,
+) -> EncodedAttempt {
+    let (outbound_url, url_truncated) = diagnostic_text(outbound_url_raw.as_bytes(), remaining);
+    let remaining_after_url = remaining.saturating_sub(outbound_url.len());
+    let (outbound_headers, headers_truncated) =
+        diagnostic_headers(request_headers, remaining_after_url);
+    let header_bytes = outbound_headers
+        .iter()
+        .map(|header| header.name.len() + header.value.len())
+        .sum::<usize>();
+    let _timer = super::performance::StageTimer::new("capture_outbound", request_body.len());
+    let (outbound_body, outbound_body_encoding, body_truncated) = diagnostic_payload(
+        request_body,
+        remaining_after_url.saturating_sub(header_bytes),
+        encoded_headers(&outbound_headers),
+    );
+    let encoded_bytes = outbound_url.len()
+        + header_bytes
+        + outbound_body.len()
+        + outbound_body_encoding.storage_bytes();
+    EncodedAttempt {
+        outbound_url,
+        outbound_headers,
+        outbound_body,
+        outbound_body_encoding,
+        body_truncated,
+        truncated: url_truncated || headers_truncated || body_truncated,
+        encoded_bytes,
+    }
+}
+
 impl Engine {
     pub fn diagnostic_capture_snapshot(&self) -> DiagnosticCaptureSnapshot {
         capture_snapshot(&self.inner.capture.lock().unwrap())
@@ -329,14 +410,25 @@ impl Engine {
             "records": cache.records.clone()})
     }
 
+    fn sync_capture_flags(&self, capture: &DiagnosticCaptureState) {
+        self.inner
+            .capture_enabled
+            .store(capture.enabled, Ordering::Release);
+        self.inner
+            .capture_has_records
+            .store(!capture.records.is_empty(), Ordering::Release);
+    }
+
     /// 同步只读索引的状态字段，而不复制任何正文。
     fn sync_capture_index_status(&self, capture: &DiagnosticCaptureState) {
+        self.sync_capture_flags(capture);
         let mut cache = self.inner.capture_index.lock().unwrap();
         sync_capture_index_status(&mut cache, capture);
     }
 
     /// 新记录插入/删除会改变窗口，重建最多 200 条轻量元数据即可。
     fn sync_capture_index_window(&self, capture: &DiagnosticCaptureState) {
+        self.sync_capture_flags(capture);
         let mut cache = self.inner.capture_index.lock().unwrap();
         sync_capture_index_status(&mut cache, capture);
         cache.records = capture
@@ -350,6 +442,7 @@ impl Engine {
     /// 更新窗口内的一条记录；窗口外的明文记录仍完整保留，但不需要为
     /// 不可见的索引分配 JSON。
     fn sync_capture_index_record(&self, capture: &DiagnosticCaptureState, request_id: &str) {
+        self.sync_capture_flags(capture);
         let position = capture
             .records
             .iter()
@@ -543,8 +636,53 @@ impl Engine {
         body: &[u8],
         meta: &ClientMeta,
     ) {
+        if !self.inner.capture_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let base_bytes = request_id.len()
+            + method.len()
+            + path.len()
+            + meta.client_model.len()
+            + meta.effective_model.len()
+            + meta.feature_rule_id.as_ref().map_or(0, String::len);
+        let remaining = {
+            let mut capture = self.inner.capture.lock().unwrap();
+            if !capture.enabled {
+                self.sync_capture_flags(&capture);
+                return;
+            }
+            let existing_bytes = capture
+                .records
+                .iter()
+                .find(|record| record.request_id == request_id)
+                .map_or(0, record_size);
+            let available = capture
+                .max_bytes
+                .saturating_sub(capture.captured_bytes.saturating_sub(existing_bytes));
+            if base_bytes > available {
+                if let Some(index) = capture
+                    .records
+                    .iter()
+                    .position(|record| record.request_id == request_id)
+                {
+                    let removed = capture.records.remove(index);
+                    capture.captured_bytes =
+                        capture.captured_bytes.saturating_sub(record_size(&removed));
+                }
+                refresh_capture_usage(&mut capture, true);
+                self.sync_capture_index_window(&capture);
+                self.inner.capture_dirty.store(true, Ordering::Release);
+                return;
+            }
+            available - base_bytes
+        };
+
+        // 耗时编码（UTF-8 检查 / Base64）在互斥锁外执行，避免阻塞并发请求热路径。
+        let encoded = encode_capture_start_parts(headers, body, remaining);
+
         let mut capture = self.inner.capture.lock().unwrap();
         if !capture.enabled {
+            self.sync_capture_flags(&capture);
             return;
         }
         if let Some(index) = capture
@@ -555,12 +693,6 @@ impl Engine {
             let removed = capture.records.remove(index);
             capture.captured_bytes = capture.captured_bytes.saturating_sub(record_size(&removed));
         }
-        let base_bytes = request_id.len()
-            + method.len()
-            + path.len()
-            + meta.client_model.len()
-            + meta.effective_model.len()
-            + meta.feature_rule_id.as_ref().map_or(0, String::len);
         let available = capture.max_bytes.saturating_sub(capture.captured_bytes);
         if base_bytes > available {
             refresh_capture_usage(&mut capture, true);
@@ -568,30 +700,23 @@ impl Engine {
             self.inner.capture_dirty.store(true, Ordering::Release);
             return;
         }
-        let remaining = available - base_bytes;
-        let (inbound_headers, headers_truncated) = diagnostic_headers(headers, remaining);
-        let header_bytes = inbound_headers
-            .iter()
-            .map(|header| header.name.len() + header.value.len())
-            .sum::<usize>();
-        let _timer = super::performance::StageTimer::new("capture_inbound", body.len());
-        let (inbound_body, inbound_body_encoding, body_truncated) = diagnostic_payload(
-            body,
-            remaining.saturating_sub(header_bytes),
-            encoded_headers(&inbound_headers),
-        );
-        let truncated = headers_truncated || body_truncated;
+        let latest_remaining = available - base_bytes;
+        let encoded = if encoded.encoded_bytes > latest_remaining {
+            encode_capture_start_parts(headers, body, latest_remaining)
+        } else {
+            encoded
+        };
         let record = DiagnosticRequestCapture {
             websocket_trace: None,
             request_id: request_id.into(),
             timestamp: now_unix(),
             method: method.into(),
             path: path.into(),
-            inbound_headers,
-            inbound_body: inbound_body.into(),
-            inbound_body_encoding,
+            inbound_headers: encoded.inbound_headers,
+            inbound_body: encoded.inbound_body.into(),
+            inbound_body_encoding: encoded.inbound_body_encoding,
             inbound_body_bytes: body.len() as u64,
-            inbound_body_truncated: body_truncated,
+            inbound_body_truncated: encoded.body_truncated,
             client_kind: meta.client_kind,
             request_purpose: meta.purpose,
             client_model: meta.client_model.clone(),
@@ -608,11 +733,11 @@ impl Engine {
             outcome: None,
             failure_kind: None,
             failure_detail: None,
-            truncated,
+            truncated: encoded.truncated,
         };
         capture.captured_bytes = capture.captured_bytes.saturating_add(record_size(&record));
         capture.records.insert(0, record);
-        refresh_capture_usage(&mut capture, truncated);
+        refresh_capture_usage(&mut capture, encoded.truncated);
         self.sync_capture_index_window(&capture);
         self.inner.capture_dirty.store(true, Ordering::Release);
     }
@@ -625,8 +750,50 @@ impl Engine {
         started: Instant,
     ) -> String {
         let id = new_event_id();
+        if !self.inner.capture_enabled.load(Ordering::Acquire) {
+            return id;
+        }
+        let protocol = protocol_token(endpoint.protocol).to_string();
+        let base_bytes = id.len()
+            + endpoint.endpoint_id.len()
+            + endpoint.endpoint_name.len()
+            + protocol.len()
+            + request.method.len();
+        let remaining = {
+            let mut capture = self.inner.capture.lock().unwrap();
+            if !capture.enabled {
+                self.sync_capture_flags(&capture);
+                return id;
+            }
+            let Some(record_index) = capture
+                .records
+                .iter()
+                .position(|record| record.request_id == request_id)
+            else {
+                return id;
+            };
+            let available = capture.max_bytes.saturating_sub(capture.captured_bytes);
+            if base_bytes > available {
+                capture.records[record_index].truncated = true;
+                refresh_capture_usage(&mut capture, true);
+                self.sync_capture_index_record(&capture, request_id);
+                self.inner.capture_dirty.store(true, Ordering::Release);
+                return id;
+            }
+            available - base_bytes
+        };
+
+        let outbound_url_raw = format!("{}{}", request.base_url, request.path_and_query);
+        let encoded = encode_attempt_parts(
+            &outbound_url_raw,
+            &request.headers,
+            &request.body,
+            remaining,
+        );
+
         let mut capture = self.inner.capture.lock().unwrap();
         if !capture.enabled {
+            self.sync_capture_flags(&capture);
             return id;
         }
         let Some(record_index) = capture
@@ -636,14 +803,6 @@ impl Engine {
         else {
             return id;
         };
-        let started_at_ms =
-            ((now_unix() - capture.records[record_index].timestamp) * 1000.0).max(0.0) as i64;
-        let protocol = protocol_token(endpoint.protocol).to_string();
-        let base_bytes = id.len()
-            + endpoint.endpoint_id.len()
-            + endpoint.endpoint_name.len()
-            + protocol.len()
-            + request.method.len();
         let available = capture.max_bytes.saturating_sub(capture.captured_bytes);
         if base_bytes > available {
             capture.records[record_index].truncated = true;
@@ -652,22 +811,19 @@ impl Engine {
             self.inner.capture_dirty.store(true, Ordering::Release);
             return id;
         }
-        let remaining = available - base_bytes;
-        let outbound_url_raw = format!("{}{}", request.base_url, request.path_and_query);
-        let (outbound_url, url_truncated) = diagnostic_text(outbound_url_raw.as_bytes(), remaining);
-        let remaining = remaining.saturating_sub(outbound_url.len());
-        let (outbound_headers, headers_truncated) = diagnostic_headers(&request.headers, remaining);
-        let header_bytes = outbound_headers
-            .iter()
-            .map(|header| header.name.len() + header.value.len())
-            .sum::<usize>();
-        let _timer = super::performance::StageTimer::new("capture_outbound", request.body.len());
-        let (outbound_body, outbound_body_encoding, body_truncated) = diagnostic_payload(
-            &request.body,
-            remaining.saturating_sub(header_bytes),
-            encoded_headers(&outbound_headers),
-        );
-        let truncated = url_truncated || headers_truncated || body_truncated;
+        let latest_remaining = available - base_bytes;
+        let encoded = if encoded.encoded_bytes > latest_remaining {
+            encode_attempt_parts(
+                &outbound_url_raw,
+                &request.headers,
+                &request.body,
+                latest_remaining,
+            )
+        } else {
+            encoded
+        };
+        let started_at_ms =
+            ((now_unix() - capture.records[record_index].timestamp) * 1000.0).max(0.0) as i64;
         let attempt = DiagnosticAttemptCapture {
             id: id.clone(),
             endpoint_id: endpoint.endpoint_id.clone(),
@@ -678,12 +834,12 @@ impl Engine {
             route_mode: Some(endpoint.route_mode),
             started_at_ms,
             outbound_method: request.method.clone(),
-            outbound_url,
-            outbound_headers,
-            outbound_body: outbound_body.into(),
-            outbound_body_encoding,
+            outbound_url: encoded.outbound_url,
+            outbound_headers: encoded.outbound_headers,
+            outbound_body: encoded.outbound_body.into(),
+            outbound_body_encoding: encoded.outbound_body_encoding,
             outbound_body_bytes: request.body.len() as u64,
-            outbound_body_truncated: body_truncated,
+            outbound_body_truncated: encoded.body_truncated,
             response_status: None,
             response_headers: Vec::new(),
             upstream_chunks: Vec::new(),
@@ -694,9 +850,9 @@ impl Engine {
             .captured_bytes
             .saturating_add(diagnostic_attempt_size(&attempt));
         let record = &mut capture.records[record_index];
-        record.truncated |= truncated;
+        record.truncated |= encoded.truncated;
         record.attempts.push(attempt);
-        refresh_capture_usage(&mut capture, truncated);
+        refresh_capture_usage(&mut capture, encoded.truncated);
         self.sync_capture_index_record(&capture, request_id);
         self.inner.capture_dirty.store(true, Ordering::Release);
         if capture.enabled {
@@ -711,6 +867,11 @@ impl Engine {
         attempt_id: &str,
         result: &Result<crate::outbound::UpstreamResponse, TransportError>,
     ) {
+        if !self.inner.capture_enabled.load(Ordering::Acquire)
+            && !self.inner.capture_has_records.load(Ordering::Acquire)
+        {
+            return;
+        }
         let mut capture = self.inner.capture.lock().unwrap();
         let elapsed_ms = capture
             .attempt_started
@@ -787,11 +948,41 @@ impl Engine {
         bytes: &[u8],
         at_ms: i64,
     ) {
-        let mut capture = self.inner.capture.lock().unwrap();
-        if !capture.enabled {
+        if !self.inner.capture_enabled.load(Ordering::Acquire) {
             return;
         }
-        let remaining = capture.max_bytes.saturating_sub(capture.captured_bytes);
+        let (remaining, binary) = {
+            let capture = self.inner.capture.lock().unwrap();
+            if !capture.enabled {
+                self.sync_capture_flags(&capture);
+                return;
+            }
+            let Some(record) = capture
+                .records
+                .iter()
+                .find(|record| record.request_id == request_id)
+            else {
+                return;
+            };
+            let Some(attempt) = record
+                .attempts
+                .iter()
+                .find(|attempt| attempt.id == attempt_id)
+            else {
+                return;
+            };
+            (
+                capture.max_bytes.saturating_sub(capture.captured_bytes),
+                encoded_headers(&attempt.response_headers),
+            )
+        };
+        let encoded = diagnostic_payload(bytes, remaining, binary);
+
+        let mut capture = self.inner.capture.lock().unwrap();
+        if !capture.enabled {
+            self.sync_capture_flags(&capture);
+            return;
+        }
         let Some(record_index) = capture
             .records
             .iter()
@@ -806,10 +997,13 @@ impl Engine {
         else {
             return;
         };
-        let binary = encoded_headers(
-            &capture.records[record_index].attempts[attempt_index].response_headers,
-        );
-        let (data, data_encoding, truncated) = diagnostic_payload(bytes, remaining, binary);
+        let latest_remaining = capture.max_bytes.saturating_sub(capture.captured_bytes);
+        let (data, data_encoding, truncated) =
+            if encoded.0.len() + encoded.1.storage_bytes() > latest_remaining {
+                diagnostic_payload(bytes, latest_remaining, binary)
+            } else {
+                encoded
+            };
         capture.records[record_index].truncated |= truncated;
         if !data.is_empty() {
             capture.captured_bytes = capture
@@ -831,11 +1025,38 @@ impl Engine {
     }
 
     pub(super) fn capture_client_chunk(&self, request_id: &str, bytes: &[u8], at_ms: i64) {
-        let mut capture = self.inner.capture.lock().unwrap();
-        if !capture.enabled {
+        if !self.inner.capture_enabled.load(Ordering::Acquire) {
             return;
         }
-        let remaining = capture.max_bytes.saturating_sub(capture.captured_bytes);
+        let (remaining, binary) = {
+            let capture = self.inner.capture.lock().unwrap();
+            if !capture.enabled {
+                self.sync_capture_flags(&capture);
+                return;
+            }
+            let Some(record) = capture
+                .records
+                .iter()
+                .find(|record| record.request_id == request_id)
+            else {
+                return;
+            };
+            let binary = record.attempts.last().is_some_and(|attempt| {
+                attempt.route_mode == Some(sumpter_core::routing::RouteMode::Native)
+                    && encoded_headers(&attempt.response_headers)
+            });
+            (
+                capture.max_bytes.saturating_sub(capture.captured_bytes),
+                binary,
+            )
+        };
+        let encoded = diagnostic_payload(bytes, remaining, binary);
+
+        let mut capture = self.inner.capture.lock().unwrap();
+        if !capture.enabled {
+            self.sync_capture_flags(&capture);
+            return;
+        }
         let Some(record_index) = capture
             .records
             .iter()
@@ -843,12 +1064,13 @@ impl Engine {
         else {
             return;
         };
-        let record = &capture.records[record_index];
-        let binary = record.attempts.last().is_some_and(|attempt| {
-            attempt.route_mode == Some(sumpter_core::routing::RouteMode::Native)
-                && encoded_headers(&attempt.response_headers)
-        });
-        let (data, data_encoding, truncated) = diagnostic_payload(bytes, remaining, binary);
+        let latest_remaining = capture.max_bytes.saturating_sub(capture.captured_bytes);
+        let (data, data_encoding, truncated) =
+            if encoded.0.len() + encoded.1.storage_bytes() > latest_remaining {
+                diagnostic_payload(bytes, latest_remaining, binary)
+            } else {
+                encoded
+            };
         capture.records[record_index].truncated |= truncated;
         if !data.is_empty() {
             capture.captured_bytes = capture
@@ -870,6 +1092,11 @@ impl Engine {
     }
 
     pub(super) fn capture_finish(&self, event: &RuntimeEvent) {
+        if !self.inner.capture_enabled.load(Ordering::Acquire)
+            && !self.inner.capture_has_records.load(Ordering::Acquire)
+        {
+            return;
+        }
         let mut capture = self.inner.capture.lock().unwrap();
         let request_id = event.request_id.as_deref().unwrap_or_default();
         let capture_enabled = capture.enabled;
@@ -1030,5 +1257,47 @@ mod payload_tests {
         let (data, encoding, truncated) = diagnostic_payload(&[0, 0x8b, 0xff], 64, true);
         assert_eq!(restore(&data, encoding), [0, 0x8b, 0xff]);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn atomic_fast_path_tracks_enable_and_records_lifecycle() {
+        let engine = crate::engine::Engine::new(
+            sumpter_core::config::AppConfig::bootstrap(),
+            None,
+            std::sync::Arc::new(crate::outbound::ReqwestTransport::new()),
+        );
+        assert!(!engine.inner.capture_enabled.load(Ordering::Acquire));
+        assert!(!engine.inner.capture_has_records.load(Ordering::Acquire));
+
+        engine.set_diagnostic_capture(true, Some(4096));
+        assert!(engine.inner.capture_enabled.load(Ordering::Acquire));
+
+        let meta = ClientMeta {
+            client_kind: sumpter_core::events::ClientKind::ClaudeCode,
+            source_format: sumpter_core::config::ProviderProtocol::Anthropic,
+            target_format: Some(sumpter_core::config::ProviderProtocol::Anthropic),
+            route_mode: Some(sumpter_core::routing::RouteMode::Native),
+            transport: None,
+            client_model: "claude-sonnet-4".into(),
+            effective_model: "claude-sonnet-4".into(),
+            feature_rule_id: None,
+            purpose: sumpter_core::routing::RequestPurpose::Standard,
+            unmatched_no_tools: false,
+            session_id: None,
+            sticky_key: None,
+            codex_metadata: None,
+            client_declared: None,
+            grok_metadata: None,
+            request_context: None,
+        };
+        engine.capture_start("req-1", "POST", "/v1/messages", &[], b"{}", &meta);
+        assert!(engine.inner.capture_has_records.load(Ordering::Acquire));
+
+        engine.set_diagnostic_capture(false, None);
+        assert!(!engine.inner.capture_enabled.load(Ordering::Acquire));
+        assert!(engine.inner.capture_has_records.load(Ordering::Acquire));
+
+        engine.clear_diagnostic_capture().unwrap();
+        assert!(!engine.inner.capture_has_records.load(Ordering::Acquire));
     }
 }

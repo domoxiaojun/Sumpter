@@ -17,6 +17,8 @@ use sumpter_core::bridge_gemini::GeminiReplay;
 
 /// 单条会话最多保留的 parts 字节数。
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
+/// 单条会话最多保留的历史轮次数。
+const MAX_TURNS_PER_SESSION: usize = 16;
 /// 全局最多保留的会话数。
 const MAX_ENTRIES: usize = 512;
 /// 条目存活秒数:超过就当作过期(签名是不是还有效由上游决定,这里只是不让状态无限增长)。
@@ -30,7 +32,9 @@ pub(super) struct GeminiReplayKey {
 }
 
 struct GeminiReplayEntry {
-    replay: GeminiReplay,
+    turns: Vec<GeminiReplay>,
+    turn_bytes: Vec<usize>,
+    total_bytes: usize,
     updated_at: f64,
 }
 
@@ -54,19 +58,49 @@ impl GeminiReplayStore {
             return;
         }
         self.evict(now);
-        self.entries.insert(
-            key,
-            GeminiReplayEntry {
-                replay: GeminiReplay { parts },
-                updated_at: now,
-            },
-        );
+        let replay = GeminiReplay { parts };
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.turns.last() != Some(&replay) {
+                entry.turns.push(replay);
+                entry.turn_bytes.push(bytes);
+                entry.total_bytes = entry.total_bytes.saturating_add(bytes);
+                while entry.turns.len() > MAX_TURNS_PER_SESSION
+                    || (entry.turns.len() > 1 && entry.total_bytes > MAX_ENTRY_BYTES)
+                {
+                    entry.turns.remove(0);
+                    let removed = entry.turn_bytes.remove(0);
+                    entry.total_bytes = entry.total_bytes.saturating_sub(removed);
+                }
+            }
+            entry.updated_at = now;
+        } else {
+            self.entries.insert(
+                key,
+                GeminiReplayEntry {
+                    turns: vec![replay],
+                    turn_bytes: vec![bytes],
+                    total_bytes: bytes,
+                    updated_at: now,
+                },
+            );
+        }
         self.enforce_capacity();
     }
 
+    #[cfg(test)]
     pub(super) fn lookup(&mut self, key: &GeminiReplayKey, now: f64) -> Option<GeminiReplay> {
         self.evict(now);
-        self.entries.get(key).map(|entry| entry.replay.clone())
+        self.entries
+            .get(key)
+            .and_then(|entry| entry.turns.last().cloned())
+    }
+
+    pub(super) fn lookup_history(&mut self, key: &GeminiReplayKey, now: f64) -> Vec<GeminiReplay> {
+        self.evict(now);
+        self.entries
+            .get(key)
+            .map(|entry| entry.turns.clone())
+            .unwrap_or_default()
     }
 
     fn evict(&mut self, now: f64) {

@@ -34,9 +34,13 @@ pub(super) enum AdmissionError {
 struct Waiting {
     owner: Arc<Admission>,
     ticket: u64,
+    committed: bool,
 }
 impl Drop for Waiting {
     fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
         self.owner
             .state
             .lock()
@@ -71,9 +75,41 @@ fn prune(times: &mut VecDeque<Instant>, now: Instant) {
         times.pop_front();
     }
 }
-fn ready(active: u32, times: &VecDeque<Instant>, limits: &RequestLimits) -> bool {
+fn ready_count(active: u32, recent_sent: usize, limits: &RequestLimits) -> bool {
     (limits.max_concurrent == 0 || active < limits.max_concurrent)
-        && (limits.requests_per_minute == 0 || times.len() < limits.requests_per_minute as usize)
+        && (limits.requests_per_minute == 0 || recent_sent < limits.requests_per_minute as usize)
+}
+fn ready(active: u32, times: &VecDeque<Instant>, limits: &RequestLimits) -> bool {
+    ready_count(active, times.len(), limits)
+}
+fn endpoint_limits<'a>(policy: &'a RequestPolicy, endpoint: &str) -> &'a RequestLimits {
+    static DEFAULT_LIMITS: RequestLimits = RequestLimits {
+        max_concurrent: 0,
+        max_queued: 128,
+        queue_timeout_seconds: 30,
+        requests_per_minute: 0,
+    };
+    policy
+        .endpoints
+        .get(endpoint)
+        .map(|p| &p.limits)
+        .unwrap_or(&DEFAULT_LIMITS)
+}
+fn lane_ready_at(
+    lanes: &HashMap<String, Lane>,
+    endpoint: &str,
+    policy: &RequestPolicy,
+    now: Instant,
+) -> bool {
+    let limits = endpoint_limits(policy, endpoint);
+    lanes.get(endpoint).is_none_or(|lane| {
+        let recent_sent = lane
+            .sent
+            .iter()
+            .filter(|at| now.duration_since(**at) < Duration::from_secs(60))
+            .count();
+        ready_count(lane.active, recent_sent, limits)
+    })
 }
 
 impl Admission {
@@ -84,22 +120,17 @@ impl Admission {
         if !ready(state.active, &state.sent, &policy.global) {
             return false;
         }
-        if state.queue.iter().any(|(_, id)| {
-            policy.global.max_concurrent > 0
-                || policy.global.requests_per_minute > 0
-                || id == endpoint
+        let limits = endpoint_limits(policy, endpoint);
+        if !state.lanes.get_mut(endpoint).is_none_or(|lane| {
+            prune(&mut lane.sent, now);
+            ready(lane.active, &lane.sent, limits)
         }) {
             return false;
         }
-        let fallback = RequestLimits::default();
-        let limits = policy
-            .endpoints
-            .get(endpoint)
-            .map(|p| &p.limits)
-            .unwrap_or(&fallback);
-        state.lanes.get_mut(endpoint).is_none_or(|lane| {
-            prune(&mut lane.sent, now);
-            ready(lane.active, &lane.sent, limits)
+        let global_limited =
+            policy.global.max_concurrent > 0 || policy.global.requests_per_minute > 0;
+        !state.queue.iter().any(|(_, id)| {
+            id == endpoint || (global_limited && lane_ready_at(&state.lanes, id, policy, now))
         })
     }
 
@@ -108,12 +139,9 @@ impl Admission {
         endpoint: &str,
         policy: &RequestPolicy,
     ) -> Result<Permit, AdmissionError> {
-        let fallback = RequestLimits::default();
-        let local = policy
-            .endpoints
-            .get(endpoint)
-            .map(|p| &p.limits)
-            .unwrap_or(&fallback);
+        let local = endpoint_limits(policy, endpoint);
+        let global_limited =
+            policy.global.max_concurrent > 0 || policy.global.requests_per_minute > 0;
         let deadline = Instant::now()
             + Duration::from_secs(
                 policy
@@ -139,17 +167,20 @@ impl Admission {
                     return Err(AdmissionError::QueueFull);
                 }
                 let first = state.queue.iter().find(|(_, id)| {
-                    policy.global.max_concurrent > 0
-                        || policy.global.requests_per_minute > 0
-                        || id == endpoint
+                    if global_limited {
+                        lane_ready_at(&state.lanes, id, policy, now)
+                    } else {
+                        id == endpoint
+                    }
                 });
                 let turn = first.is_none()
                     || waiting
                         .as_ref()
                         .is_some_and(|w| first.is_some_and(|(id, _)| *id == w.ticket));
                 let global_ready = ready(state.active, &state.sent, &policy.global);
-                let lane = state.lanes.entry(endpoint.to_owned()).or_default();
-                if turn && global_ready && ready(lane.active, &lane.sent, local) {
+                let local_ready = lane_ready_at(&state.lanes, endpoint, policy, now);
+                if turn && global_ready && local_ready {
+                    let lane = state.lanes.entry(endpoint.to_owned()).or_default();
                     lane.active += 1;
                     if local.requests_per_minute > 0 {
                         lane.sent.push_back(now);
@@ -158,11 +189,11 @@ impl Admission {
                     if policy.global.requests_per_minute > 0 {
                         state.sent.push_back(now);
                     }
-                    if let Some(w) = &waiting {
+                    if let Some(mut w) = waiting.take() {
                         state.queue.retain(|(id, _)| *id != w.ticket);
+                        w.committed = true;
                     }
                     drop(state);
-                    drop(waiting);
                     return Ok(Permit {
                         owner: self.clone(),
                         endpoint: endpoint.into(),
@@ -181,6 +212,7 @@ impl Admission {
                     waiting = Some(Waiting {
                         owner: self.clone(),
                         ticket,
+                        committed: false,
                     });
                 }
                 let rate_wake = state
@@ -289,5 +321,46 @@ mod tests {
         assert!(second.reserve(10, 10));
         drop(second);
         assert_eq!(*budget.0.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn saturated_endpoint_queue_does_not_head_of_line_block_other_endpoints() {
+        let admission = Arc::new(Admission::default());
+        let mut policy = RequestPolicy::default();
+        policy.global.max_concurrent = 3;
+        policy.global.max_queued = 8;
+        let mut ep_a_policy = sumpter_core::request_policy::EndpointPolicy::default();
+        ep_a_policy.limits.max_concurrent = 1;
+        ep_a_policy.limits.max_queued = 4;
+        policy.endpoints.insert("a".into(), ep_a_policy);
+        let mut ep_b_policy = sumpter_core::request_policy::EndpointPolicy::default();
+        ep_b_policy.limits.max_concurrent = 2;
+        ep_b_policy.limits.max_queued = 4;
+        policy.endpoints.insert("b".into(), ep_b_policy);
+
+        let held_a = admission.acquire("a", &policy).await.unwrap();
+        let queued_a = {
+            let admission = admission.clone();
+            let policy = policy.clone();
+            tokio::spawn(async move { admission.acquire("a", &policy).await })
+        };
+        tokio::task::yield_now().await;
+
+        assert!(admission.available("b", &policy));
+        let held_b =
+            tokio::time::timeout(Duration::from_millis(200), admission.acquire("b", &policy))
+                .await
+                .expect("endpoint b must not be HOL-blocked by endpoint a")
+                .unwrap();
+
+        drop(held_b);
+        drop(held_a);
+        let second_a = tokio::time::timeout(Duration::from_millis(200), queued_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(second_a);
+        assert!(admission.state.lock().unwrap().queue.is_empty());
     }
 }

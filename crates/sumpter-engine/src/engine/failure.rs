@@ -9,36 +9,74 @@ use sumpter_core::stream_terminal::SseTerminal;
 
 use crate::outbound::TransportError;
 
+const MAX_FAILURE_INSPECT_BYTES: usize = 64 * 1024;
+const MAX_FAILURE_INSPECT_CHUNKS: usize = 32;
+
+fn body_looks_like_complete_json(body: &[u8]) -> bool {
+    let trimmed = body.trim_ascii_end();
+    (trimmed.ends_with(b"}") || trimmed.ends_with(b"]"))
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok()
+}
+
 /// Inspect a small error prefix, then restore every byte for normal relay.
 pub(super) async fn inspect_response_failure(
     response: &mut crate::outbound::UpstreamResponse,
 ) -> sumpter_core::request_policy::FailureDecision {
     use futures_util::{StreamExt, stream};
-    let mut prefix = Vec::new();
-    let mut body = Vec::new();
     if !matches!(response.status, 401 | 402 | 403 | 429 | 499 | 503) {
         return sumpter_core::request_policy::classify_failure(response.status, &[]);
     }
+    let mut decoder = super::response_decode::ResponseDecoder::new(&response.headers);
+    if decoder.issue().is_some() {
+        return sumpter_core::request_policy::classify_failure(response.status, &[]);
+    }
+    decoder.set_limit(MAX_FAILURE_INSPECT_BYTES);
+    let mut prefix = Vec::new();
+    let mut raw_bytes = 0usize;
+    let mut body = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    if matches!(response.status, 401 | 402 | 403 | 429 | 499 | 503)
-        && !response.headers.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case("identity")
-        })
-    {
-        while body.len() < 64 * 1024 && prefix.len() < 32 {
-            let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, response.stream.next()).await
-            else {
-                break;
-            };
-            if let Ok(bytes) = &chunk {
-                body.extend_from_slice(&bytes[..bytes.len().min(64 * 1024 - body.len())]);
-            }
-            let stop = chunk.is_err() || serde_json::from_slice::<serde_json::Value>(&body).is_ok();
-            prefix.push(chunk);
-            if stop {
-                break;
+    while raw_bytes < MAX_FAILURE_INSPECT_BYTES && prefix.len() < MAX_FAILURE_INSPECT_CHUNKS {
+        let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, response.stream.next()).await
+        else {
+            break;
+        };
+        let mut stop = chunk.is_err();
+        if let Ok(bytes) = &chunk {
+            raw_bytes = raw_bytes.saturating_add(bytes.len());
+            if decoder.is_compressed() {
+                decoder.feed(bytes, |decoded| {
+                    let remaining = MAX_FAILURE_INSPECT_BYTES.saturating_sub(body.len());
+                    if remaining > 0 {
+                        body.extend_from_slice(&decoded[..decoded.len().min(remaining)]);
+                    }
+                });
+                stop |= decoder.issue().is_some()
+                    || body.len() >= MAX_FAILURE_INSPECT_BYTES
+                    || body_looks_like_complete_json(&body);
+            } else {
+                let remaining = MAX_FAILURE_INSPECT_BYTES.saturating_sub(body.len());
+                if remaining > 0 {
+                    body.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+                }
+                stop |=
+                    body.len() >= MAX_FAILURE_INSPECT_BYTES || body_looks_like_complete_json(&body);
             }
         }
+        prefix.push(chunk);
+        if stop {
+            break;
+        }
+    }
+    if decoder.is_compressed()
+        && decoder.issue().is_none()
+        && body.len() < MAX_FAILURE_INSPECT_BYTES
+    {
+        decoder.finish(|decoded| {
+            let remaining = MAX_FAILURE_INSPECT_BYTES.saturating_sub(body.len());
+            if remaining > 0 {
+                body.extend_from_slice(&decoded[..decoded.len().min(remaining)]);
+            }
+        });
     }
     let upstream = std::mem::replace(&mut response.stream, stream::empty().boxed());
     response.stream = stream::iter(prefix).chain(upstream).boxed();
@@ -249,4 +287,44 @@ fn timeout_ms(seconds: f64) -> i64 {
     Duration::from_secs_f64(seconds)
         .as_millis()
         .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_compression::tokio::write::GzipEncoder;
+    use bytes::Bytes;
+    use futures_util::{StreamExt, stream};
+    use sumpter_core::request_policy::FailureClass;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn inspect_response_failure_decodes_gzip_error_and_preserves_wire_bytes() {
+        let json = br#"{"error":{"code":"insufficient_quota","details":[{"retryDelay":"5s"}]}}"#;
+        let mut encoder = GzipEncoder::new(Vec::new());
+        encoder.write_all(json).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        let gz = encoder.into_inner();
+        let split = gz.len() / 2;
+        let mut response = crate::outbound::UpstreamResponse {
+            status: 403,
+            headers: vec![("Content-Encoding".into(), "gzip".into())],
+            stream: stream::iter(vec![
+                Ok(Bytes::copy_from_slice(&gz[..split])),
+                Ok(Bytes::copy_from_slice(&gz[split..])),
+            ])
+            .boxed(),
+        };
+
+        let decision = inspect_response_failure(&mut response).await;
+        assert_eq!(decision.class, FailureClass::QuotaExhausted);
+        assert!(!decision.retry_same);
+        assert_eq!(decision.retry_after_seconds, Some(5.0));
+
+        let mut replayed = Vec::new();
+        while let Some(chunk) = response.stream.next().await {
+            replayed.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(replayed, gz);
+    }
 }

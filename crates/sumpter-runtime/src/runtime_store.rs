@@ -164,6 +164,8 @@ impl AnalyticsFilter {
 struct EventProjection {
     request_kind: Option<String>,
     client_attribution_json: Option<String>,
+    inbound_token_id: Option<String>,
+    inbound_token_name: Option<String>,
     client_kind: Option<String>,
     payload_bytes: i64,
     session_key: String,
@@ -279,12 +281,18 @@ impl EventProjection {
             (None, None)
         };
         let (session_key, session_source) = event_session_projection(event);
+        let (inbound_token_id, inbound_token_name) = match event.inbound_token.as_ref() {
+            Some(token) => (Some(token.id.clone()), Some(token.name.clone())),
+            None => (None, None),
+        };
         Self {
             request_kind: event.request_kind.map(|v| v.as_str().to_owned()),
             client_attribution_json: event
                 .client_attribution
                 .as_ref()
                 .and_then(|v| serde_json::to_string(v).ok()),
+            inbound_token_id,
+            inbound_token_name,
             client_kind: event
                 .attributed_client_kind()
                 .map(|value| value.as_str().to_owned()),
@@ -830,6 +838,7 @@ struct WriteMessage {
     seq: i64,
     change_seq: i64,
     event: RuntimeEvent,
+    payload_json: String,
     bytes: usize,
 }
 
@@ -1071,15 +1080,22 @@ pub struct StickyKeysQueryTiming {
 
 struct WorkerLifecycle {
     inner: Arc<Inner>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl WorkerLifecycle {
+    fn shutdown(&self) {
+        let _ = self.inner.sender.send(Command::Shutdown);
+        if let Some(thread) = self.thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+        crate::database::invalidate_read_pool(&self.inner.path);
+    }
 }
 
 impl Drop for WorkerLifecycle {
     fn drop(&mut self) {
-        let _ = self.inner.sender.send(Command::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown();
     }
 }
 

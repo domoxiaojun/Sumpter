@@ -138,3 +138,131 @@ async fn standard_realtime_never_replays_failures_or_fails_over() {
         observe_response(response, []).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn mixed_no_response_and_credential_failure_does_not_misreport_422() {
+    let mut cfg = config("openai", "synthetic");
+    cfg.retry.max_deferred_rounds = 1;
+    cfg.retry.session_sticky_retries = 0;
+    cfg.request_policy.max_consecutive_no_response = 1;
+    let mut backup = cfg.endpoints[0].clone();
+    backup.id = "synthetic-backup".into();
+    cfg.endpoints.push(backup);
+
+    let mut invalid_key =
+        ReplayReply::ok(r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#);
+    invalid_key.status = 401;
+
+    let transport = Arc::new(ReplayTransport::new([
+        Err(sumpter_engine::outbound::TransportError::ConnectionFailed(
+            "dial failed".into(),
+        )),
+        Ok(invalid_key),
+    ]));
+    let engine = Engine::new(cfg, None, transport);
+    let response = engine
+        .handle_request(
+            None,
+            "POST",
+            "/v1/chat/completions",
+            vec![],
+            r#"{"model":"synthetic","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
+    assert_ne!(
+        response.status().as_u16(),
+        422,
+        "mixed failure must not report 422 no_response_retry_exhausted"
+    );
+}
+
+#[tokio::test]
+async fn admission_queue_full_on_primary_fails_over_to_backup_endpoint() {
+    use async_trait::async_trait;
+    use futures_util::stream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sumpter_core::request_policy::EndpointPolicy;
+    use sumpter_engine::outbound::{
+        OutboundRequest, TransportError, UpstreamResponse, UpstreamTransport,
+    };
+
+    struct BlockingPrimaryTransport {
+        calls: AtomicUsize,
+        started: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl UpstreamTransport for BlockingPrimaryTransport {
+        async fn send_streaming(
+            &self,
+            _request: OutboundRequest,
+            _response_timeout: Option<std::time::Duration>,
+        ) -> Result<UpstreamResponse, TransportError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                self.started.notify_one();
+                return Ok(UpstreamResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    stream: Box::pin(stream::pending()),
+                });
+            }
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                stream: Box::pin(stream::iter(vec![Ok(bytes::Bytes::from_static(
+                    br#"{"id":"chatcmpl-backup","choices":[{"message":{"role":"assistant","content":"from-backup"},"finish_reason":"stop"}]}"#,
+                ))])),
+            })
+        }
+    }
+
+    let mut cfg = config("openai", "synthetic");
+    cfg.retry.max_deferred_rounds = 1;
+    cfg.retry.session_sticky_retries = 0;
+    cfg.endpoints[0].sticky_group = Some("shared".into());
+    let mut backup = cfg.endpoints[0].clone();
+    backup.id = "synthetic-backup".into();
+    cfg.endpoints.push(backup);
+
+    let mut primary_policy = EndpointPolicy::default();
+    primary_policy.limits.max_concurrent = 1;
+    primary_policy.limits.max_queued = 0;
+    cfg.request_policy
+        .endpoints
+        .insert("synthetic".into(), primary_policy);
+    cfg.request_policy.global.max_queued = 8;
+
+    let transport = Arc::new(BlockingPrimaryTransport {
+        calls: AtomicUsize::new(0),
+        started: tokio::sync::Notify::new(),
+    });
+    let engine = Arc::new(Engine::new(cfg, None, transport.clone()));
+    let body = r#"{"model":"synthetic","messages":[{"role":"user","content":"hi"}]}"#;
+
+    let first_engine = engine.clone();
+    let first_task = tokio::spawn(async move {
+        first_engine
+            .handle_request(None, "POST", "/v1/chat/completions", vec![], body)
+            .await
+    });
+    transport.started.notified().await;
+    // Wait until the first response is returned and held in the client body.
+    let first_response = tokio::time::timeout(std::time::Duration::from_secs(2), first_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_response.status().as_u16(), 200);
+
+    let second_response = engine
+        .handle_request(None, "POST", "/v1/chat/completions", vec![], body)
+        .await;
+    assert_eq!(second_response.status().as_u16(), 200);
+    let observed = observe_response(second_response, []).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&observed.body).contains("from-backup"),
+        "expected backup endpoint response, got: {}",
+        String::from_utf8_lossy(&observed.body)
+    );
+    drop(first_response);
+}

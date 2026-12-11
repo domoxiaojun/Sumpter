@@ -861,7 +861,7 @@ async fn model_catalog_status(State(state): State<AdminState>) -> Response {
             "modelCount": endpoint.catalog.as_ref().map(|catalog| catalog.models.len()).unwrap_or(0),
             "source": endpoint.catalog.as_ref().map(|catalog| catalog.source.clone()).unwrap_or_default(),
             "updatedAt": endpoint.catalog.as_ref().map(|catalog| catalog.updated_at.clone()).unwrap_or_default(),
-            "attemptedAt": endpoint.catalog.as_ref().map(|catalog| catalog.attempted_at.clone()).unwrap_or_default(),
+            "attemptedAt": state.inner.engine.endpoint_catalog_attempted_at(&endpoint.id),
             "error": endpoint.catalog.as_ref().map(|catalog| catalog.error.clone()).unwrap_or_default(),
         })).collect::<Vec<_>>(),
     }))

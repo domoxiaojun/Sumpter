@@ -8,7 +8,7 @@
 //!   流式块间空闲超时在引擎层逐 chunk 包。
 //! - 取消:future drop 即撕连接(tokio 语义),对应 Swift 的 cancel → connectionFailed。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -127,17 +127,88 @@ pub fn join_paths(base_path: &str, inbound_path: &str) -> String {
     format!("{base}{inbound}")
 }
 
-type ClientKey = (String, u16, bool, String);
+const MAX_RESOLVE_IP_CLIENTS: usize = 64;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const POOL_MAX_IDLE_PER_HOST: usize = 32;
+
+type ResolveClientKey = (String, u16, bool, String);
+
+#[derive(Default)]
+struct ResolveClientCache {
+    entries: HashMap<ResolveClientKey, reqwest::Client>,
+    order: VecDeque<ResolveClientKey>,
+}
+
+impl ResolveClientCache {
+    fn get_or_touch(&mut self, key: &ResolveClientKey) -> Option<reqwest::Client> {
+        let client = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+        Some(client)
+    }
+
+    fn insert(&mut self, key: ResolveClientKey, client: reqwest::Client) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        } else if self.entries.len() >= MAX_RESOLVE_IP_CLIENTS
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, client);
+    }
+}
 
 pub struct ReqwestTransport {
-    clients: Mutex<HashMap<ClientKey, reqwest::Client>>,
+    pooled_client: Mutex<Option<reqwest::Client>>,
+    unpooled_client: Mutex<Option<reqwest::Client>>,
+    clients: Mutex<ResolveClientCache>,
 }
 
 impl ReqwestTransport {
     pub fn new() -> Self {
         Self {
-            clients: Mutex::new(HashMap::new()),
+            pooled_client: Mutex::new(None),
+            unpooled_client: Mutex::new(None),
+            clients: Mutex::new(ResolveClientCache::default()),
         }
+    }
+
+    fn build_client(
+        resolve: Option<(&str, u16, IpAddr)>,
+        keep_alive: bool,
+    ) -> Result<reqwest::Client, TransportError> {
+        let mut builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(Some(TCP_KEEPALIVE))
+            .tcp_nodelay(true)
+            // The data plane relays response bytes and Content-Encoding as
+            // received. Never let the HTTP client transparently decompress a
+            // provider response after a caller explicitly requested it.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_proxy();
+        if let Some((host, port, ip)) = resolve {
+            builder = builder.resolve(host, SocketAddr::new(ip, port));
+        }
+        builder = if keep_alive {
+            builder
+                .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+                .pool_idle_timeout(Duration::from_secs(90))
+        } else {
+            builder.pool_max_idle_per_host(0)
+        };
+        builder
+            .build()
+            .map_err(|e| TransportError::ConnectionFailed(format!("client build: {e}")))
     }
 
     fn client_for(
@@ -147,45 +218,30 @@ impl ReqwestTransport {
         keep_alive: bool,
         resolve_ip: &str,
     ) -> Result<reqwest::Client, TransportError> {
-        let key: ClientKey = (
-            host.to_string(),
-            port,
-            keep_alive,
-            resolve_ip.trim().to_string(),
-        );
-        if let Some(client) = self.clients.lock().unwrap().get(&key) {
-            return Ok(client.clone());
+        let trimmed_ip = resolve_ip.trim();
+        if trimmed_ip.is_empty() {
+            let slot = if keep_alive {
+                &self.pooled_client
+            } else {
+                &self.unpooled_client
+            };
+            let mut guard = slot.lock().unwrap();
+            if let Some(client) = guard.as_ref() {
+                return Ok(client.clone());
+            }
+            let client = Self::build_client(None, keep_alive)?;
+            *guard = Some(client.clone());
+            return Ok(client);
         }
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .tcp_nodelay(true)
-            // The data plane relays response bytes and Content-Encoding as
-            // received. Never let the HTTP client transparently decompress a
-            // provider response after a caller explicitly requested it.
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_proxy();
-        if !resolve_ip.trim().is_empty() {
-            let ip = resolve_ip.trim().parse::<IpAddr>().map_err(|_| {
-                TransportError::InvalidResponse(format!("invalid resolve IP {resolve_ip}"))
-            })?;
-            builder = builder.resolve(host, SocketAddr::new(ip, port));
+
+        let key: ResolveClientKey = (host.to_string(), port, keep_alive, trimmed_ip.to_string());
+        if let Some(client) = self.clients.lock().unwrap().get_or_touch(&key) {
+            return Ok(client);
         }
-        // 【实验】keepAlive 入口:小池 + 90s 空闲回收,省去每次 TCP+TLS 握手
-        // (远程中转实测 ~100ms);默认仍关池对齐手写栈行为面。
-        builder = if keep_alive {
-            builder
-                .pool_max_idle_per_host(2)
-                .pool_idle_timeout(Duration::from_secs(90))
-        } else {
-            builder.pool_max_idle_per_host(0)
-        };
-        let client = builder
-            .build()
-            .map_err(|e| TransportError::ConnectionFailed(format!("client build: {e}")))?;
+        let ip = trimmed_ip.parse::<IpAddr>().map_err(|_| {
+            TransportError::InvalidResponse(format!("invalid resolve IP {resolve_ip}"))
+        })?;
+        let client = Self::build_client(Some((host, port, ip)), keep_alive)?;
         self.clients.lock().unwrap().insert(key, client.clone());
         Ok(client)
     }
@@ -409,5 +465,50 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains(&format!("host: provider.test:{port}"))
         );
+    }
+
+    #[test]
+    fn transport_shares_default_clients_and_caps_resolve_ip_cache_lru() {
+        let transport = ReqwestTransport::new();
+        let _ = transport
+            .client_for("a.example", 443, true, "")
+            .expect("pooled a");
+        let _ = transport
+            .client_for("b.example", 443, true, "   ")
+            .expect("pooled b");
+        let _ = transport
+            .client_for("c.example", 443, false, "")
+            .expect("unpooled c");
+        assert!(transport.pooled_client.lock().unwrap().is_some());
+        assert!(transport.unpooled_client.lock().unwrap().is_some());
+        assert!(transport.clients.lock().unwrap().entries.is_empty());
+
+        for idx in 0..=MAX_RESOLVE_IP_CLIENTS {
+            let host = format!("ep-{idx}.example");
+            let ip = format!("127.0.0.{}", (idx % 250) + 1);
+            transport
+                .client_for(&host, 443, true, &ip)
+                .expect("resolve client");
+            if idx == 10 {
+                // 刷新 ep-0.example 的 LRU 新近度，确保满容淘汰先逐出 ep-1。
+                let _ = transport
+                    .client_for("ep-0.example", 443, true, "127.0.0.1")
+                    .expect("touch ep-0");
+            }
+        }
+        let cache = transport.clients.lock().unwrap();
+        assert_eq!(cache.entries.len(), MAX_RESOLVE_IP_CLIENTS);
+        assert!(cache.entries.contains_key(&(
+            "ep-0.example".into(),
+            443,
+            true,
+            "127.0.0.1".into()
+        )));
+        assert!(!cache.entries.contains_key(&(
+            "ep-1.example".into(),
+            443,
+            true,
+            "127.0.0.2".into()
+        )));
     }
 }

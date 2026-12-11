@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use crate::database::types::Value as SqlValue;
 use crate::database::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
@@ -35,10 +34,7 @@ const DURATION_SLOW_MS: i64 = 3_000;
 const DURATION_CRITICAL_MS: i64 = 6_000;
 
 fn read_connection(path: &Path) -> QueryResult<Connection> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA cache_size = -2048;")?;
-    Ok(connection)
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(Into::into)
 }
 
 #[derive(Debug)]
@@ -1804,7 +1800,7 @@ impl SqlFilter {
     }
 }
 
-const INBOUND_TOKEN_ID_SQL: &str = "COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.inboundToken.id') END,'unrecorded')";
+const INBOUND_TOKEN_ID_SQL: &str = "COALESCE(inbound_token_id, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.inboundToken.id') END, 'unrecorded')";
 
 fn append_runtime_filter(builder: &mut SqlFilter, filter: &RuntimeFilter) {
     builder.eq_text(INBOUND_TOKEN_ID_SQL, filter.inbound_token_id.as_deref());

@@ -59,14 +59,6 @@ const RETRY_BACKOFF_MAX_SECS: f64 = 30.0;
 /// and streaming APIs, while voice setup needs a proxy-side safety bound so a
 /// dead upstream cannot leave an `inFlight` event forever.
 const REALTIME_RESPONSE_TIMEOUT_SECS: f64 = 15.0;
-/// Provider/model health is intentionally shorter-lived than the persisted
-/// session affinity.  A transient 429/5xx should move traffic away from the
-/// bad mapping, but it must not make a provider disappear until the sidecar
-/// is restarted.
-const PROVIDER_MODEL_COOLDOWN_INITIAL_SECS: f64 = 5.0;
-const PROVIDER_MODEL_COOLDOWN_FACTOR: f64 = 2.0;
-const PROVIDER_MODEL_COOLDOWN_MAX_SECS: f64 = 60.0;
-const MAX_PROVIDER_MODEL_HEALTH: usize = 4096;
 pub(super) const MAX_RETRY_AFTER_SECS: f64 = 300.0;
 
 type EndpointGroupOrder = (String, usize, i64, usize);
@@ -102,505 +94,6 @@ fn rotate_random_sticky_bucket(
         let offset = choose(bucket_len);
         groups[..bucket_len].rotate_left(offset % bucket_len);
     }
-}
-
-#[cfg(test)]
-mod random_sticky_tests {
-    use super::*;
-    use sumpter_core::config::{ContextMode, EndpointProtocolMode, ThinkingMode};
-
-    fn endpoint(
-        id: &str,
-        priority: i64,
-        strategy: ModelGroupSchedulingStrategy,
-    ) -> PlannedEndpoint {
-        PlannedEndpoint {
-            endpoint_id: id.into(),
-            endpoint_name: id.into(),
-            model_group_id: Some("main".into()),
-            model_group_name: Some("main".into()),
-            model_group_rank: 0,
-            scheduling_strategy: strategy,
-            base_url: "https://example.invalid".into(),
-            resolve_ip: String::new(),
-            configured_protocol: EndpointProtocolMode::OpenAI,
-            source_format: ProviderProtocol::OpenAI,
-            protocol: ProviderProtocol::OpenAI,
-            user_agent: Default::default(),
-            route_mode: RouteMode::Native,
-            routed_model: "gpt-x".into(),
-            upstream_model: "gpt-x".into(),
-            priority,
-            sticky_group: None,
-            thinking: ThinkingMode::Adaptive,
-            context: ContextMode::Standard,
-            effort_override: None,
-            failover_timeout_seconds: None,
-            keep_alive: false,
-        }
-    }
-
-    #[test]
-    fn rotates_only_the_lowest_priority_random_sticky_bucket() {
-        let endpoints = vec![
-            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
-            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
-            endpoint("c", 10, ModelGroupSchedulingStrategy::RandomSticky),
-        ];
-        let mut groups = vec![
-            ("a".into(), 0, 0, 0),
-            ("b".into(), 0, 0, 1),
-            ("c".into(), 0, 10, 2),
-        ];
-        rotate_random_sticky_bucket(&mut groups, &endpoints, None, |_| 1);
-        assert_eq!(
-            groups
-                .iter()
-                .map(|group| group.0.as_str())
-                .collect::<Vec<_>>(),
-            ["b", "a", "c"]
-        );
-    }
-
-    #[test]
-    fn existing_sticky_assignment_disables_random_rotation() {
-        let endpoints = vec![
-            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
-            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
-        ];
-        let mut groups = vec![("a".into(), 0, 0, 0), ("b".into(), 0, 0, 1)];
-        rotate_random_sticky_bucket(&mut groups, &endpoints, Some("a"), |_| {
-            panic!("must not draw")
-        });
-        assert_eq!(
-            groups
-                .iter()
-                .map(|group| group.0.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
-        );
-    }
-
-    fn engine(dir: Option<sumpter_core::config_store::ConfigDir>) -> Engine {
-        Engine::new(
-            AppConfig::bootstrap(),
-            dir,
-            Arc::new(crate::outbound::ReqwestTransport::new()),
-        )
-    }
-
-    #[test]
-    fn temporary_sessions_keep_the_admitted_order_without_reusing_old_affinity() {
-        let engine = engine(None);
-        let key = sticky::SessionKey {
-            value: "temporary".into(),
-            persistent: false,
-        };
-        let candidates = vec![
-            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
-            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
-        ];
-        engine.touch_session_success("a", &key, "a", &["a".into(), "b".into()], true, now_unix());
-        for _ in 0..3 {
-            let ordered = engine.ordered_endpoint_candidates(&candidates, &key, false, false);
-            assert_eq!(ordered[0].endpoint_id, "b");
-        }
-    }
-
-    #[test]
-    fn persistent_claim_and_failover_survive_restart_and_clear() {
-        let root = std::env::temp_dir().join(format!("sumpter-random-sticky-{}", new_event_id()));
-        let dir = sumpter_core::config_store::ConfigDir::new(root.clone());
-        let key = sticky::SessionKey {
-            value: "a".repeat(64),
-            persistent: true,
-        };
-        let candidates = vec![
-            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
-            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
-        ];
-        let eligible = vec!["a".into(), "b".into()];
-        let first = engine(Some(dir.clone()));
-        first.ensure_session_assignment(&key, "b", &eligible, now_unix());
-        // A competing first request must use the winner's assignment.
-        first.ensure_session_assignment(&key, "a", &eligible, now_unix());
-        assert_eq!(
-            first.ordered_endpoint_candidates(&candidates, &key, false, false)[0].endpoint_id,
-            "b"
-        );
-        first.touch_session_success("a", &key, "b", &eligible, true, now_unix());
-        drop(first);
-        let restored = engine(Some(dir.clone()));
-        assert_eq!(
-            restored.ordered_endpoint_candidates(&candidates, &key, false, true)[0].endpoint_id,
-            "a"
-        );
-        assert_eq!(
-            restored
-                .clear_session_sticky(std::slice::from_ref(&key.value))
-                .unwrap(),
-            1
-        );
-        assert!(dir.load_session_affinity().unwrap().is_empty());
-        drop(restored);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn shared_groups_stay_contiguous_and_missing_assignments_can_reselect() {
-        let engine = engine(None);
-        let key = sticky::SessionKey {
-            value: "b".repeat(64),
-            persistent: true,
-        };
-        let mut a = endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky);
-        let mut b = endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky);
-        a.sticky_group = Some("shared".into());
-        b.sticky_group = Some("shared".into());
-        engine.ensure_session_assignment(&key, "deleted", &["deleted".into()], now_unix());
-        let ordered = engine.ordered_endpoint_candidates(&[a, b], &key, false, true);
-        assert_eq!(
-            ordered
-                .iter()
-                .map(|e| e.endpoint_id.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
-        );
-        engine.ensure_session_assignment(&key, "shared", &["shared".into()], now_unix());
-        assert_eq!(
-            engine.inner.state.lock().unwrap().session_sticky[&key.value].label,
-            "shared"
-        );
-    }
-
-    #[test]
-    fn round_robin_assigns_five_new_sessions_in_order_then_wraps() {
-        let engine = engine(None);
-        let candidates = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky))
-            .collect::<Vec<_>>();
-        let eligible = ["a", "b", "c", "d", "e"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>();
-        let mut assigned = Vec::new();
-        for index in 0..5 {
-            let key = sticky::SessionKey {
-                value: format!("session-{index}"),
-                persistent: true,
-            };
-            let ordered = engine.ordered_endpoint_candidates(&candidates, &key, false, true);
-            let selected = ordered[0].endpoint_id.clone();
-            engine.ensure_session_assignment(&key, &selected, &eligible, now_unix());
-            assigned.push(selected);
-        }
-        assert_eq!(assigned, ["a", "b", "c", "d", "e"]);
-        let wrapped = sticky::SessionKey {
-            value: "session-wrap".into(),
-            persistent: true,
-        };
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&candidates, &wrapped, false, true)[0].endpoint_id,
-            "a"
-        );
-    }
-
-    #[test]
-    fn round_robin_reuses_sticky_assignment_without_advancing_cursor() {
-        let engine = engine(None);
-        let candidates = vec![
-            endpoint("a", 0, ModelGroupSchedulingStrategy::RoundRobinSticky),
-            endpoint("b", 0, ModelGroupSchedulingStrategy::RoundRobinSticky),
-        ];
-        let key = sticky::SessionKey {
-            value: "sticky-round-robin".into(),
-            persistent: true,
-        };
-        let first = engine.ordered_endpoint_candidates(&candidates, &key, false, true);
-        let first_group = first[0].scheduling_group().to_string();
-        engine.ensure_session_assignment(&key, &first_group, &["a".into(), "b".into()], now_unix());
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&candidates, &key, false, true)[0].endpoint_id,
-            first[0].endpoint_id
-        );
-        assert!(
-            !engine
-                .inner
-                .state
-                .lock()
-                .unwrap()
-                .round_robin_cursors
-                .is_empty()
-        );
-        engine.replace_config(AppConfig::bootstrap());
-        assert!(
-            engine
-                .inner
-                .state
-                .lock()
-                .unwrap()
-                .round_robin_cursors
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn concurrent_new_sessions_get_distinct_round_robin_slots() {
-        let engine = Arc::new(engine(None));
-        let candidates = Arc::new(
-            ["a", "b", "c", "d", "e"]
-                .into_iter()
-                .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky))
-                .collect::<Vec<_>>(),
-        );
-        let barrier = Arc::new(std::sync::Barrier::new(5));
-        let handles = (0..5)
-            .map(|index| {
-                let engine = Arc::clone(&engine);
-                let candidates = Arc::clone(&candidates);
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    let key = sticky::SessionKey {
-                        value: format!("concurrent-session-{index}"),
-                        persistent: true,
-                    };
-                    engine.ordered_endpoint_candidates(&candidates, &key, false, true)[0]
-                        .endpoint_id
-                        .clone()
-                })
-            })
-            .collect::<Vec<_>>();
-        let selected = handles
-            .into_iter()
-            .map(|handle| handle.join().expect("round-robin worker panicked"))
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(
-            selected,
-            ["a", "b", "c", "d", "e"]
-                .into_iter()
-                .map(String::from)
-                .collect()
-        );
-    }
-
-    #[test]
-    fn round_robin_cursors_are_isolated_by_model_and_priority() {
-        let engine = engine(None);
-        let base = ["a", "b"]
-            .into_iter()
-            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky))
-            .collect::<Vec<_>>();
-        let key = |suffix: &str| sticky::SessionKey {
-            value: format!("isolated-{suffix}"),
-            persistent: true,
-        };
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&base, &key("gpt-1"), false, true)[0].endpoint_id,
-            "a"
-        );
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&base, &key("gpt-2"), false, true)[0].endpoint_id,
-            "b"
-        );
-
-        let mut other_model = base.clone();
-        for endpoint in &mut other_model {
-            endpoint.routed_model = "claude-x".into();
-        }
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&other_model, &key("claude"), false, true)[0]
-                .endpoint_id,
-            "a"
-        );
-
-        let other_priority = base
-            .iter()
-            .cloned()
-            .map(|mut endpoint| {
-                endpoint.priority = 10;
-                endpoint
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&other_priority, &key("priority"), false, true)[0]
-                .endpoint_id,
-            "a"
-        );
-        let mut other_group = base.clone();
-        for endpoint in &mut other_group {
-            endpoint.model_group_id = Some("other".into());
-        }
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&other_group, &key("group"), false, true)[0]
-                .endpoint_id,
-            "a"
-        );
-        assert_eq!(
-            engine.inner.state.lock().unwrap().round_robin_cursors.len(),
-            4
-        );
-    }
-
-    #[test]
-    fn concurrent_requests_for_one_session_consume_only_one_slot() {
-        let engine = engine(None);
-        let candidates = ["a", "b", "c", "d", "e"]
-            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky));
-        let key = sticky::SessionKey {
-            value: "same-conversation".into(),
-            persistent: true,
-        };
-        let barrier = std::sync::Barrier::new(5);
-        std::thread::scope(|scope| {
-            let workers = (0..5)
-                .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        engine.ordered_endpoint_candidates(&candidates, &key, false, true)[0]
-                            .endpoint_id
-                            .clone()
-                    })
-                })
-                .collect::<Vec<_>>();
-            for worker in workers {
-                assert_eq!(worker.join().unwrap(), "a");
-            }
-        });
-        let next = sticky::SessionKey {
-            value: "next-conversation".into(),
-            persistent: true,
-        };
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&candidates, &next, false, true)[0].endpoint_id,
-            "b"
-        );
-    }
-
-    #[test]
-    fn round_robin_retry_order_and_health_filter_do_not_advance_cursor() {
-        let engine = engine(None);
-        let mut candidates = ["a", "b", "c", "d"]
-            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky));
-        candidates[3].priority = 10;
-        let key = sticky::SessionKey {
-            value: "no-session-id".into(),
-            persistent: false,
-        };
-        engine.ordered_endpoint_candidates(&candidates, &key, false, true);
-        engine.ordered_endpoint_candidates(&candidates, &key, false, true);
-        let admitted = engine.ordered_endpoint_candidates(&candidates, &key, false, true);
-        assert_eq!(
-            admitted
-                .iter()
-                .map(|e| e.endpoint_id.as_str())
-                .collect::<Vec<_>>(),
-            ["c", "a", "b", "d"]
-        );
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&admitted, &key, false, false),
-            admitted
-        );
-        assert_eq!(
-            engine.ordered_endpoint_candidates(&candidates, &key, false, true)[0].endpoint_id,
-            "a"
-        );
-        engine.note_provider_model_failure(&candidates[1], Some(429), None, now_unix());
-        let filtered = engine.ordered_endpoint_candidates(&candidates, &key, true, true);
-        assert_eq!(
-            filtered
-                .iter()
-                .map(|e| e.endpoint_id.as_str())
-                .collect::<Vec<_>>(),
-            ["c", "a", "d"]
-        );
-        assert!(engine.inner.state.lock().unwrap().session_sticky.is_empty());
-    }
-
-    #[test]
-    fn round_robin_restart_restores_affinity_but_starts_fresh_cursor() {
-        let root = std::env::temp_dir().join(format!("sumpter-round-robin-{}", new_event_id()));
-        let dir = sumpter_core::config_store::ConfigDir::new(root.clone());
-        let candidates = ["a", "b", "c"]
-            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky));
-        let key = |index| sticky::SessionKey {
-            value: format!("{index:064x}"),
-            persistent: true,
-        };
-        let first = engine(Some(dir.clone()));
-        assert_eq!(
-            first.ordered_endpoint_candidates(&candidates, &key(1), false, true)[0].endpoint_id,
-            "a"
-        );
-        assert_eq!(
-            first.ordered_endpoint_candidates(&candidates, &key(2), false, true)[0].endpoint_id,
-            "b"
-        );
-        let wire: Value =
-            serde_json::from_slice(&std::fs::read(root.join("session_affinity.json")).unwrap())
-                .unwrap();
-        assert_eq!(wire.as_object().unwrap().len(), 2);
-        assert_eq!(
-            wire["sessions"][&key(2).value].as_object().unwrap().len(),
-            2
-        );
-        drop(first);
-        let restored = engine(Some(dir));
-        assert_eq!(
-            restored.ordered_endpoint_candidates(&candidates, &key(2), false, true)[0].endpoint_id,
-            "b"
-        );
-        assert_eq!(
-            restored.ordered_endpoint_candidates(&candidates, &key(3), false, true)[0].endpoint_id,
-            "a"
-        );
-        restored.clear_session_sticky(&[key(2).value]).unwrap();
-        assert_eq!(
-            restored.ordered_endpoint_candidates(&candidates, &key(2), false, true)[0].endpoint_id,
-            "b"
-        );
-        let remaining = [candidates[0].clone(), candidates[2].clone()];
-        let reselected = restored.ordered_endpoint_candidates(&remaining, &key(2), false, true);
-        assert_eq!(reselected[0].endpoint_id, "a");
-        drop(restored);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct ProviderModelHealth {
-    cooling_until: Option<f64>,
-    consecutive_failures: u32,
-    last_status: Option<u16>,
-}
-
-fn provider_model_key(endpoint: &PlannedEndpoint) -> (String, String) {
-    // `routed_model` is the logical mapping selected by the client.  Keeping
-    // that dimension (rather than only `upstream_model`) prevents a failure
-    // of `grok-imagine-video` from cooling an unrelated mapping that happens
-    // to share the same upstream alias.
-    (
-        endpoint.endpoint_id.clone(),
-        endpoint.routed_model.trim().to_string(),
-    )
-}
-
-fn provider_model_cooldown_seconds(consecutive_failures: u32) -> f64 {
-    let exponent = consecutive_failures.saturating_sub(1).min(16) as i32;
-    (PROVIDER_MODEL_COOLDOWN_INITIAL_SECS * PROVIDER_MODEL_COOLDOWN_FACTOR.powi(exponent))
-        .min(PROVIDER_MODEL_COOLDOWN_MAX_SECS)
-}
-
-fn provider_model_cooling_until(
-    health: &HashMap<(String, String), ProviderModelHealth>,
-    endpoint: &PlannedEndpoint,
-    now: f64,
-) -> Option<f64> {
-    health
-        .get(&provider_model_key(endpoint))
-        .and_then(|entry| entry.cooling_until)
-        .filter(|until| until.is_finite() && *until > now)
 }
 
 /// 首响应截止 = min(全局 responseTimeout, 映射级 failoverTimeout);皆 None 则不限。
@@ -779,80 +272,6 @@ fn is_pre_execution_rejection(failure: Option<&FailureInfo>) -> bool {
         .is_some_and(|failure| matches!(failure.upstream_status_code, Some(401 | 402 | 403 | 429)))
 }
 impl Engine {
-    pub(super) fn note_provider_model_success(&self, endpoint: &PlannedEndpoint) {
-        let key = provider_model_key(endpoint);
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .provider_model_health
-            .remove(&key);
-    }
-
-    fn clear_realtime_unauthorized_cooldowns(&self, candidates: &[PlannedEndpoint]) {
-        if candidates.is_empty() {
-            return;
-        }
-        let candidate_keys: Vec<(String, String)> =
-            candidates.iter().map(provider_model_key).collect();
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .provider_model_health
-            .retain(|key, health| {
-                !(health.last_status == Some(401)
-                    && candidate_keys.iter().any(|candidate| candidate == key))
-            });
-    }
-
-    pub(super) fn note_provider_model_failure(
-        &self,
-        endpoint: &PlannedEndpoint,
-        status: Option<u16>,
-        retry_after: Option<f64>,
-        now: f64,
-    ) {
-        let key = provider_model_key(endpoint);
-        let mut state = self.inner.state.lock().unwrap();
-        // Expired entries do not need to survive another failure and pruning
-        // here bounds the map even on a high-cardinality raw route workload.
-        state.provider_model_health.retain(|_, health| {
-            health
-                .cooling_until
-                .is_some_and(|until| until.is_finite() && until > now)
-        });
-        if state.provider_model_health.len() >= MAX_PROVIDER_MODEL_HEALTH
-            && !state.provider_model_health.contains_key(&key)
-            && let Some(oldest) = state
-                .provider_model_health
-                .iter()
-                .min_by(|(_, left), (_, right)| {
-                    left.cooling_until
-                        .unwrap_or(f64::INFINITY)
-                        .total_cmp(&right.cooling_until.unwrap_or(f64::INFINITY))
-                })
-                .map(|(key, _)| key.clone())
-        {
-            state.provider_model_health.remove(&oldest);
-        }
-        let health = state.provider_model_health.entry(key).or_default();
-        health.consecutive_failures = health.consecutive_failures.saturating_add(1);
-        health.last_status = status;
-        let exponential = provider_model_cooldown_seconds(health.consecutive_failures);
-        let retry_after = retry_after
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-            .unwrap_or(0.0)
-            .min(MAX_RETRY_AFTER_SECS);
-        let until = now + exponential.max(retry_after);
-        health.cooling_until = Some(
-            health
-                .cooling_until
-                .filter(|existing| existing.is_finite() && *existing > now)
-                .map_or(until, |existing| existing.max(until)),
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_planned(
         &self,
@@ -1462,12 +881,7 @@ impl Engine {
         // Conversation candidates have already passed source and target checks
         // above. Opaque resources are native and need no bridge validation.
         let candidates = plan.endpoints.clone();
-        // A cooldown is accounting/scheduling metadata only. Keep every
-        // compatible candidate dispatchable so a request can reach the
-        // provider and return its actual response status/body. The proxy must
-        // not synthesize a 503 merely because its local health map is warm.
-        let initial_ordered =
-            self.ordered_endpoint_candidates(&candidates, &session_key, false, true);
+        let initial_ordered = self.ordered_endpoint_candidates(&candidates, &session_key, true);
         // 路由计划定型且粘性排序已完成：此时首选入口已经确定，虽然尚未真正
         // 发起网络尝试。先写入候选协议，accepted/failover 后仍由 guard 用实际
         // 胜出入口覆盖，避免长时间等待首响应时三元组一直为空。
@@ -1641,65 +1055,36 @@ impl Engine {
         }
     }
 
-    /// Apply provider/model cooldown (when requested) and sticky-group
-    /// ordering to a stable route candidate list. Cooldown is an admission
-    /// gate for new requests; an already admitted request may explicitly
-    /// retry the same candidate according to its retry policy.
+    /// Apply sticky-group ordering to a stable route candidate list.
     pub(super) fn ordered_endpoint_candidates(
         &self,
         candidates: &[PlannedEndpoint],
         session_key: &sticky::SessionKey,
-        respect_cooldown: bool,
         select_initial: bool,
     ) -> Vec<PlannedEndpoint> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         let now = now_unix();
         // Admission, cursor advancement and the initial session claim must
         // share a lock: concurrent requests for one session consume one slot.
         let mut state = self.inner.state.lock().unwrap();
-        let (eligible_endpoints, sticky_preferred) = {
-            state.provider_model_health.retain(|_, health| {
-                health
-                    .cooling_until
-                    .is_some_and(|until| until.is_finite() && until > now)
+        let sticky_preferred = state
+            .session_sticky
+            .get(&session_key.value)
+            .map(|entry| entry.label.clone())
+            .filter(|group| {
+                candidates.iter().any(|endpoint| {
+                    endpoint.scheduling_group() == group
+                        && (session_key.persistent
+                            || !matches!(
+                                endpoint.scheduling_strategy,
+                                ModelGroupSchedulingStrategy::RandomSticky
+                                    | ModelGroupSchedulingStrategy::RoundRobinSticky
+                            ))
+                })
             });
-            let mut available = Vec::new();
-            for endpoint in candidates {
-                if !respect_cooldown
-                    || provider_model_cooling_until(&state.provider_model_health, endpoint, now)
-                        .is_none()
-                {
-                    available.push(endpoint.clone());
-                }
-            }
-            // Never admit a new request to a cooling provider/model pair. If
-            // every candidate is cooling, the caller returns a bounded
-            // 503/Retry-After instead of defeating the health gate by probing
-            // the earliest recovering endpoint immediately.
-            let preferred = state
-                .session_sticky
-                .get(&session_key.value)
-                .map(|entry| entry.label.clone())
-                .filter(|group| {
-                    available.iter().any(|endpoint| {
-                        endpoint.scheduling_group() == group
-                            && (session_key.persistent
-                                || !matches!(
-                                    endpoint.scheduling_strategy,
-                                    ModelGroupSchedulingStrategy::RandomSticky
-                                        | ModelGroupSchedulingStrategy::RoundRobinSticky
-                                ))
-                    })
-                });
-            let eligible = available;
-            (eligible, preferred)
-        };
-        if eligible_endpoints.is_empty() {
-            // An empty result is meaningful: every candidate is currently
-            // cooling down.  Returning the original list here would bypass
-            // the admission check in `forward`/WebSocket preparation and
-            // immediately probe the very provider we just quarantined.
-            return Vec::new();
-        }
+        let eligible_endpoints = candidates;
         let mut groups: Vec<EndpointGroupOrder> = Vec::new();
         for (index, endpoint) in eligible_endpoints.iter().enumerate() {
             let group = endpoint.scheduling_group().to_string();
@@ -1732,7 +1117,7 @@ impl Engine {
                 Some(ModelGroupSchedulingStrategy::RandomSticky) => {
                     rotate_random_sticky_bucket(
                         &mut groups,
-                        &eligible_endpoints,
+                        eligible_endpoints,
                         sticky_preferred.as_deref(),
                         |length| rand::rng().random_range(0..length),
                     );
@@ -1785,7 +1170,7 @@ impl Engine {
 
         let mut output: Vec<PlannedEndpoint> = Vec::with_capacity(candidates.len());
         for (group, _, _, _) in &groups {
-            for endpoint in &eligible_endpoints {
+            for endpoint in eligible_endpoints {
                 if endpoint.scheduling_group() == group {
                     output.push(endpoint.clone());
                 }
@@ -1875,9 +1260,9 @@ impl Engine {
                 )
             }))
         .then(|| {
-            // Use this request's configuration snapshot: an old in-flight failure
-            // must not poison requests using changed credentials or routes.
-            let generation = super::state::config_generation(config);
+            // Use the cached configuration generation instead of serializing and
+            // hashing the full AppConfig on every request.
+            let generation = self.generation();
             let context = guard.meta.request_context.as_ref();
             let token = context.and_then(|context| context.inbound_token.as_ref());
             fingerprint(&[
@@ -1914,17 +1299,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|client| client.passthrough.as_ref().map(|_| client.passthrough_kind)),
         );
-        if realtime_request {
-            // A prior binary may have recorded a Live 401 before the
-            // account-level cooldown rule was installed. Clear only those
-            // stale entries at admission so a hot reload can recover without
-            // weakening cooldowns created by 429/5xx/transport failures.
-            self.clear_realtime_unauthorized_cooldowns(&candidates);
-        }
-        // Keep the full, translation-compatible candidate set. A local
-        // cooldown must never turn an otherwise routable request into a
-        // locally generated 503; the upstream response is authoritative.
-        let ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false, false);
+        let ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false);
         let initial_group = ordered
             .first()
             .map(|endpoint| endpoint.scheduling_group().to_string())
@@ -1949,7 +1324,7 @@ impl Engine {
         }
         // A concurrent first request may have established another assignment.
         // Re-read it before calculating this request's retry-group boundary.
-        let ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false, false);
+        let ordered = self.ordered_endpoint_candidates(&candidates, &session_key, false);
         let initial_group = ordered
             .first()
             .map(|endpoint| endpoint.scheduling_group().to_string())
@@ -1997,8 +1372,19 @@ impl Engine {
         // passes caused by unrelated HTTP failures on another endpoint.
         let mut stream_error_retries: HashMap<String, i64> = HashMap::new();
         let mut exhausted_stream_endpoints = HashSet::new();
+        let mut no_response_blocked_endpoints = HashSet::new();
+        let mut ineligible_endpoints = HashSet::new();
         let mut no_response_blocked: HashMap<String, BlockedRequest> = HashMap::new();
         let mut no_response_failures: HashMap<String, (Fingerprint, u32)> = HashMap::new();
+        let is_endpoint_excluded =
+            |endpoint_id: &str,
+             stream_exhausted: &HashSet<String>,
+             no_resp: &HashSet<String>,
+             ineligible: &HashSet<String>| {
+                stream_exhausted.contains(endpoint_id)
+                    || no_resp.contains(endpoint_id)
+                    || ineligible.contains(endpoint_id)
+            };
         // chat 桥 stop_reason 回映射依据(见 bridge::OpenAiStreamBridge)。
         let declared_stop_sequences = request
             .raw
@@ -2014,13 +1400,8 @@ impl Engine {
         loop {
             round += 1;
             guard.set_round(round);
-            // This is still the same admitted request. Do not re-apply the
-            // cross-request cooldown here: configured deferred/sticky retries
-            // must be able to probe the provider again and recover from a
-            // transient 429/5xx. The cooldown remains active for the next
-            // request admission.
             let mut round_ordered =
-                self.ordered_endpoint_candidates(&candidates, &session_key, false, false);
+                self.ordered_endpoint_candidates(&candidates, &session_key, false);
             let round_sticky_endpoint_count = if sticky_enabled {
                 round_ordered
                     .iter()
@@ -2063,7 +1444,14 @@ impl Engine {
                     && round_ordered
                         .iter()
                         .take(round_sticky_endpoint_count)
-                        .any(|endpoint| !exhausted_stream_endpoints.contains(&endpoint.endpoint_id))
+                        .any(|endpoint| {
+                            !is_endpoint_excluded(
+                                &endpoint.endpoint_id,
+                                &exhausted_stream_endpoints,
+                                &no_response_blocked_endpoints,
+                                &ineligible_endpoints,
+                            )
+                        })
                 {
                     sticky_retry_number += 1;
                     let delay =
@@ -2086,7 +1474,12 @@ impl Engine {
                         ((endpoint_index + 1)..round_ordered.len()).find(|index| {
                             let candidate = &round_ordered[*index];
                             candidate.scheduling_group() == current.scheduling_group()
-                                && !exhausted_stream_endpoints.contains(&candidate.endpoint_id)
+                                && !is_endpoint_excluded(
+                                    &candidate.endpoint_id,
+                                    &exhausted_stream_endpoints,
+                                    &no_response_blocked_endpoints,
+                                    &ineligible_endpoints,
+                                )
                                 && self
                                     .inner
                                     .admission
@@ -2103,7 +1496,12 @@ impl Engine {
                 }
                 let endpoint = &round_ordered[endpoint_index];
                 endpoint_index += 1;
-                if exhausted_stream_endpoints.contains(&endpoint.endpoint_id) {
+                if is_endpoint_excluded(
+                    &endpoint.endpoint_id,
+                    &exhausted_stream_endpoints,
+                    &no_response_blocked_endpoints,
+                    &ineligible_endpoints,
+                ) {
                     continue;
                 }
                 // client 完成事件只有一个协议三元组：尚未 accepted 时记录最后一个
@@ -2187,17 +1585,26 @@ impl Engine {
                 // 上游模型,拿不到稳定会话标识时不回放(宁可少一个签名,也不能跨会话
                 // 或跨入口错配)。
                 let gemini_replay = if endpoint.protocol == ProviderProtocol::Gemini {
-                    guard.meta.session_id.as_deref().and_then(|session| {
-                        self.gemini_replay(&endpoint.endpoint_id, &endpoint.upstream_model, session)
-                    })
+                    guard
+                        .meta
+                        .session_id
+                        .as_deref()
+                        .map(|session| {
+                            self.gemini_replay_history(
+                                &endpoint.endpoint_id,
+                                &endpoint.upstream_model,
+                                session,
+                            )
+                        })
+                        .unwrap_or_default()
                 } else {
-                    None
+                    Vec::new()
                 };
                 let mut outbound_timer = StageTimer::new("outbound_build", 0);
                 let mut build = match crate::ingress::build_bytes(
                     self.inner.ingress.buffers.clone(),
                     || {
-                        request_build::build_outbound_with_json(
+                        request_build::build_outbound_with_history_and_json(
                             endpoint,
                             request,
                             headers,
@@ -2206,7 +1613,7 @@ impl Engine {
                             &api_key,
                             guard.meta.purpose,
                             passthrough,
-                            gemini_replay.as_ref(),
+                            &gemini_replay,
                             parsed_json,
                         )
                     },
@@ -2242,7 +1649,7 @@ impl Engine {
                     if let Some(field) = profile.unsupported_field(&body) {
                         guard.trace("skip", Some(&endpoint.endpoint_id), field, None);
                         policy_rejection = Some(field);
-                        exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
+                        ineligible_endpoints.insert(endpoint.endpoint_id.clone());
                         continue;
                     }
                 }
@@ -2259,7 +1666,7 @@ impl Engine {
                 if let Some(blocked) = no_response_key
                     .and_then(|key| self.inner.no_response.lock().unwrap().blocked(&key))
                 {
-                    exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
+                    no_response_blocked_endpoints.insert(endpoint.endpoint_id.clone());
                     no_response_blocked.insert(endpoint.endpoint_id.clone(), blocked);
                     guard.trace(
                         "skip",
@@ -2288,10 +1695,24 @@ impl Engine {
                             reason,
                             Some(queue_started.elapsed()),
                         );
+                        let has_remaining_candidate =
+                            round_ordered[endpoint_index..].iter().any(|next| {
+                                next.scheduling_group() == endpoint.scheduling_group()
+                                    && !is_endpoint_excluded(
+                                        &next.endpoint_id,
+                                        &exhausted_stream_endpoints,
+                                        &no_response_blocked_endpoints,
+                                        &ineligible_endpoints,
+                                    )
+                            });
                         let mut failure = FailureInfo::endpoints_exhausted();
                         failure.kind =
                             sumpter_core::events::RuntimeFailureKind::LocalAdmissionRejected;
                         failure.detail = Some(reason.into());
+                        round_state.last_failure = Some(failure.clone());
+                        if has_remaining_candidate {
+                            continue;
+                        }
                         guard.complete(429, Some(reason.into()), failure);
                         let mut response = super::http_response::json_response(
                             StatusCode::TOO_MANY_REQUESTS,
@@ -2308,7 +1729,7 @@ impl Engine {
                 if let Some(blocked) = no_response_key
                     .and_then(|key| self.inner.no_response.lock().unwrap().blocked(&key))
                 {
-                    exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
+                    no_response_blocked_endpoints.insert(endpoint.endpoint_id.clone());
                     no_response_blocked.insert(endpoint.endpoint_id.clone(), blocked);
                     guard.trace(
                         "skip",
@@ -2363,7 +1784,7 @@ impl Engine {
                     }
                 });
                 if let Some(blocked) = blocked_after_failure {
-                    exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
+                    no_response_blocked_endpoints.insert(endpoint.endpoint_id.clone());
                     no_response_blocked.insert(endpoint.endpoint_id.clone(), blocked);
                     guard.trace(
                         "failure",
@@ -2483,12 +1904,6 @@ impl Engine {
                             .into_iter()
                             .chain(retry_after_seconds(&event_headers))
                             .reduce(f64::max);
-                        self.note_provider_model_failure(
-                            endpoint,
-                            Some(200),
-                            failure.retry_after_seconds,
-                            now_unix(),
-                        );
                         let used = stream_error_retries
                             .entry(endpoint.endpoint_id.clone())
                             .or_default();
@@ -2510,7 +1925,12 @@ impl Engine {
                                 Duration::ZERO,
                             )
                             && round_ordered[endpoint_index..].iter().any(|next| {
-                                !exhausted_stream_endpoints.contains(&next.endpoint_id)
+                                !is_endpoint_excluded(
+                                    &next.endpoint_id,
+                                    &exhausted_stream_endpoints,
+                                    &no_response_blocked_endpoints,
+                                    &ineligible_endpoints,
+                                )
                             });
                         if retry_same || failover {
                             self.unregister_live_telemetry(&request_id);
@@ -2571,12 +1991,6 @@ impl Engine {
                         failure.upstream_status_code = Some(200);
                         failure.upstream_request_id = upstream_request_id(&probed.response.headers);
                         failure.retry_after_seconds = retry_after_seconds(&probed.response.headers);
-                        self.note_provider_model_failure(
-                            endpoint,
-                            Some(200),
-                            failure.retry_after_seconds,
-                            now_unix(),
-                        );
                         let used = stream_error_retries
                             .entry(endpoint.endpoint_id.clone())
                             .or_default();
@@ -2598,7 +2012,12 @@ impl Engine {
                                 Duration::ZERO,
                             )
                             && round_ordered[endpoint_index..].iter().any(|next| {
-                                !exhausted_stream_endpoints.contains(&next.endpoint_id)
+                                !is_endpoint_excluded(
+                                    &next.endpoint_id,
+                                    &exhausted_stream_endpoints,
+                                    &no_response_blocked_endpoints,
+                                    &ineligible_endpoints,
+                                )
                             });
                         for chunk in &probed.prefix {
                             self.capture_upstream_chunk(
@@ -2651,7 +2070,7 @@ impl Engine {
                             .push(("retry-after".into(), seconds.to_string()));
                     }
                     if !decision.retry_same && !live_bootstrap_request {
-                        exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
+                        ineligible_endpoints.insert(endpoint.endpoint_id.clone());
                     }
                     if response.status >= 400 {
                         guard.trace(
@@ -2695,7 +2114,6 @@ impl Engine {
                         &request_id,
                         response_timeout,
                         result,
-                        realtime_request,
                         &mut round_state,
                     )
                 };
@@ -2804,7 +2222,14 @@ impl Engine {
                     && round_ordered
                         .iter()
                         .take(round_sticky_endpoint_count)
-                        .any(|endpoint| !exhausted_stream_endpoints.contains(&endpoint.endpoint_id))
+                        .any(|endpoint| {
+                            !is_endpoint_excluded(
+                                &endpoint.endpoint_id,
+                                &exhausted_stream_endpoints,
+                                &no_response_blocked_endpoints,
+                                &ineligible_endpoints,
+                            )
+                        })
                 {
                     sticky_retry_number += 1;
                     let delay =
@@ -2832,9 +2257,14 @@ impl Engine {
                 && !realtime_request
                 && (config.request_policy.max_total_attempts == 0
                     || total_attempts < config.request_policy.max_total_attempts)
-                && candidates
-                    .iter()
-                    .any(|e| !exhausted_stream_endpoints.contains(&e.endpoint_id))
+                && candidates.iter().any(|e| {
+                    !is_endpoint_excluded(
+                        &e.endpoint_id,
+                        &exhausted_stream_endpoints,
+                        &no_response_blocked_endpoints,
+                        &ineligible_endpoints,
+                    )
+                })
                 && round_state.retryable_failures > 0
                 && (retry.max_deferred_rounds <= 0 || round < retry.max_deferred_rounds)
                 && (retry.max_retry_duration_seconds <= 0.0
@@ -2852,13 +2282,15 @@ impl Engine {
             let mut failure = round_state
                 .last_failure
                 .unwrap_or_else(FailureInfo::endpoints_exhausted);
+            let all_no_response_blocked = !candidates.is_empty()
+                && candidates
+                    .iter()
+                    .all(|endpoint| no_response_blocked_endpoints.contains(&endpoint.endpoint_id));
             if ((!request_replay_safe
                 && last_attempt_endpoint
                     .as_ref()
                     .is_some_and(|endpoint| no_response_blocked.contains_key(endpoint)))
-                || candidates
-                    .iter()
-                    .all(|endpoint| exhausted_stream_endpoints.contains(&endpoint.endpoint_id)))
+                || all_no_response_blocked)
                 && let Some(blocked) = no_response_blocked
                     .values()
                     .min_by_key(|blocked| blocked.until)
@@ -2872,6 +2304,21 @@ impl Engine {
                     &failure,
                     cooldown_seconds,
                 );
+            }
+            if failure.kind == RuntimeFailureKind::LocalAdmissionRejected {
+                let reason = failure
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "queue_full".to_string());
+                guard.complete(429, Some(reason.clone()), failure);
+                let mut response = super::http_response::json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &serde_json::json!({"error":reason,"requestID":request_id,"scope":"local"}),
+                );
+                response
+                    .headers_mut()
+                    .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+                return response;
             }
             if total_attempts == 0
                 && let Some(field) = policy_rejection
@@ -2956,19 +2403,10 @@ impl Engine {
         request_id: &str,
         response_timeout: Option<f64>,
         result: Result<crate::outbound::UpstreamResponse, TransportError>,
-        realtime_request: bool,
         round_state: &mut RoundState,
     ) -> Option<crate::outbound::UpstreamResponse> {
-        let now = now_unix();
         match result {
             Err(e) => {
-                // Only retryable connection/timeout failures describe
-                // provider health. A deterministic InvalidResponse is a
-                // local request/decoder contract failure and must not cool an
-                // otherwise healthy endpoint+model pair.
-                if e.is_retryable_before_response() {
-                    self.note_provider_model_failure(endpoint, None, None, now);
-                }
                 let failure = FailureInfo::from_transport(&e, response_timeout);
                 let mut event = self.upstream_event(
                     endpoint,
@@ -2993,23 +2431,6 @@ impl Engine {
                 if RetryPolicy::is_endpoint_retryable_status(response.status) {
                     let attempt_ttfb_ms = attempt_started.elapsed().as_millis() as i64;
                     let retry_after = retry_after_seconds(&response.headers);
-                    // A CPA Live/Realtime 401 belongs to the OAuth account
-                    // selected inside CPA, not to the CPA endpoint or model
-                    // mapping. CPA marks that account unavailable and selects
-                    // another account on the next client bootstrap. Cooling
-                    // the whole endpoint here prevents that request from ever
-                    // reaching CPA and turns the next attempt into a local
-                    // 503. Keep the 401 event/client response, but delegate
-                    // account health to CPA. Other statuses and non-Realtime
-                    // requests retain the ordinary provider/model cooldown.
-                    if !(realtime_request && response.status == 401) {
-                        self.note_provider_model_failure(
-                            endpoint,
-                            Some(response.status),
-                            retry_after,
-                            now,
-                        );
-                    }
                     let failure = FailureInfo::upstream_http(
                         response.status,
                         upstream_request_id(&response.headers),
@@ -3037,12 +2458,461 @@ impl Engine {
                     round_state.last_failure = Some(failure);
                     return None;
                 }
-                // Any response header (including a non-retryable 4xx) proves
-                // the endpoint is reachable for this model; clear an old
-                // cooldown before relaying it to the client.
-                self.note_provider_model_success(endpoint);
                 Some(response)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod random_sticky_tests {
+    use super::*;
+    use sumpter_core::config::{ContextMode, EndpointProtocolMode, ThinkingMode};
+
+    fn endpoint(
+        id: &str,
+        priority: i64,
+        strategy: ModelGroupSchedulingStrategy,
+    ) -> PlannedEndpoint {
+        PlannedEndpoint {
+            endpoint_id: id.into(),
+            endpoint_name: id.into(),
+            model_group_id: Some("main".into()),
+            model_group_name: Some("main".into()),
+            model_group_rank: 0,
+            scheduling_strategy: strategy,
+            base_url: "https://example.invalid".into(),
+            resolve_ip: String::new(),
+            configured_protocol: EndpointProtocolMode::OpenAI,
+            source_format: ProviderProtocol::OpenAI,
+            protocol: ProviderProtocol::OpenAI,
+            user_agent: Default::default(),
+            route_mode: RouteMode::Native,
+            routed_model: "gpt-x".into(),
+            upstream_model: "gpt-x".into(),
+            priority,
+            sticky_group: None,
+            thinking: ThinkingMode::Adaptive,
+            context: ContextMode::Standard,
+            effort_override: None,
+            failover_timeout_seconds: None,
+            keep_alive: false,
+        }
+    }
+
+    #[test]
+    fn rotates_only_the_lowest_priority_random_sticky_bucket() {
+        let endpoints = vec![
+            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
+            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
+            endpoint("c", 10, ModelGroupSchedulingStrategy::RandomSticky),
+        ];
+        let mut groups = vec![
+            ("a".into(), 0, 0, 0),
+            ("b".into(), 0, 0, 1),
+            ("c".into(), 0, 10, 2),
+        ];
+        rotate_random_sticky_bucket(&mut groups, &endpoints, None, |_| 1);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.0.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+    }
+
+    #[test]
+    fn existing_sticky_assignment_disables_random_rotation() {
+        let endpoints = vec![
+            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
+            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
+        ];
+        let mut groups = vec![("a".into(), 0, 0, 0), ("b".into(), 0, 0, 1)];
+        rotate_random_sticky_bucket(&mut groups, &endpoints, Some("a"), |_| {
+            panic!("must not draw")
+        });
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.0.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    fn engine(dir: Option<sumpter_core::config_store::ConfigDir>) -> Engine {
+        Engine::new(
+            AppConfig::bootstrap(),
+            dir,
+            Arc::new(crate::outbound::ReqwestTransport::new()),
+        )
+    }
+
+    #[test]
+    fn temporary_sessions_keep_the_admitted_order_without_reusing_old_affinity() {
+        let engine = engine(None);
+        let key = sticky::SessionKey {
+            value: "temporary".into(),
+            persistent: false,
+        };
+        let candidates = vec![
+            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
+            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
+        ];
+        engine.touch_session_success("a", &key, "a", &["a".into(), "b".into()], true, now_unix());
+        for _ in 0..3 {
+            let ordered = engine.ordered_endpoint_candidates(&candidates, &key, false);
+            assert_eq!(ordered[0].endpoint_id, "b");
+        }
+    }
+
+    #[test]
+    fn persistent_claim_and_failover_survive_restart_and_clear() {
+        let root = std::env::temp_dir().join(format!("sumpter-random-sticky-{}", new_event_id()));
+        let dir = sumpter_core::config_store::ConfigDir::new(root.clone());
+        let key = sticky::SessionKey {
+            value: "a".repeat(64),
+            persistent: true,
+        };
+        let candidates = vec![
+            endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky),
+            endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky),
+        ];
+        let eligible = vec!["a".into(), "b".into()];
+        let first = engine(Some(dir.clone()));
+        first.ensure_session_assignment(&key, "b", &eligible, now_unix());
+        // A competing first request must use the winner's assignment.
+        first.ensure_session_assignment(&key, "a", &eligible, now_unix());
+        assert_eq!(
+            first.ordered_endpoint_candidates(&candidates, &key, false)[0].endpoint_id,
+            "b"
+        );
+        first.touch_session_success("a", &key, "b", &eligible, true, now_unix());
+        drop(first);
+        let restored = engine(Some(dir.clone()));
+        assert_eq!(
+            restored.ordered_endpoint_candidates(&candidates, &key, true)[0].endpoint_id,
+            "a"
+        );
+        assert_eq!(
+            restored
+                .clear_session_sticky(std::slice::from_ref(&key.value))
+                .unwrap(),
+            1
+        );
+        assert!(dir.load_session_affinity().unwrap().is_empty());
+        drop(restored);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_groups_stay_contiguous_and_missing_assignments_can_reselect() {
+        let engine = engine(None);
+        let key = sticky::SessionKey {
+            value: "b".repeat(64),
+            persistent: true,
+        };
+        let mut a = endpoint("a", 0, ModelGroupSchedulingStrategy::RandomSticky);
+        let mut b = endpoint("b", 0, ModelGroupSchedulingStrategy::RandomSticky);
+        a.sticky_group = Some("shared".into());
+        b.sticky_group = Some("shared".into());
+        engine.ensure_session_assignment(&key, "deleted", &["deleted".into()], now_unix());
+        let ordered = engine.ordered_endpoint_candidates(&[a, b], &key, true);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|e| e.endpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        engine.ensure_session_assignment(&key, "shared", &["shared".into()], now_unix());
+        assert_eq!(
+            engine.inner.state.lock().unwrap().session_sticky[&key.value].label,
+            "shared"
+        );
+    }
+
+    #[test]
+    fn round_robin_assigns_five_new_sessions_in_order_then_wraps() {
+        let engine = engine(None);
+        let candidates = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky))
+            .collect::<Vec<_>>();
+        let eligible = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let mut assigned = Vec::new();
+        for index in 0..5 {
+            let key = sticky::SessionKey {
+                value: format!("session-{index}"),
+                persistent: true,
+            };
+            let ordered = engine.ordered_endpoint_candidates(&candidates, &key, true);
+            let selected = ordered[0].endpoint_id.clone();
+            engine.ensure_session_assignment(&key, &selected, &eligible, now_unix());
+            assigned.push(selected);
+        }
+        assert_eq!(assigned, ["a", "b", "c", "d", "e"]);
+        let wrapped = sticky::SessionKey {
+            value: "session-wrap".into(),
+            persistent: true,
+        };
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&candidates, &wrapped, true)[0].endpoint_id,
+            "a"
+        );
+    }
+
+    #[test]
+    fn round_robin_reuses_sticky_assignment_without_advancing_cursor() {
+        let engine = engine(None);
+        let candidates = vec![
+            endpoint("a", 0, ModelGroupSchedulingStrategy::RoundRobinSticky),
+            endpoint("b", 0, ModelGroupSchedulingStrategy::RoundRobinSticky),
+        ];
+        let key = sticky::SessionKey {
+            value: "sticky-round-robin".into(),
+            persistent: true,
+        };
+        let first = engine.ordered_endpoint_candidates(&candidates, &key, true);
+        let first_group = first[0].scheduling_group().to_string();
+        engine.ensure_session_assignment(&key, &first_group, &["a".into(), "b".into()], now_unix());
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&candidates, &key, true)[0].endpoint_id,
+            first[0].endpoint_id
+        );
+        assert!(
+            !engine
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .round_robin_cursors
+                .is_empty()
+        );
+        engine.replace_config(AppConfig::bootstrap());
+        assert!(
+            engine
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .round_robin_cursors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn concurrent_new_sessions_get_distinct_round_robin_slots() {
+        let engine = Arc::new(engine(None));
+        let candidates = Arc::new(
+            ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky))
+                .collect::<Vec<_>>(),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let handles = (0..5)
+            .map(|index| {
+                let engine = Arc::clone(&engine);
+                let candidates = Arc::clone(&candidates);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let key = sticky::SessionKey {
+                        value: format!("concurrent-session-{index}"),
+                        persistent: true,
+                    };
+                    engine.ordered_endpoint_candidates(&candidates, &key, true)[0]
+                        .endpoint_id
+                        .clone()
+                })
+            })
+            .collect::<Vec<_>>();
+        let selected = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("round-robin worker panicked"))
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            selected,
+            ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+    }
+
+    #[test]
+    fn round_robin_cursors_are_isolated_by_model_and_priority() {
+        let engine = engine(None);
+        let base = ["a", "b"]
+            .into_iter()
+            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky))
+            .collect::<Vec<_>>();
+        let key = |suffix: &str| sticky::SessionKey {
+            value: format!("isolated-{suffix}"),
+            persistent: true,
+        };
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&base, &key("gpt-1"), true)[0].endpoint_id,
+            "a"
+        );
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&base, &key("gpt-2"), true)[0].endpoint_id,
+            "b"
+        );
+
+        let mut other_model = base.clone();
+        for endpoint in &mut other_model {
+            endpoint.routed_model = "claude-x".into();
+        }
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&other_model, &key("claude"), true)[0].endpoint_id,
+            "a"
+        );
+
+        let other_priority = base
+            .iter()
+            .cloned()
+            .map(|mut endpoint| {
+                endpoint.priority = 10;
+                endpoint
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&other_priority, &key("priority"), true)[0]
+                .endpoint_id,
+            "a"
+        );
+        let mut other_group = base.clone();
+        for endpoint in &mut other_group {
+            endpoint.model_group_id = Some("other".into());
+        }
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&other_group, &key("group"), true)[0].endpoint_id,
+            "a"
+        );
+        assert_eq!(
+            engine.inner.state.lock().unwrap().round_robin_cursors.len(),
+            4
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_for_one_session_consume_only_one_slot() {
+        let engine = engine(None);
+        let candidates = ["a", "b", "c", "d", "e"]
+            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky));
+        let key = sticky::SessionKey {
+            value: "same-conversation".into(),
+            persistent: true,
+        };
+        let barrier = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            let workers = (0..5)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        engine.ordered_endpoint_candidates(&candidates, &key, true)[0]
+                            .endpoint_id
+                            .clone()
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                assert_eq!(worker.join().unwrap(), "a");
+            }
+        });
+        let next = sticky::SessionKey {
+            value: "next-conversation".into(),
+            persistent: true,
+        };
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&candidates, &next, true)[0].endpoint_id,
+            "b"
+        );
+    }
+
+    #[test]
+    fn round_robin_retry_order_does_not_advance_cursor() {
+        let engine = engine(None);
+        let mut candidates = ["a", "b", "c", "d"]
+            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky));
+        candidates[3].priority = 10;
+        let key = sticky::SessionKey {
+            value: "no-session-id".into(),
+            persistent: false,
+        };
+        engine.ordered_endpoint_candidates(&candidates, &key, true);
+        engine.ordered_endpoint_candidates(&candidates, &key, true);
+        let admitted = engine.ordered_endpoint_candidates(&candidates, &key, true);
+        assert_eq!(
+            admitted
+                .iter()
+                .map(|e| e.endpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b", "d"]
+        );
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&admitted, &key, false),
+            admitted
+        );
+        assert_eq!(
+            engine.ordered_endpoint_candidates(&candidates, &key, true)[0].endpoint_id,
+            "a"
+        );
+        assert!(engine.inner.state.lock().unwrap().session_sticky.is_empty());
+    }
+
+    #[test]
+    fn round_robin_restart_restores_affinity_but_starts_fresh_cursor() {
+        let root = std::env::temp_dir().join(format!("sumpter-round-robin-{}", new_event_id()));
+        let dir = sumpter_core::config_store::ConfigDir::new(root.clone());
+        let candidates = ["a", "b", "c"]
+            .map(|id| endpoint(id, 0, ModelGroupSchedulingStrategy::RoundRobinSticky));
+        let key = |index| sticky::SessionKey {
+            value: format!("{index:064x}"),
+            persistent: true,
+        };
+        let first = engine(Some(dir.clone()));
+        assert_eq!(
+            first.ordered_endpoint_candidates(&candidates, &key(1), true)[0].endpoint_id,
+            "a"
+        );
+        assert_eq!(
+            first.ordered_endpoint_candidates(&candidates, &key(2), true)[0].endpoint_id,
+            "b"
+        );
+        let wire: Value =
+            serde_json::from_slice(&std::fs::read(root.join("session_affinity.json")).unwrap())
+                .unwrap();
+        assert_eq!(wire.as_object().unwrap().len(), 2);
+        assert_eq!(
+            wire["sessions"][&key(2).value].as_object().unwrap().len(),
+            2
+        );
+        drop(first);
+        let restored = engine(Some(dir));
+        assert_eq!(
+            restored.ordered_endpoint_candidates(&candidates, &key(2), true)[0].endpoint_id,
+            "b"
+        );
+        assert_eq!(
+            restored.ordered_endpoint_candidates(&candidates, &key(3), true)[0].endpoint_id,
+            "a"
+        );
+        restored.clear_session_sticky(&[key(2).value]).unwrap();
+        assert_eq!(
+            restored.ordered_endpoint_candidates(&candidates, &key(2), true)[0].endpoint_id,
+            "b"
+        );
+        let remaining = [candidates[0].clone(), candidates[2].clone()];
+        let reselected = restored.ordered_endpoint_candidates(&remaining, &key(2), true);
+        assert_eq!(reselected[0].endpoint_id, "a");
+        drop(restored);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

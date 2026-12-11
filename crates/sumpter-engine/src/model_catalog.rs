@@ -793,57 +793,113 @@ pub struct ModelCatalogScheduler {
 impl ModelCatalogScheduler {
     pub fn new(engine: Engine) -> Self {
         let status = engine.model_catalog_status_store();
-        if let Some(dir) = engine.config_dir()
-            && let Ok(bytes) = dir.load_model_catalog("codex_client_models.json")
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Ok(revision) = codex_client_catalog::replace_templates(&value)
-            && let Ok(mut current) = status.write()
+        if engine.claim_catalog_hydration()
+            && let Some(dir) = engine.config_dir()
         {
-            current.remote_metadata.codex_revision = revision;
-            current.remote_metadata.models_revision =
-                revision_for(&dir, "models.json").unwrap_or(1);
-        }
-        if let Some(dir) = engine.config_dir()
-            && let Ok(bytes) = dir.load_model_catalog("models.json")
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && replace_provider_metadata(&value).is_ok()
-            && let Ok(mut current) = status.write()
-        {
-            current.remote_metadata.models_revision =
-                revision_for(&dir, "models.json").unwrap_or(1);
-        }
-        if let Some(dir) = engine.config_dir()
-            && let Some(cached) = crate::official_pricing_sync::load_cached_official_pricing(&dir)
-        {
-            let _ =
-                engine.runtime_sync_official_pricing(sumpter_runtime::OfficialPricingSyncUpdate {
-                    source: cached.source,
-                    prices: cached.models,
-                    sync_error: None,
-                });
+            if let Ok(bytes) = dir.load_model_catalog("codex_client_models.json")
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && let Ok(revision) = codex_client_catalog::replace_templates(&value)
+                && let Ok(mut current) = status.write()
+            {
+                current.remote_metadata.codex_revision = revision;
+                current.remote_metadata.models_revision =
+                    revision_for(&dir, "models.json").unwrap_or(1);
+            }
+            if let Ok(bytes) = dir.load_model_catalog("models.json")
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && replace_provider_metadata(&value).is_ok()
+                && let Ok(mut current) = status.write()
+            {
+                current.remote_metadata.models_revision =
+                    revision_for(&dir, "models.json").unwrap_or(1);
+            }
+            if let Some(cached) = crate::official_pricing_sync::load_cached_official_pricing(&dir) {
+                let _ = engine.runtime_sync_official_pricing(
+                    sumpter_runtime::OfficialPricingSyncUpdate {
+                        source: cached.source,
+                        prices: cached.models,
+                        sync_error: None,
+                    },
+                );
+            }
         }
         Self { engine, status }
     }
 
     pub fn start(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let _task_guard = self.engine.track_background_task();
+            let shutdown = self.engine.shutdown_token();
+            let mut notices = self.engine.subscribe();
             let mut startup = true;
             loop {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let settings = self.engine.config().model_catalog.clone();
+                let mut observed_settings = (
+                    settings.auto_refresh,
+                    settings.refresh_interval_minutes,
+                    settings.remote_metadata_enabled,
+                );
                 if startup
                     && settings.refresh_on_startup
                     && (settings.auto_refresh || settings.remote_metadata_enabled)
                 {
-                    self.refresh_once().await;
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = self.refresh_once() => {}
+                    }
                 }
                 startup = false;
-                tokio::time::sleep(Duration::from_secs(
+
+                let sleep = tokio::time::sleep(Duration::from_secs(
                     settings.refresh_interval_minutes.saturating_mul(60),
-                ))
-                .await;
+                ));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = &mut sleep => break,
+                        received = notices.recv() => {
+                            let should_check = match received {
+                                Ok(crate::EngineNotice::ConfigReloaded { .. })
+                                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                                Ok(_) => false,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            };
+                            if should_check {
+                                let next = self.engine.config().model_catalog.clone();
+                                let next_key = (
+                                    next.auto_refresh,
+                                    next.refresh_interval_minutes,
+                                    next.remote_metadata_enabled,
+                                );
+                                if next_key != observed_settings {
+                                    let was_active = observed_settings.0 || observed_settings.2;
+                                    let now_active = next_key.0 || next_key.2;
+                                    observed_settings = next_key;
+                                    if !was_active && now_active {
+                                        break;
+                                    }
+                                    sleep.as_mut().reset(
+                                        tokio::time::Instant::now()
+                                            + Duration::from_secs(next.refresh_interval_minutes.saturating_mul(60)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let settings = self.engine.config().model_catalog.clone();
                 if settings.auto_refresh || settings.remote_metadata_enabled {
-                    self.refresh_once().await;
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = self.refresh_once() => {}
+                    }
                 }
             }
         })
