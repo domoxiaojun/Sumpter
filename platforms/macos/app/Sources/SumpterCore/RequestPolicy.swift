@@ -116,7 +116,7 @@ public struct RequestPolicy: Codable, Equatable, Sendable {
     public var responseWaitTimeoutSeconds = 0
     public var maxConsecutiveNoResponse = 3
     public var noResponseCooldownSeconds = 300
-    public var streamProtection = "complete"
+    public var streamProtection = "prelude"
     public var streamBufferMiB = 16
     public var streamBufferChunks = 8192
     public var streamBufferSeconds = 0
@@ -139,7 +139,7 @@ public struct RequestPolicy: Codable, Equatable, Sendable {
         responseWaitTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .responseWaitTimeoutSeconds) ?? 0
         maxConsecutiveNoResponse = try c.decodeIfPresent(Int.self, forKey: .maxConsecutiveNoResponse) ?? 3
         noResponseCooldownSeconds = try c.decodeIfPresent(Int.self, forKey: .noResponseCooldownSeconds) ?? 300
-        streamProtection = try c.decodeIfPresent(String.self, forKey: .streamProtection) ?? "complete"
+        streamProtection = try c.decodeIfPresent(String.self, forKey: .streamProtection) ?? "prelude"
         streamBufferMiB = try c.decodeIfPresent(Int.self, forKey: .streamBufferMiB) ?? 16
         streamBufferChunks = try c.decodeIfPresent(Int.self, forKey: .streamBufferChunks) ?? 8192
         streamBufferSeconds = try c.decodeIfPresent(Int.self, forKey: .streamBufferSeconds) ?? 0

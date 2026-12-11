@@ -724,7 +724,7 @@ async fn prelude_mode_commits_output_without_replaying_a_later_error() {
     ] });
     let mut c = config();
     c.retry.max_stream_error_retries = 3;
-    c.request_policy.stream_protection = sumpter_core::request_policy::StreamProtection::Prelude;
+    // 默认 RequestPolicy 即为 Prelude 模式：首个业务输出立即提交并跳过后续重放。
     let engine = engine_with(c, transport.clone());
     let (status, body) = call(
         &engine,
@@ -737,13 +737,52 @@ async fn prelude_mode_commits_output_without_replaying_a_later_error() {
     assert_eq!(status, 200);
     assert!(String::from_utf8_lossy(&body).contains("visible"));
     assert_eq!(transport.requests().len(), 1);
+    let snapshot = engine.runtime_snapshot();
+    let client = snapshot
+        .recent_events
+        .iter()
+        .find(|e| e.kind == "client")
+        .unwrap();
+    assert!(client.is_failed());
     assert!(
-        engine
-            .runtime_snapshot()
-            .recent_events
+        client
+            .request_trace
+            .as_ref()
+            .unwrap()
+            .steps
             .iter()
-            .any(|e| e.kind == "client" && e.is_failed())
+            .any(|step| step.action == "buffer" && step.detail == "first_output")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn complete_mode_buffers_partial_output_and_replays_later_stream_failure() {
+    let transport = FakeTransport::new();
+    transport.push(
+        "a.example.com",
+        sse_ok(&[
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\"}}}\n\n",
+        ]),
+    );
+    let completed = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+    transport.push("a.example.com", sse_ok(&[completed]));
+    let mut c = config();
+    c.retry.max_stream_error_retries = 3;
+    c.request_policy.stream_protection = sumpter_core::request_policy::StreamProtection::Complete;
+    let engine = engine_with(c, transport.clone());
+    let (status, body) = call(
+        &engine,
+        loopback(),
+        "/v1/responses",
+        vec![],
+        codex_responses_body(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_slice(), completed.as_bytes());
+    assert!(!String::from_utf8_lossy(&body).contains("partial"));
+    assert_eq!(transport.requests().len(), 2);
 }
 
 #[tokio::test]

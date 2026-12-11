@@ -6,7 +6,7 @@
 
 Admin 登录正文独立限制为 2 MiB，密码计算前还执行全局和真实 TCP 来源令牌桶，并最多同时运行两个密码 worker。429 响应携带等待秒数，登录页显示倒计时。客户端转发头不作为限速来源。
 
-Responses 流式重试只适用于可证明可重放的请求。含 MCP、shell、computer-use 或未知服务端工具的请求，以及文件/视频等写资源请求，不会在上游已经产生输出后透明重发；客户端工具和明确只读工具仍可按原策略保护。
+Responses 流式重试只适用于可证明可重放的请求：支持 `function`、`custom`、`local_shell`、`file_search`、`tool_search`、`web_search*` 以及内部全部为上述安全工具的 `namespace` 工具，并兼容显式 `null` 的 `background`/`tools` 字段与只读 `GET`/`HEAD`/`OPTIONS` 空正文。含 `mcp`、`shell`、`computer_use_preview` 或未知服务端工具的请求、`background: true` 以及写资源请求不会进入流式重放，也不会在 HTTP 500/502/503/504/52x/530、连接失败或超时上重发；仅明确属于执行前拒绝的 HTTP 401/402/403/429 仍允许按原策略重试或切换候选入口。
 
 WebUI 和 macOS 的“Claude Code 路由”页面提供“全客户端请求策略”，此面板对所有客户端生效。策略应用于普通 HTTP/SSE 的实际上游尝试；模型目录刷新、健康探测和 WebSocket 连接不计入 HTTP 上游尝试额度；WS 使用单独的连接配额。路由授权仍由模型组及入口映射决定。无需迁移或清空运行数据库。
 
@@ -32,7 +32,7 @@ WebSocket 在连接上游前申请共享连接配额，超额返回 429 + Retry-
 
 ## 默认值和交互预设
 
-旧配置没有 requestPolicy 时仍采用原有总尝试预算和完整缓冲模式，并启用连续无响应保护（同一入口连续 3 次，拦截 300 秒）。这是首响应前连接失败或超时的默认行为变化；显式设置 maxConsecutiveNoResponse=0 可关闭。并发和 RPM 默认不限；缓冲有共享预算，避免并发长流逐一占满单流上限。
+旧配置没有 requestPolicy 时仍采用原有总尝试预算和默认前奏保护模式（`prelude`），并启用连续无响应保护（同一入口连续 3 次，拦截 300 秒）。这是首响应前连接失败或超时的默认行为变化；显式设置 maxConsecutiveNoResponse=0 可关闭。并发和 RPM 默认不限；缓冲有共享预算，避免并发长流逐一占满单流上限。
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -44,13 +44,13 @@ WebSocket 在连接上游前申请共享连接配额，超额返回 429 + Retry-
 | global.maxQueued | 128 | 最多等待请求数；0 立即返回本地 429 |
 | global.queueTimeoutSeconds | 30 | 最长排队等待秒数 |
 | global.requestsPerMinute | 0 | 滚动 60 秒内实际上游尝试数，重试也计数；0 不限 |
-| streamProtection | complete | 完整缓冲；prelude 是可选前奏保护 |
+| streamProtection | prelude | 前奏保护（默认），首个业务输出即实时转发；complete 为可选完整缓冲 |
 | streamBufferMib | 16 | 单流回放正文额度 |
 | streamBufferChunks | 8192 | 单流上游响应块数；不等同 SSE 事件数 |
 | streamBufferSeconds | 0 | 缓冲时限；0 仅受其它额度和流空闲超时约束 |
 | maxBufferedMib | 128 | 所有回放流共享的正文及块元数据额度 |
 
-“填入交互预设”将总尝试上限设为 6、全局并发设为 8、排队数设为 16、排队时限设为 15 秒。保存前可以调整；预设不会自动启用流错误重试或改写其它 retry 字段。
+“填入交互预设”将总尝试上限设为 6、流式策略设为 prelude、全局并发设为 8、排队数设为 16、排队时限设为 15 秒。保存前可以调整；预设不会自动启用流错误重试或改写其它 retry 字段。
 
 仓库的合成 config.example.json 使用这一交互预设；既有配置缺省值仍按上表处理，不会自动套用。
 
@@ -86,8 +86,8 @@ Retry-After、retry-after-ms 和 Google RetryInfo 统一取有效等待提示，
 
 Responses SSE 仅在 retry.maxStreamErrorRetries > 0 或 retry.failoverOnStreamError=true 时启用保护。background 请求和压缩流不进入这条回放缓冲路径。
 
-- complete：默认保留到终态，允许在尚未提交客户端之前恢复中途断流；客户端看到输出较晚。
-- prelude：首个非生命周期帧触发提交，随后直接转发；为保守起见，未知或畸形事件也触发提交。提交后的失败由客户端处理，不透明重放。
+- prelude：默认，仅在首个非生命周期帧或畸形/未知事件前缓冲，触发提交后立即实时转发；提交后的失败由客户端处理，不透明重放。
+- complete：可选完整缓冲，保留到终态以支持中途断流恢复，但会等到整条响应结束再交付，拉高首字延迟并使客户端实时流速率失效。
 - 达到字节、块数、时间或总额度时，保留已经读取的字节并恢复透传，详情记录具体原因。额度按读取边界检查，可能暂存当前刚读入的一个块；不承诺进程 RSS 严格等于配置值。网络栈、解析器和普通透传缓冲也不属于该预算。
 
 ## 显式兼容声明

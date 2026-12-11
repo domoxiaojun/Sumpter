@@ -54,6 +54,7 @@ struct RequestPolicySheet: View {
                     Button("填入交互预设") {
                         draft.maxTotalAttempts = 6; draft.global.maxConcurrent = 8
                         draft.global.maxQueued = 16; draft.global.queueTimeoutSeconds = 15
+                        draft.streamProtection = "prelude"
                     }
                     GroupBox("连续无响应保护") {
                         VStack(alignment: .leading, spacing: 12) {
@@ -66,10 +67,10 @@ struct RequestPolicySheet: View {
                     GroupBox("Responses 流保护") {
                         VStack(alignment: .leading, spacing: 12) {
                             Picker("流式策略", selection: $draft.streamProtection) {
-                                Text("完整缓冲：支持中途断流恢复").tag("complete")
-                                Text("前奏保护：更早开始输出").tag("prelude")
+                                Text("前奏保护（默认）：首字即实时转发").tag("prelude")
+                                Text("完整缓冲：等待终态后再交付，支持中途断流恢复").tag("complete")
                             }
-                            Text("仅在原有流错误重试开启时生效。前奏模式提交业务输出后不再透明重放；达到缓冲额度时恢复透传，并在请求详情记录原因。")
+                            Text("仅在原有流错误重试开启时生效。默认前奏保护在首个业务输出时立即实时转发（提交后不再透明重放）；完整缓冲会等待整条响应结束再交付，拉高首字延迟并使客户端实时流速率失效；达到缓冲额度时恢复透传，并在请求详情记录原因。")
                                 .font(.caption).foregroundStyle(.secondary)
                             number("单流缓冲（MiB）", $draft.streamBufferMiB, 1...256)
                             number("所有流总缓冲（MiB）", $draft.maxBufferedMiB, 1...4096)

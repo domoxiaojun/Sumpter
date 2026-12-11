@@ -13,6 +13,19 @@ fn config(protocol: EndpointProtocolMode) -> AppConfig {
     config.normalized()
 }
 
+fn two_endpoint_responses_config() -> AppConfig {
+    let mut config = two_endpoint_config();
+    for endpoint in &mut config.endpoints {
+        endpoint.protocol = EndpointProtocolMode::OpenAIResponses;
+        endpoint.mappings[0].client_pattern = "synthetic".into();
+        endpoint.mappings[0].upstream_model = "synthetic".into();
+    }
+    config.retry.max_deferred_rounds = 1;
+    config.retry.max_stream_error_retries = 2;
+    config.retry.max_500_retries = 2;
+    config.normalized()
+}
+
 #[tokio::test]
 async fn provider_side_tools_do_not_replay_http_or_truncated_stream_failures() {
     for kind in [
@@ -106,4 +119,159 @@ async fn a_truncated_gemini_turn_preserves_the_last_successful_signature() {
         sent["contents"][1]["parts"][0]["thoughtSignature"],
         "valid-signature"
     );
+}
+
+#[tokio::test]
+async fn provider_side_tools_only_retry_pre_execution_rejections() {
+    let completed = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+    let mut payloads = vec![json!({
+        "model": "synthetic",
+        "stream": true,
+        "background": true,
+        "input": "perform operation"
+    })];
+    for kind in [
+        "mcp",
+        "shell",
+        "computer_use_preview",
+        "future_provider_tool",
+    ] {
+        payloads.push(json!({
+            "model": "synthetic",
+            "stream": true,
+            "input": "perform operation",
+            "tools": [{"type": kind, "server_url": "https://synthetic.invalid"}]
+        }));
+    }
+
+    for payload in payloads {
+        let body = Bytes::from(serde_json::to_vec(&payload).unwrap());
+
+        for first in [
+            Outcome::Status {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                chunks: vec![br#"{"error":{"code":"invalid_api_key"}}"#.to_vec()],
+            },
+            Outcome::Status {
+                status: 429,
+                headers: vec![],
+                chunks: vec![],
+            },
+        ] {
+            let fake = FakeTransport::new();
+            fake.push("a.example.com", first);
+            fake.push("b.example.com", sse_ok(&[completed]));
+            let engine = engine_with(two_endpoint_responses_config(), fake.clone());
+            let (status, _) =
+                call(&engine, loopback(), "/v1/responses", vec![], body.clone()).await;
+            assert_eq!(status, 200, "{payload}");
+            let sent = fake.requests();
+            assert_eq!(sent.len(), 2, "{payload}");
+            assert_eq!(sent[1].host, "b.example.com", "{payload}");
+        }
+
+        let fake = FakeTransport::new();
+        fake.push(
+            "a.example.com",
+            Outcome::Status {
+                status: 429,
+                headers: vec![],
+                chunks: vec![],
+            },
+        );
+        fake.push(
+            "b.example.com",
+            Outcome::Status {
+                status: 503,
+                headers: vec![],
+                chunks: vec![],
+            },
+        );
+        let mut cfg = two_endpoint_responses_config();
+        cfg.retry.max_deferred_rounds = 2;
+        let engine = engine_with(cfg, fake.clone());
+        let (status, _) = call(&engine, loopback(), "/v1/responses", vec![], body.clone()).await;
+        assert_eq!(status, 503, "{payload}");
+        assert_eq!(fake.requests().len(), 2, "{payload}");
+
+        for transport_failure in [Outcome::Error("peer reset".into()), Outcome::Timeout] {
+            let fake = FakeTransport::new();
+            fake.push("a.example.com", transport_failure);
+            fake.push("b.example.com", sse_ok(&[completed]));
+            let engine = engine_with(two_endpoint_responses_config(), fake.clone());
+            let (status, _) =
+                call(&engine, loopback(), "/v1/responses", vec![], body.clone()).await;
+            assert_eq!(status, 502, "{payload}");
+            assert_eq!(fake.requests().len(), 1, "{payload}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn null_fields_and_client_tools_recover_on_retry_and_stream_in_prelude_mode() {
+    let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n";
+    let completed = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+    let payloads = [
+        json!({
+            "model": "synthetic",
+            "stream": true,
+            "input": "hi",
+            "background": null,
+            "tools": null
+        }),
+        json!({
+            "model": "synthetic",
+            "stream": true,
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "exec_command"},
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "local_shell"},
+                {"type": "tool_search"},
+                {"type": "namespace", "name": "local", "tools": [{"type": "function", "name": "read"}]}
+            ]
+        }),
+    ];
+
+    for payload in payloads {
+        let fake = FakeTransport::new();
+        fake.push(
+            "a.example.com",
+            Outcome::Status {
+                status: 503,
+                headers: vec![],
+                chunks: vec![],
+            },
+        );
+        fake.push("b.example.com", sse_ok(&[delta, completed]));
+        let engine = engine_with(two_endpoint_responses_config(), fake.clone());
+        let (status, body) = call(
+            &engine,
+            loopback(),
+            "/v1/responses",
+            vec![],
+            Bytes::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(status, 200, "{payload}");
+        assert!(String::from_utf8_lossy(&body).contains("ok"));
+        assert_eq!(fake.requests().len(), 2, "{payload}");
+        let snapshot = engine.runtime_snapshot();
+        let client = snapshot
+            .recent_events
+            .iter()
+            .find(|e| e.kind == "client")
+            .unwrap();
+        assert!(
+            client
+                .request_trace
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .any(|step| step.action == "buffer" && step.detail == "first_output"),
+            "{payload}"
+        );
+    }
 }

@@ -773,6 +773,11 @@ pub(super) fn retry_backoff_with_jitter(
 fn retry_fits_budget(started: tokio::time::Instant, limit: f64, delay: Duration) -> bool {
     limit <= 0.0 || started.elapsed().as_secs_f64() + delay.as_secs_f64() < limit
 }
+
+fn is_pre_execution_rejection(failure: Option<&FailureInfo>) -> bool {
+    failure
+        .is_some_and(|failure| matches!(failure.upstream_status_code, Some(401 | 402 | 403 | 429)))
+}
 impl Engine {
     pub(super) fn note_provider_model_success(&self, endpoint: &PlannedEndpoint) {
         let key = provider_model_key(endpoint);
@@ -1810,7 +1815,10 @@ impl Engine {
             .and_then(|client| client.passthrough.as_ref())
             .map_or_else(
                 || super::stream_retry::value_allows_retry(&request.raw),
-                |body| super::stream_retry::request_allows_retry(body),
+                |body| {
+                    (body.is_empty() && matches!(method, "GET" | "HEAD" | "OPTIONS"))
+                        || super::stream_retry::request_allows_retry(body)
+                },
             )
             && !client_out.as_ref().is_some_and(|client| {
                 matches!(
@@ -2740,7 +2748,9 @@ impl Engine {
                 }
                 // 标准 Realtime 的任何失败都不可重放，包括独立 HTTP 500 重试与
                 // 后备入口；只有已识别的 Codex Live bootstrap 允许有界重试。
-                if !request_replay_safe
+                let can_retry_failure = request_replay_safe
+                    || is_pre_execution_rejection(round_state.last_failure.as_ref());
+                if !can_retry_failure
                     || (realtime_request && !live_bootstrap_request)
                     || (config.request_policy.max_total_attempts > 0
                         && total_attempts >= config.request_policy.max_total_attempts)
@@ -2817,7 +2827,8 @@ impl Engine {
             // been exhausted.  Allowing the ordinary `maxDeferredRounds: 0`
             // default here would turn a dead voice Provider into an endless
             // sequence of retries, leaving the client waiting forever.
-            let retry_allowed = request_replay_safe
+            let retry_allowed = (request_replay_safe
+                || is_pre_execution_rejection(round_state.last_failure.as_ref()))
                 && !realtime_request
                 && (config.request_policy.max_total_attempts == 0
                     || total_attempts < config.request_policy.max_total_attempts)

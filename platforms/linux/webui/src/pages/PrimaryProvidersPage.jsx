@@ -1266,7 +1266,7 @@ export function PrimaryProvidersPage() {
                 onChange={(e) => { maxStreamErrorRetries = Number(e.target.value); }}
               />
               <span className="block text-[11px] text-muted-foreground">
-                Responses 流会先在代理内缓存到终态；遇到上游断流、限流或服务器错误时，客户端不会先收到半截流，代理按此次数重跑。已输出到终态或超过 16 MiB 缓存上限后不重放；0 表示关闭。
+                仅在 Responses 流出现首个业务输出前缓冲并按此次数重试暂时性错误（默认前奏保护）；可在「全客户端请求策略」中切换为完整缓冲以支持中途断流恢复。达到缓冲额度后恢复透传；0 表示关闭。
               </span>
             </div>
             <div className="space-y-1.5">

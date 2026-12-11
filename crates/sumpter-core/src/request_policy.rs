@@ -7,8 +7,8 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamProtection {
-    #[default]
     Complete,
+    #[default]
     Prelude,
 }
 
@@ -262,7 +262,7 @@ impl Default for RequestPolicy {
             response_wait_timeout_seconds: 0,
             max_consecutive_no_response: 3,
             no_response_cooldown_seconds: 300,
-            stream_protection: StreamProtection::Complete,
+            stream_protection: StreamProtection::Prelude,
             stream_buffer_mib: 16,
             stream_buffer_chunks: 8192,
             stream_buffer_seconds: 0,
@@ -462,6 +462,7 @@ mod tests {
     #[test]
     fn old_configs_use_safe_defaults_and_new_fields_round_trip() {
         let policy: RequestPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(policy.stream_protection, StreamProtection::Prelude);
         assert_eq!(policy.ingress.max_body_mib, 256);
         assert_eq!(policy.ingress.max_decoded_body_mib, 256);
         assert_eq!(policy.ingress.max_buffered_mib, 1024);
@@ -471,6 +472,14 @@ mod tests {
             serde_json::from_str::<RequestPolicy>(&serde_json::to_string(&policy).unwrap())
                 .unwrap(),
             policy
+        );
+        let complete: RequestPolicy =
+            serde_json::from_str(r#"{"streamProtection":"complete"}"#).unwrap();
+        assert_eq!(complete.stream_protection, StreamProtection::Complete);
+        assert_eq!(
+            serde_json::from_str::<RequestPolicy>(&serde_json::to_string(&complete).unwrap())
+                .unwrap(),
+            complete
         );
         assert!(policy.validate_security_limits().is_ok());
         for json in [

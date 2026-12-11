@@ -35,7 +35,7 @@
     "responseWaitTimeoutSeconds": 0,
     "maxConsecutiveNoResponse": 3,
     "noResponseCooldownSeconds": 300,
-    "streamProtection": "complete",
+    "streamProtection": "prelude",
     "streamBufferMib": 16,
     "streamBufferChunks": 8192,
     "streamBufferSeconds": 0,

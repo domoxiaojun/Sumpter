@@ -126,6 +126,7 @@ export function RequestPolicyEditor() {
               size="xs"
               onClick={() => change((next) => {
                 next.maxTotalAttempts = 6;
+                next.streamProtection = 'prelude';
                 next.global = { ...next.global, maxConcurrent: 8, maxQueued: 16, queueTimeoutSeconds: 15 };
               })}
             >
@@ -159,7 +160,7 @@ export function RequestPolicyEditor() {
           <div className="space-y-0.5">
             <h3 className="text-sm font-semibold text-foreground">Responses 流保护</h3>
             <p className="text-[11px] leading-relaxed text-muted-foreground">
-              仅在流错误重试开启时生效；前奏模式提交输出后不再透明重放，达到额度恢复透传。
+              仅在流错误重试开启时生效。默认前奏保护在首个业务输出时立即实时转发（提交后不再透明重放）；完整缓冲会等待整条响应结束再交付，拉高首字延迟并使客户端实时流速率失效；达到缓冲额度时恢复透传。
             </p>
           </div>
           <label className="flex flex-col gap-1.5 text-xs">
@@ -168,8 +169,8 @@ export function RequestPolicyEditor() {
               value={draft.streamProtection}
               onChange={(e) => change((next) => { next.streamProtection = e.target.value; })}
             >
-              <option value="complete">完整缓冲：支持中途断流恢复</option>
-              <option value="prelude">前奏保护：更早开始输出</option>
+              <option value="prelude">前奏保护（默认）：首字即实时转发</option>
+              <option value="complete">完整缓冲：等待终态后再交付，支持中途断流恢复</option>
             </NativeSelect>
           </label>
           <div className="grid gap-3 sm:grid-cols-2">

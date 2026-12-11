@@ -1,7 +1,7 @@
 export const DEFAULT_INGRESS = { maxBodyMib: 256, maxDecodedBodyMib: 256, maxBufferedMib: 1024, maxPreprocessing: 4, maxDecompressions: 2, bodyIdleTimeoutSeconds: 30, bodyReadTimeoutSeconds: 300 };
 export const DEFAULT_WEBSOCKET = { maxFrameMib: 256, maxMessageMib: 256, maxConnections: 4, firstMessageTimeoutSeconds: 30 };
 export const DEFAULT_LIMITS = { maxConcurrent: 0, maxQueued: 128, queueTimeoutSeconds: 30, requestsPerMinute: 0 };
-export const DEFAULT_REQUEST_POLICY = { ingress: DEFAULT_INGRESS, websocket: DEFAULT_WEBSOCKET, maxTotalAttempts: 0, responseWaitTimeoutSeconds: 0, maxConsecutiveNoResponse: 3, noResponseCooldownSeconds: 300, streamProtection: 'complete', streamBufferMib: 16, streamBufferChunks: 8192, streamBufferSeconds: 0, maxBufferedMib: 128, global: DEFAULT_LIMITS, endpoints: {} };
+export const DEFAULT_REQUEST_POLICY = { ingress: DEFAULT_INGRESS, websocket: DEFAULT_WEBSOCKET, maxTotalAttempts: 0, responseWaitTimeoutSeconds: 0, maxConsecutiveNoResponse: 3, noResponseCooldownSeconds: 300, streamProtection: 'prelude', streamBufferMib: 16, streamBufferChunks: 8192, streamBufferSeconds: 0, maxBufferedMib: 128, global: DEFAULT_LIMITS, endpoints: {} };
 
 export function requestPolicy(value = {}) {
   const result = structuredClone({ ...DEFAULT_REQUEST_POLICY, ...value, ingress: { ...DEFAULT_INGRESS, ...value.ingress }, websocket: { ...DEFAULT_WEBSOCKET, ...value.websocket }, global: { ...DEFAULT_LIMITS, ...value.global } });

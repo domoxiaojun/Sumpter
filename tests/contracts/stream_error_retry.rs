@@ -468,13 +468,20 @@ async fn stream_errors_never_replay_output_or_non_transient_errors() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_failure_after_partial_output_is_hidden_until_retry_completes() {
     let fake = FakeTransport::new();
-    let partial_then_failed = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"output\":[],\"error\":{\"code\":\"server_error\"}}}\n\n".to_string();
-    fake.push("a.example.com", sse_ok(&[&partial_then_failed]));
+    fake.push(
+        "a.example.com",
+        sse_ok(&[
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"output\":[],\"error\":{\"code\":\"server_error\"}}}\n\n",
+        ]),
+    );
     fake.push("a.example.com", sse_ok(&[COMPLETED]));
-    let engine = engine_with(config(1, false), fake.clone());
+    let mut cfg = config(1, false);
+    cfg.request_policy.stream_protection = sumpter_core::request_policy::StreamProtection::Complete;
+    let engine = engine_with(cfg, fake.clone());
     let (status, bytes) = invoke(&engine).await;
     assert_eq!(status, 200);
     assert_eq!(bytes, COMPLETED.as_bytes());

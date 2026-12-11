@@ -33,7 +33,8 @@ test('入站与 WebSocket 额度采用安全默认值、深合并并拒绝非法
 test('策略默认值启用连续无响应保护，合并局部设置并保留协议声明', () => {
   const source = { endpoints: { a: { limits: { maxConcurrent: 2 }, protocolModels: { 'openai-responses': { m: { strictTools: false } } } } } };
   const draft = requestPolicy(source);
-  assert.equal(draft.streamProtection, 'complete');
+  assert.equal(draft.streamProtection, 'prelude');
+  assert.equal(validateRequestPolicy(requestPolicy({ streamProtection: 'complete' })).streamProtection, 'complete');
   assert.equal(draft.maxTotalAttempts, 0);
   assert.equal(draft.responseWaitTimeoutSeconds, 0);
   assert.equal(draft.maxConsecutiveNoResponse, 3);

@@ -177,7 +177,7 @@ pi --provider sumpter --model your-enabled-model
 
 - `responseTimeoutSeconds` 限制每次上游尝试等待响应头的时间；映射级 `failoverTimeoutSeconds` 可进一步缩短某模型的等待时间，两者取较小值。
 - `streamIdleTimeoutSeconds` 限制 HTTP 流连续无数据的时间，以及 WebSocket 首条业务消息后的双向帧空闲时间（含 Ping/Pong 活动）。null 不限制，等待首条业务消息不计入；它不是请求总时长。
-- `maxStreamErrorRetries` 控制 HTTP 200 Responses 流到达终态前的暂时性错误重试（限流、服务器错误、断流等）；启用后代理先缓存到终态，客户端不会收到半截响应；`failoverOnStreamError` 控制耗尽后切换入口。默认 0 次且关闭切换；单次缓存上限 16 MiB，超出后恢复实时转发。
+- `maxStreamErrorRetries` 控制 HTTP 200 Responses 流输出前的暂时性错误重试（限流、服务器错误、断流等）；默认前奏保护在首个业务输出前缓冲，避免客户端先收到空流或前奏失败，并在开始输出后实时转发（可在请求策略中切换为完整缓冲到终态）；`failoverOnStreamError` 控制耗尽后切换入口。默认 0 次且关闭切换；单次缓存上限 16 MiB，超出后恢复实时转发。
 - `max500Retries` 控制当前入口收到 500 后的额外重试；`failoverOn500` 决定耗尽后是否切换入口。
 - `sessionStickyRetries` 控制当前粘性调度组遇到非 500 可重试故障后的额外尝试。
 - `maxDeferredRounds` 与 `maxRetryDurationSeconds` 都为 `0` 时，可重试故障没有轮数和总时长上限；客户端断开会取消等待。希望请求尽快结束时，应设置有限上限。
@@ -186,7 +186,7 @@ pi --provider sumpter --model your-enabled-model
 
 上游 `Retry-After` 的单次上限为 300 秒，显式设置的 `maxRetryDurationSeconds` 优先：若剩余预算容纳不下等待，就返回最终响应。HTTP 头和本地产生的错误提示也使用此上限；原生 SSE/WebSocket 业务帧保持原样。指数退避基数最多 30 秒，再加不超过 20% 且最多 1 秒的正向抖动。429/503 即使带额度字段也继续按重试预算处理；其它明确硬额度和凭据错误仍停止同入口重试。
 
-“Claude Code 路由 → 全客户端请求策略”可设置所有客户端的 HTTP/SSE 并发、排队、RPM 和总尝试上限。默认不限并发/RPM，完整缓冲保留，单流默认 16 MiB/8192 块、总缓冲 128 MiB；可选择前奏保护以提前输出，提交后不再透明重放。请求详情提供排队、重试、缓冲和失败原因时间线。入站 HTTP 默认原始/解压各 256 MiB、共享缓冲 1024 MiB；Realtime/Live WebSocket 使用独立的 256 MiB 帧/消息上限与 4 条连接配额，安全额度可在同一面板调整。
+“Claude Code 路由 → 全客户端请求策略”可设置所有客户端的 HTTP/SSE 并发、排队、RPM 和总尝试上限。默认不限并发/RPM，流保护默认采用前奏保护（`prelude`），单流默认 16 MiB/8192 块、总缓冲 128 MiB；前奏保护提交业务输出后立即实时转发，不再透明重放，需要中途断流恢复时可选完整缓冲（会拉高首字延迟并影响客户端实时流速率）。请求详情提供排队、重试、缓冲和失败原因时间线。入站 HTTP 默认原始/解压各 256 MiB、共享缓冲 1024 MiB；Realtime/Live WebSocket 使用独立的 256 MiB 帧/消息上限与 4 条连接配额，安全额度可在同一面板调整。
 
 收到上游错误后，代理按重试策略处理并尽量保留最终上游状态和错误内容。尚未发往上游的认证、路由、存储或连接问题仍可能产生本地错误。
 

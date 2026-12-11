@@ -13,6 +13,8 @@ use crate::outbound::UpstreamResponse;
 use std::sync::Arc;
 use sumpter_core::request_policy::{RequestPolicy, StreamProtection};
 
+const MAX_TOOL_NESTING: usize = 4;
+
 /// Only client-executed tools and known read-only provider tools can be replayed.
 /// Unknown provider tools are conservative: buffering cannot undo their effects.
 fn replay_safe_tool_kind(kind: Option<&str>) -> bool {
@@ -21,24 +23,54 @@ fn replay_safe_tool_kind(kind: Option<&str>) -> bool {
         None | Some(
             "function"
                 | "custom"
+                | "local_shell"
                 | "file_search"
+                | "tool_search"
                 | "web_search"
                 | "web_search_preview"
+                | "web_search_preview_2025_03_11"
                 | "web_search_20250305"
                 | "web_search_20260209"
         )
     )
 }
 
+fn value_tool_allows_retry(tool: &serde_json::Value, depth: usize) -> bool {
+    let Some(object) = tool.as_object() else {
+        return false;
+    };
+    let kind = match object.get("type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(kind)) => Some(kind.as_str()),
+        Some(_) => return false,
+    };
+    if kind == Some("namespace") {
+        return depth < MAX_TOOL_NESTING
+            && object
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|nested| {
+                    nested
+                        .iter()
+                        .all(|child| value_tool_allows_retry(child, depth + 1))
+                });
+    }
+    replay_safe_tool_kind(kind)
+}
+
 pub(super) fn value_allows_retry(body: &serde_json::Map<String, serde_json::Value>) -> bool {
-    body.get("background").and_then(serde_json::Value::as_bool) != Some(true)
-        && body.get("tools").is_none_or(|tools| {
-            tools.as_array().is_some_and(|tools| {
-                tools.iter().all(|tool| {
-                    replay_safe_tool_kind(tool.get("type").and_then(serde_json::Value::as_str))
-                })
-            })
-        })
+    let background_ok = matches!(
+        body.get("background"),
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false))
+    );
+    let tools_ok = match body.get("tools") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(tools)) => {
+            tools.iter().all(|tool| value_tool_allows_retry(tool, 0))
+        }
+        Some(_) => false,
+    };
+    background_ok && tools_ok
 }
 
 /// Background work and provider-side mutations must not enter transparent replay.
@@ -48,21 +80,34 @@ pub(super) fn request_allows_retry(body: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
-        background: bool,
+        background: Option<bool>,
         #[serde(default)]
-        tools: Vec<Tool>,
+        tools: Option<Vec<Tool>>,
     }
     #[derive(serde::Deserialize)]
     struct Tool {
         #[serde(rename = "type")]
         kind: Option<String>,
+        #[serde(default)]
+        tools: Option<Vec<Tool>>,
+    }
+    fn replay_safe_tool(tool: &Tool, depth: usize) -> bool {
+        if tool.kind.as_deref() == Some("namespace") {
+            return depth < MAX_TOOL_NESTING
+                && tool.tools.as_deref().is_some_and(|nested| {
+                    nested
+                        .iter()
+                        .all(|child| replay_safe_tool(child, depth + 1))
+                });
+        }
+        replay_safe_tool_kind(tool.kind.as_deref())
     }
     serde_json::from_slice::<Metadata>(body).is_ok_and(|metadata| {
-        !metadata.background
+        metadata.background != Some(true)
             && metadata
                 .tools
-                .iter()
-                .all(|tool| replay_safe_tool_kind(tool.kind.as_deref()))
+                .as_deref()
+                .is_none_or(|tools| tools.iter().all(|tool| replay_safe_tool(tool, 0)))
     })
 }
 
@@ -231,6 +276,7 @@ mod tests {
             let budget = Arc::new(BufferBudget::default());
             let mut occupied = budget.lease();
             let policy = RequestPolicy {
+                stream_protection: StreamProtection::Complete,
                 max_buffered_mib: 4,
                 stream_buffer_mib: 1,
                 stream_buffer_chunks: 16,
@@ -317,5 +363,179 @@ mod tests {
         assert!(!budget.lease().reserve(1024, 1024));
         drop(completed);
         assert!(budget.lease().reserve(1024, 1024));
+    }
+
+    #[test]
+    fn request_allows_retry_and_value_allows_retry_handle_null_fields_and_safe_tools() {
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"background": null, "tools": null}), true),
+            (
+                serde_json::json!({"background": false, "tools": [{"type": null}, {}]}),
+                true,
+            ),
+            (serde_json::json!({"background": true}), false),
+            (serde_json::json!({"background": "yes"}), false),
+            (serde_json::json!({"tools": "invalid"}), false),
+            (serde_json::json!({"tools": [123]}), false),
+            (serde_json::json!({"tools": [{"type": 123}]}), false),
+            (
+                serde_json::json!({
+                    "tools": [
+                        {"type": "function"},
+                        {"type": "custom"},
+                        {"type": "local_shell"},
+                        {"type": "file_search"},
+                        {"type": "tool_search"},
+                        {"type": "web_search"},
+                        {"type": "web_search_preview"},
+                        {"type": "web_search_preview_2025_03_11"},
+                        {"type": "web_search_20250305"},
+                        {"type": "web_search_20260209"}
+                    ]
+                }),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "tools": [
+                        {"type": "namespace", "tools": [{"type": "function"}, {"type": "tool_search"}]}
+                    ]
+                }),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "tools": [{"type": "namespace"}]
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "tools": [{"type": "namespace", "tools": null}]
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({
+                    "tools": [{
+                        "type": "namespace",
+                        "tools": [{
+                            "type": "namespace",
+                            "tools": [{
+                                "type": "namespace",
+                                "tools": [{
+                                    "type": "namespace",
+                                    "tools": [{"type": "function"}]
+                                }]
+                            }]
+                        }]
+                    }]
+                }),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "tools": [{
+                        "type": "namespace",
+                        "tools": [{
+                            "type": "namespace",
+                            "tools": [{
+                                "type": "namespace",
+                                "tools": [{
+                                    "type": "namespace",
+                                    "tools": [{
+                                        "type": "namespace",
+                                        "tools": [{"type": "function"}]
+                                    }]
+                                }]
+                            }]
+                        }]
+                    }]
+                }),
+                false,
+            ),
+            (serde_json::json!({"tools": [{"type": "mcp"}]}), false),
+            (serde_json::json!({"tools": [{"type": "shell"}]}), false),
+            (
+                serde_json::json!({"tools": [{"type": "computer_use_preview"}]}),
+                false,
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "code_interpreter"}]}),
+                false,
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "future_provider_tool"}]}),
+                false,
+            ),
+        ];
+
+        for (payload, expected) in cases {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            let object = payload.as_object().unwrap();
+            assert_eq!(request_allows_retry(&bytes), expected, "{payload}");
+            assert_eq!(value_allows_retry(object), expected, "{payload}");
+        }
+        assert!(!request_allows_retry(b"not-json"));
+    }
+
+    #[tokio::test]
+    async fn prelude_mode_releases_on_first_business_delta_without_waiting_for_terminal() {
+        let budget = Arc::new(BufferBudget::default());
+        let (sender, receiver) =
+            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, TransportError>>();
+        let upstream = UpstreamResponse {
+            status: 200,
+            headers: vec![],
+            stream: stream::unfold(receiver, |mut receiver| async move {
+                receiver.recv().await.map(|v| (v, receiver))
+            })
+            .boxed(),
+        };
+        sender
+            .send(Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.created\",\"response\":{\"output\":[]}}\n\n",
+            )))
+            .unwrap();
+        sender
+            .send(Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            )))
+            .unwrap();
+
+        let mut probed = tokio::time::timeout(
+            Duration::from_secs(1),
+            buffer_response_until_terminal(upstream, None, &RequestPolicy::default(), &budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probed.release_reason, "first_output");
+        assert!(!probed.buffered_until_terminal);
+        assert!(probed.retry_error.is_none() && probed.prelude_error.is_none());
+
+        let first = probed.response.stream.next().await.unwrap().unwrap();
+        let second = probed.response.stream.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("response.created"));
+        assert!(String::from_utf8_lossy(&second).contains("response.output_text.delta"));
+
+        let tail = Bytes::from_static(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        );
+        sender.send(Ok(tail.clone())).unwrap();
+        drop(sender);
+        let third = tokio::time::timeout(Duration::from_secs(1), probed.response.stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(third, tail);
+        assert!(probed.response.stream.next().await.is_none());
     }
 }
