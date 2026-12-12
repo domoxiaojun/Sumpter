@@ -1892,7 +1892,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sumpter-admin"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "axum",
  "bytes",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "sumpter-core"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "md-5",
  "rand 0.9.5",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "sumpter-engine"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "sumpter-linux-adapter"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "sumpter-macos-adapter"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "async-trait",
  "axum",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "sumpter-runtime"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "async-trait",
  "futures-executor",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "sumpterd-linux"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "sumpter-core",
  "sumpter-linux-adapter",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "sumpterd-macos"
-version = "0.4.99"
+version = "0.4.100"
 dependencies = [
  "serde_json",
  "sumpter-core",
