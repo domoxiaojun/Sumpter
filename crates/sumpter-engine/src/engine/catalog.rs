@@ -18,6 +18,10 @@ mod catalog_metadata;
 pub(crate) mod codex_client_catalog;
 
 pub(super) fn supports_extended_reasoning_levels(client_version: &str) -> bool {
+    client_version_at_least(client_version, (0, 144, 0))
+}
+
+pub(super) fn client_version_at_least(client_version: &str, minimum: (u64, u64, u64)) -> bool {
     let trimmed = client_version.trim().trim_start_matches('v');
     if trimmed.is_empty() {
         return true;
@@ -36,7 +40,7 @@ pub(super) fn supports_extended_reasoning_levels(client_version: &str) -> bool {
         .get(2)
         .and_then(|part| part.parse::<u64>().ok())
         .unwrap_or(0);
-    (major, minor, patch) >= (0, 144, 0)
+    (major, minor, patch) >= minimum
 }
 
 pub(super) fn is_gemini_models_tree(path: &str) -> bool {

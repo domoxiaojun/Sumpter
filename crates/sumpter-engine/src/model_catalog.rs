@@ -75,6 +75,9 @@ pub struct ProviderCatalogSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouteCapabilities {
     pub parameters: ModelParameters,
+    /// Only CPA's filtered Codex catalog supplied the effort list.
+    #[serde(default)]
+    pub cpa_filtered_efforts: bool,
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub supports_search_tool: Option<bool>,
@@ -133,6 +136,14 @@ impl RouteCapabilities {
     }
 
     fn supplement(&mut self, other: &Self) {
+        self.cpa_filtered_efforts = match (
+            &self.parameters.reasoning_levels,
+            &other.parameters.reasoning_levels,
+        ) {
+            (None, _) => other.cpa_filtered_efforts,
+            (_, None) => self.cpa_filtered_efforts,
+            _ => self.cpa_filtered_efforts && other.cpa_filtered_efforts,
+        };
         self.merge_parameters(other);
         fn claim(left: Option<bool>, right: Option<bool>) -> Option<bool> {
             match (left, right) {
@@ -205,6 +216,9 @@ pub(crate) fn extract_route_capabilities(value: &Value) -> BTreeMap<String, Rout
             if !nested && let Some(metadata) = parse_provider_model("endpoint", value) {
                 let caps = RouteCapabilities {
                     parameters: metadata.parameters(),
+                    cpa_filtered_efforts: value["cpa_capabilities"].is_object()
+                        && value["supports_reasoning_effort_updates"] == true
+                        && value["slug"].is_string(),
                     display_name: metadata.display_name.filter(|s| s.len() <= 256),
                     description: metadata.description.filter(|s| s.len() <= 2048),
                     supports_search_tool: metadata.supports_search_tool,

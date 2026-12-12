@@ -16,6 +16,7 @@ pub enum ReasoningEffort {
     Xhigh,
     Max,
     Ultra,
+    Persistent,
 }
 
 impl ReasoningEffort {
@@ -30,6 +31,7 @@ impl ReasoningEffort {
             "xhigh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
             "ultra" => Some(Self::Ultra),
+            "persistent" => Some(Self::Persistent),
             _ => None,
         }
     }
@@ -45,6 +47,7 @@ impl ReasoningEffort {
             Self::Xhigh => "xhigh",
             Self::Max => "max",
             Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
         }
     }
 }
@@ -169,6 +172,11 @@ mod tests {
         assert_eq!(clean("model(custom)"), "model(custom)");
         assert_eq!(reasoning_effort("model(custom)"), None);
         assert_eq!(clean("model(ultra)"), "model");
+        assert_eq!(clean("model(persistent)[1m]"), "model");
+        assert_eq!(
+            reasoning_effort("model(PERSISTENT)"),
+            Some(ReasoningEffort::Persistent)
+        );
         // `[..]` 只剥最尾部一段。
         assert_eq!(clean("a[x]b"), "a[x]b");
         assert_eq!(clean("model[beta][1m]"), "model[beta]");

@@ -198,7 +198,7 @@ public enum ThinkingMode: String, Codable, Sendable, CaseIterable {
 }
 
 /// CPA / CLIProxyAPI 兼容的 reasoning effort 档位(模型名后缀 `model(high)`)。
-/// 与 CPA `ParseLevelSuffix` / 特殊值一致;对齐 Rust `ReasoningEffort`(含 `ultra`)。
+/// 对齐 Rust `ReasoningEffort`，包含 Codex 扩展档位。
 public enum ReasoningEffort: String, Codable, Sendable, CaseIterable {
     case none
     case auto
@@ -209,6 +209,7 @@ public enum ReasoningEffort: String, Codable, Sendable, CaseIterable {
     case xhigh
     case max
     case ultra
+    case persistent
 
     public var displayName: String {
         switch self {
@@ -221,6 +222,7 @@ public enum ReasoningEffort: String, Codable, Sendable, CaseIterable {
         case .xhigh: return "很高"
         case .max: return "最高"
         case .ultra: return "极致"
+        case .persistent: return "持续工作（Persistent）"
         }
     }
 }

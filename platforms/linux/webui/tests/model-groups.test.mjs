@@ -160,6 +160,7 @@ test('compact group defaults and decorated model names match the engine', () => 
   assert.equal(groups[0].name, 'main');
   assert.equal(groups[0].bindings[0].models, null);
   assert.equal(groupRoutePreview(c, groups, ' gpt-x ( ultra )[1m] ')[0].endpointID, 'a');
+  assert.equal(groupRoutePreview(c, groups, ' gpt-x ( persistent )[1m] ')[0].endpointID, 'a');
 });
 
 test('model group scheduling strategy defaults and roundtrips', () => {

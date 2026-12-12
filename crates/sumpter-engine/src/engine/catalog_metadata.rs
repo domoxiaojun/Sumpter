@@ -148,7 +148,38 @@ impl<'a> Resolver<'a> {
             .claims(endpoint)
             .and_then(|claims| claims.get(upstream))
         {
+            // Older CPA catalogs whitelist efforts only through Ultra. Restore
+            // exactly the missing final Codex level, never an arbitrary union.
+            let restore_persistent = route.cpa_filtered_efforts
+                && matches!(
+                    endpoint.protocol,
+                    sumpter_core::config::EndpointProtocolMode::Auto
+                        | sumpter_core::config::EndpointProtocolMode::OpenAIResponses
+                )
+                && official.is_some_and(|t| {
+                    t["slug"]
+                        .as_str()
+                        .is_some_and(|slug| slug.eq_ignore_ascii_case(upstream))
+                })
+                && result
+                    .metadata
+                    .reasoning_levels
+                    .as_deref()
+                    .and_then(|levels| levels.split_last())
+                    .is_some_and(|(last, rest)| {
+                        last == "persistent"
+                            && rest.last().is_some_and(|s| s == "ultra")
+                            && route.parameters.reasoning_levels.as_deref() == Some(rest)
+                    });
             result.overlay(&route.parameters, "上游");
+            if restore_persistent {
+                result
+                    .metadata
+                    .reasoning_levels
+                    .get_or_insert_default()
+                    .push("persistent".into());
+                result.sources.insert("reasoningLevels", "上游 + Codex");
+            }
             let m = &mut result.metadata;
             m.source = MetadataSource::EndpointCatalog;
             if let Some(name) = &route.display_name {

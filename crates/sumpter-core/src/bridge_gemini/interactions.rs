@@ -114,7 +114,7 @@ pub fn make_interaction(
     if let Some(effort) = effort {
         use ReasoningEffort::*;
         let level = match effort {
-            None => return Option::None,
+            None | Persistent => return Option::None,
             Auto => "",
             Minimal => "minimal",
             Low => "low",

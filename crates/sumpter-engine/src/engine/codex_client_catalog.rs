@@ -502,6 +502,7 @@ fn reasoning_description(level: &str) -> &'static str {
         "high" => "Greater reasoning depth for complex problems",
         "xhigh" => "Extra high reasoning depth for complex problems",
         "max" => "Maximum available reasoning depth for complex problems",
+        "persistent" => "Keep working on long-running tasks",
         _ => "Reasoning effort supported by this model",
     }
 }
@@ -529,7 +530,8 @@ fn json_priority(entry: &Value) -> i64 {
 }
 
 fn sanitize_reasoning_levels(entry: &mut Value, client_version: &str) {
-    if supports_extended_reasoning_levels(client_version) {
+    let extended = supports_extended_reasoning_levels(client_version);
+    if super::client_version_at_least(client_version, (0, 177, 0)) {
         return;
     }
     let Some(levels) = entry
@@ -542,7 +544,9 @@ fn sanitize_reasoning_levels(entry: &mut Value, client_version: &str) {
         level
             .get("effort")
             .and_then(Value::as_str)
-            .is_some_and(|effort| LEGACY_REASONING_LEVELS.contains(&effort))
+            .is_some_and(|effort| {
+                effort != "persistent" && (extended || LEGACY_REASONING_LEVELS.contains(&effort))
+            })
     });
     let allowed: Vec<String> = levels
         .iter()
@@ -589,6 +593,70 @@ mod tests {
             metadata: aggregate_metadata(id, routes),
         };
         build_codex_models_with_templates(&[model], "0.156.1", templates).remove(0)
+    }
+
+    #[test]
+    fn persistent_restores_only_the_missing_cpa_tail_and_respects_route_limits() {
+        use super::super::catalog_metadata::Resolver;
+        use crate::model_catalog::{
+            EndpointCapabilities, endpoint_fingerprint, extract_route_capabilities,
+        };
+        use sumpter_core::config::Endpoint;
+        let id = "gpt-6.3-astra";
+        let mut ep: Endpoint = serde_json::from_value(json!({
+            "id":"ep","baseURL":"https://test.invalid","protocol":"auto","enabled":true,
+            "mappings":[{"clientPattern":"alias","upstreamModel":id}]
+        }))
+        .unwrap();
+        let mut entry = json!({
+            "slug":id, "context_window":272000, "max_context_window":872000,
+            "default_reasoning_level":"medium", "supports_reasoning_effort_updates":true,
+            "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},
+                {"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"},{"effort":"persistent"}]
+        });
+        let templates = parse_templates(&json!({"models":[entry]})).unwrap();
+        entry["supported_reasoning_levels"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let resolve = |endpoint: &Endpoint, row: &Value| {
+            let claims = extract_route_capabilities(&json!({"models":[row]}));
+            let ledger = EndpointCapabilities::from([(
+                "ep".into(),
+                (endpoint_fingerprint(endpoint), claims),
+            )]);
+            Resolver::new(&templates, &ledger)
+                .resolve(endpoint, &endpoint.mappings[0], id)
+                .metadata
+        };
+        let ordinary = resolve(&ep, &entry);
+        entry["cpa_capabilities"] = json!({"web_search":true});
+        let cpa = resolve(&ep, &entry);
+        let show = |routes, version| {
+            let model = LocalModelEntry {
+                compatibility: Default::default(),
+                id: "alias".into(),
+                capabilities: vec![ModelCapability::Text],
+                metadata: aggregate_metadata("alias", routes),
+            };
+            let result = build_codex_models_with_templates(&[model], version, &templates);
+            assert_eq!(result[0]["slug"], "alias");
+            result[0]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["effort"]
+                .clone()
+        };
+        assert_eq!(show(vec![cpa.clone()], "0.177.1"), "persistent");
+        assert_eq!(show(vec![cpa.clone()], "0.176.0"), "ultra");
+        assert_eq!(show(vec![cpa.clone(), ordinary], "0.177.1"), "ultra");
+        ep.mappings[0].metadata_overrides =
+            Some(serde_json::from_value(json!({"reasoningLevels":["low","high"]})).unwrap());
+        assert_eq!(show(vec![resolve(&ep, &entry)], "0.177.1"), "high");
+        ep.mappings[0].metadata_overrides = None;
+        entry["reasoning"] = json!(false);
+        assert_eq!(show(vec![resolve(&ep, &entry)], "0.177.1"), "none");
     }
 
     #[test]

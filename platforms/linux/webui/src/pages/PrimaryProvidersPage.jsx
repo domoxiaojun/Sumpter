@@ -55,7 +55,7 @@ function cleanCatalogModel(model) {
   return String(model || '')
     .trim()
     .replace(/\[[^\]]*\]\s*$/, '')
-    .replace(/\s*\((?:none|auto|minimal|low|medium|high|xhigh|max)\)\s*$/i, '')
+    .replace(/\s*\(\s*(?:none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)\s*\)\s*$/i, '')
     .trim();
 }
 
@@ -264,7 +264,7 @@ function CatalogModelPicker({ models, onChange }) {
 }
 
 const MAPPING_THINKING_OPTIONS = [['adaptive', '自适应'], ['passThrough', '透传'], ['disable', '禁用']];
-const MAPPING_EFFORT_OPTIONS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const MAPPING_EFFORT_OPTIONS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const MAPPING_CONTEXT_OPTIONS = [['passThrough', '标准/透传'], ['oneMillion', '1M 上下文'], ['strip', '剥离 1M']];
 const MAPPING_EDITABLE_FIELDS = ['metadataModel', 'metadataOverrides', 'from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'];
 

@@ -315,6 +315,27 @@ async fn gateway_model_names_survive_native_and_translated_directions() {
 }
 
 #[tokio::test]
+async fn persistent_effort_survives_native_responses() {
+    let fake = FakeTransport::new();
+    fake.push(
+        "a.example.com",
+        sse_ok(&[&Wire::Responses.upstream_stream()]),
+    );
+    let mut config = single_wire_config(Wire::Responses);
+    let mapping = &mut config.endpoints[0].mappings[0];
+    mapping.client_pattern = "gpt-6.3-astra".into();
+    mapping.upstream_model = mapping.client_pattern.clone();
+    mapping.thinking = ThinkingMode::Passthrough;
+    let engine = engine_with(config, fake.clone());
+    let body = Bytes::from(json!({
+        "model":"gpt-6.3-astra", "input":"hi", "stream":true, "reasoning":{"effort":"persistent"}
+    }).to_string());
+    let (status, _) = call(&engine, loopback(), "/v1/responses", vec![], body.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(fake.requests()[0].body, body);
+}
+
+#[tokio::test]
 async fn responses_native_only_controls_are_preserved_or_rejected_before_dispatch() {
     let fields = [
         json!({"client_metadata":{"opaque":"PRIVATE_CONTROL"}}),

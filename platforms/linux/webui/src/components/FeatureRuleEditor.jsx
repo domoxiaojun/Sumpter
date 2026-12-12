@@ -19,6 +19,8 @@ const effortOptions = [
   ['high', '高（high）'],
   ['xhigh', '很高（xhigh）'],
   ['max', '最高（max）'],
+  ['ultra', '极致（ultra）'],
+  ['persistent', '持续工作（persistent）'],
 ];
 
 export function FeatureRuleEditor({ rule, catalogLoader }) {

@@ -46,6 +46,7 @@ final class SumpterCoreTests: XCTestCase {
         // 未知括号不剥离;ultra 已是合法档位(对齐 Rust ReasoningEffort)。
         XCTAssertEqual(ModelName.clean("weird-model(custom)"), "weird-model(custom)")
         XCTAssertEqual(ModelName.reasoningEffort(from: "gpt-5.6-luna(ultra)"), .ultra)
+        XCTAssertEqual(ModelName.reasoningEffort(from: "gpt-6.3-astra(persistent)[1m]"), .persistent)
         XCTAssertNil(ModelName.reasoningEffort(from: "gpt-5.6-luna"))
         // 路由匹配:后缀不影响 pattern
         XCTAssertTrue(ModelPattern("gpt-5.6-luna").matches("gpt-5.6-luna(high)"))

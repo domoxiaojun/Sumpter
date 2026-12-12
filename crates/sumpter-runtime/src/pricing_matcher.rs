@@ -332,6 +332,7 @@ fn normalize_tag_and_at_suffix(model: &str) -> String {
                             | "xhigh"
                             | "max"
                             | "ultra"
+                            | "persistent"
                             | "thinking"
                             | "nothinking"
                             | "nonthinking"
@@ -369,7 +370,16 @@ fn normalize_tag_and_at_suffix(model: &str) -> String {
 fn is_reasoning_effort_token(token: &str) -> bool {
     matches!(
         token,
-        "none" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        "none"
+            | "auto"
+            | "minimal"
+            | "low"
+            | "medium"
+            | "high"
+            | "xhigh"
+            | "max"
+            | "ultra"
+            | "persistent"
     )
 }
 
@@ -970,6 +980,7 @@ mod tests {
             ("gemini-4-hydrogen-thinking-16k", "gemini-4-hydrogen"),
             ("gemini-4-hydrogen-1m", "gemini-4-hydrogen"),
             ("gemini-4-hydrogen(xhigh)[1m]", "gemini-4-hydrogen"),
+            ("gpt-6.3-astra(persistent)", "gpt-6.3-astra"),
             ("gemini-4-hydrogen (XHIGH) [200k]", "gemini-4-hydrogen"),
             ("gemini-4-hydrogen:xhigh", "gemini-4-hydrogen"),
             ("gemini-4-hydrogen:thinking[1m]", "gemini-4-hydrogen"),

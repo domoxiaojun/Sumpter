@@ -621,7 +621,7 @@ pub fn try_make_gemini_body_with_history(
         // 支持哪些档位 —— 不支持时上游会回明确错误,比代理侧猜测更可诊断。
         config.insert(
             "thinkingConfig".into(),
-            json!({"thinkingBudget": thinking_budget(effort), "includeThoughts": true}),
+            json!({"thinkingBudget": thinking_budget(effort)?, "includeThoughts": true}),
         );
     }
     if !config.is_empty() {
@@ -703,14 +703,19 @@ fn anthropic_tool_choice_to_gemini(
     Ok(Some(config))
 }
 
-fn thinking_budget(effort: ReasoningEffort) -> i64 {
-    match effort {
+fn thinking_budget(effort: ReasoningEffort) -> Result<i64, TranslationError> {
+    Ok(match effort {
+        ReasoningEffort::Persistent => {
+            return Err(TranslationError::UnsupportedField(
+                "reasoning.effort".into(),
+            ));
+        }
         ReasoningEffort::None => 0,
         ReasoningEffort::Minimal | ReasoningEffort::Low => 2048,
         ReasoningEffort::Auto | ReasoningEffort::Medium => 8192,
         ReasoningEffort::High | ReasoningEffort::Max => 16384,
         ReasoningEffort::Xhigh | ReasoningEffort::Ultra => 24576,
-    }
+    })
 }
 
 fn system_text(system: &Value) -> Result<String, TranslationError> {

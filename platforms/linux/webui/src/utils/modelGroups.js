@@ -2,7 +2,7 @@ import { createLocalID } from './helpers.js';
 
 export const cleanGroupModel = (value) => String(value ?? '').trim()
   .replace(/\[[^\]]*\]\s*$/, '').trim()
-  .replace(/\s*\(\s*(?:none|auto|minimal|low|medium|high|xhigh|max|ultra)\s*\)$/i, '').trim();
+  .replace(/\s*\(\s*(?:none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)\s*\)$/i, '').trim();
 
 export const modelGroupPrefix = (value) => {
   const model = cleanGroupModel(value);
