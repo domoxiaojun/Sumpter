@@ -62,11 +62,18 @@ async fn provider_side_tools_do_not_replay_http_or_truncated_stream_failures() {
 #[tokio::test]
 async fn a_truncated_gemini_turn_preserves_the_last_successful_signature() {
     fn tool(signature: &str, finished: bool) -> String {
-        let mut candidate = json!({"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a"}},"thoughtSignature":signature}]}});
+        let mut events = vec![
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":signature}}),
+            json!({"event_type":"step.start","index":1,"step":{"type":"function_call","id":"gemini_call_1","name":"read_file","arguments":{"path":"a"}}}),
+            json!({"event_type":"step.stop","index":1}),
+        ];
         if finished {
-            candidate["finishReason"] = json!("STOP");
+            events.push(json!({"event_type":"interaction.completed","interaction":{"status":"requires_action"}}));
         }
-        format!("data: {}\n\n", json!({"candidates":[candidate]}))
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
     }
     let fake = FakeTransport::new();
     fake.push("a.example.com", sse_ok(&[&tool("valid-signature", true)]));
@@ -74,7 +81,13 @@ async fn a_truncated_gemini_turn_preserves_the_last_successful_signature() {
         "a.example.com",
         sse_ok(&[&tool("incomplete-signature", false)]),
     );
-    fake.push("a.example.com", sse_ok(&["data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n"]));
+    fake.push(
+        "a.example.com",
+        sse_ok(&[
+            "data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"done\"}}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+        ]),
+    );
     let engine = engine_with(config(EndpointProtocolMode::Gemini), fake.clone());
     let headers = vec![("session_id".into(), "synthetic-session".into())];
     let first = r#"{"model":"synthetic","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"read a"}],"tools":[{"name":"read_file","input_schema":{"type":"object"}}]}"#;
@@ -115,10 +128,9 @@ async fn a_truncated_gemini_turn_preserves_the_last_successful_signature() {
     let calls = fake.requests();
     assert_eq!(calls.len(), 3);
     let sent: Value = serde_json::from_slice(&calls[2].body).unwrap();
-    assert_eq!(
-        sent["contents"][1]["parts"][0]["thoughtSignature"],
-        "valid-signature"
-    );
+    assert_eq!(sent["input"][1]["type"], "thought");
+    assert_eq!(sent["input"][1]["signature"], "valid-signature");
+    assert_eq!(sent["input"][2]["id"], "gemini_call_1");
 }
 
 #[tokio::test]
