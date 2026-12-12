@@ -79,6 +79,9 @@ pub struct ProviderCatalogSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouteCapabilities {
     pub parameters: ModelParameters,
+    /// A protocol input budget is not a Codex default or extended window.
+    #[serde(default)]
+    pub input_limit: Option<u64>,
     #[serde(default)]
     pub client: ClientClaims,
     /// Only CPA's filtered Codex catalog supplied the effort list.
@@ -114,6 +117,10 @@ impl RouteCapabilities {
             .description
             .take()
             .or_else(|| other.description.clone());
+        self.input_limit = match (self.input_limit, other.input_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let a = &mut self.parameters;
         let b = &other.parameters;
         for (left, right) in [
@@ -234,7 +241,17 @@ pub(crate) fn extract_route_capabilities(value: &Value) -> BTreeMap<String, Rout
                 let client = ClientClaims::parse(value, &mut tiers);
                 let caps = RouteCapabilities {
                     client,
-                    parameters: metadata.parameters(),
+                    input_limit: json_positive_u64(
+                        object,
+                        &["max_input_tokens", "inputTokenLimit"],
+                    ),
+                    parameters: ModelParameters {
+                        context_window: json_positive_u64(
+                            object,
+                            &["context_window", "context_length"],
+                        ),
+                        ..metadata.parameters()
+                    },
                     cpa_filtered_efforts: value["cpa_capabilities"].is_object()
                         && value["supports_reasoning_effort_updates"] == true
                         && value["slug"].is_string(),
@@ -331,6 +348,9 @@ pub(crate) struct ProviderModelMetadata {
     pub(crate) source: MetadataSource,
     pub(crate) display_name: Option<String>,
     pub(crate) description: Option<String>,
+    // Public model limits are separate from the Codex working windows.
+    pub(crate) total_context: Option<u64>,
+    pub(crate) max_input_tokens: Option<u64>,
     pub(crate) context_window: Option<u64>,
     pub(crate) max_context_window: Option<u64>,
     pub(crate) max_output_tokens: Option<u64>,
@@ -495,6 +515,8 @@ pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<Prov
         source: MetadataSource::ProviderRegistry,
         display_name: json_string(object, &["display_name", "displayName"]),
         description: json_string(object, &["description"]),
+        total_context: None,
+        max_input_tokens: None,
         context_window: json_positive_u64(
             object,
             &[
@@ -606,6 +628,15 @@ pub(crate) fn merge_provider_metadata(
     } else if next.description.is_some() && current.description != next.description {
         current.conflicts.push("description".into());
     }
+    // Do not publish a reference as common if a failover route has no match.
+    current.total_context = current
+        .total_context
+        .zip(next.total_context)
+        .map(|(a, b)| a.min(b));
+    current.max_input_tokens = current
+        .max_input_tokens
+        .zip(next.max_input_tokens)
+        .map(|(a, b)| a.min(b));
     current.context_window = match (current.context_window, next.context_window) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (left, right) => left.or(right),
@@ -674,6 +705,8 @@ pub(crate) fn fallback_metadata(id: &str) -> ProviderModelMetadata {
         source: MetadataSource::Fallback,
         display_name: Some(id.trim().to_string()),
         description: Some(id.trim().to_string()),
+        total_context: None,
+        max_input_tokens: None,
         context_window: Some(128_000),
         max_context_window: Some(128_000),
         max_output_tokens: Some(16_384),

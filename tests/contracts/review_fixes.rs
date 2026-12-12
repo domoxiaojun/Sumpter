@@ -280,3 +280,83 @@ async fn catalog_cached_parameters_survive_restart_but_never_cross_credentials()
     );
     std::fs::remove_dir_all(dir.root).unwrap();
 }
+
+#[tokio::test]
+async fn catalog_model_specs_are_distinct_from_codex_windows_on_both_adapters() {
+    use sumpter_engine::model_catalog::{ModelCatalogScheduler, RouteCapabilities};
+    let dir = temp_config_dir("catalog-source-precedence");
+    let cfg:AppConfig=serde_json::from_value(json!({"schemaVersion":7,"endpoints":[{
+        "id":"a","name":"test","protocol":"openai-responses","enabled":true,"baseURL":"https://example.invalid",
+        "mappings":[{"clientPattern":"spec-alias","upstreamModel":"gpt-6.1-sol"}]
+    }]})).unwrap();
+    let _=dir.save_model_catalog("models_dev.json",&serde_json::to_vec(&json!({
+        "gpt-6.1-sol":{"totalContext":1050000,"maxInputTokens":922000,"serviceTiers":["priority","ultrafast"],"reasoning":true,
+        "parameters":{"maxOutputTokens":128000,"reasoningLevels":["low","medium","high","future"],"inputModalities":["text","image","pdf"],"outputModalities":["text"]}}
+    })).unwrap()).unwrap();
+    let fake = FakeTransport::new();
+    let mut discovery = snapshot(&cfg.endpoints[0]);
+    let mut caps = RouteCapabilities::default();
+    caps.parameters.context_window = Some(272000);
+    caps.parameters.max_context_window = Some(872000);
+    caps.parameters.max_output_tokens = Some(64000);
+    caps.service_tiers = Some(vec!["priority".into()]);
+    discovery
+        .route_capabilities
+        .insert("gpt-6.1-sol".into(), caps);
+    let engine = engine_with_dir(cfg, dir.clone(), fake.clone());
+    let _scheduler = ModelCatalogScheduler::new(engine.shared().clone());
+    engine.shared().publish_endpoint_capabilities(&discovery);
+    let (status, bytes) = call_get(&engine, loopback(), "/v1/models", vec![]).await;
+    assert_eq!(status, 200);
+    let rows: Value = serde_json::from_slice(&bytes).unwrap();
+    let model = &rows["data"][0];
+    assert_eq!(model["context_length"], 1050000);
+    assert_eq!(model["max_input_tokens"], 922000);
+    assert_eq!(model["max_output_tokens"], 64000);
+    assert_eq!(model["input_modalities"], json!(["text", "image", "pdf"]));
+    let (status, bytes) = call_get(
+        &engine,
+        loopback(),
+        "/v1/models?client_version=0.177.1",
+        vec![],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let rows: Value = serde_json::from_slice(&bytes).unwrap();
+    let model = &rows["models"][0];
+    assert_eq!(model["slug"], "spec-alias");
+    assert_eq!(model["context_window"], 500000);
+    assert_eq!(model["max_context_window"], 872000);
+    assert_eq!(model["max_tokens"], 64000);
+    assert_eq!(
+        model["additional_speed_tiers"],
+        json!(["fast", "ultrafast"])
+    );
+    assert!(model["default_service_tier"].is_null());
+    assert_eq!(model["input_modalities"], json!(["text", "image"]));
+    for level in ["future", "ultra"] {
+        assert!(
+            model["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["effort"] == level)
+        );
+    }
+    let details = engine.shared().catalog_details();
+    assert_eq!(details[0]["sources"]["contextWindow"], "Codex 模板");
+    assert_eq!(details[0]["reference"]["spec"]["maxInputTokens"], 922000);
+    let caps = discovery.route_capabilities.get_mut("gpt-6.1-sol").unwrap();
+    caps.parameters.reasoning_levels = Some(vec!["none".into()]);
+    caps.parameters.input_modalities = Some(vec!["text".into()]);
+    caps.parameters.max_output_tokens = None;
+    caps.service_tiers = Some(vec![]);
+    engine.shared().publish_endpoint_capabilities(&discovery);
+    let details = engine.shared().catalog_details();
+    assert_eq!(details[0]["effectiveEfforts"], json!(["none"]));
+    assert_eq!(details[0]["effectiveTiers"], json!([]));
+    assert_eq!(details[0]["parameters"]["inputModalities"], json!(["text"]));
+    assert_eq!(details[0]["parameters"]["maxOutputTokens"], 128000);
+    assert!(fake.requests().is_empty());
+    std::fs::remove_dir_all(dir.root).unwrap();
+}

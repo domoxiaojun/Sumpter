@@ -1,31 +1,31 @@
-//! Normalized, non-authoritative model specifications from the pricing downloads.
-use crate::official_pricing_sync::{is_first_party_litellm_provider, is_first_party_models_dev};
+//! First-party models.dev specifications. LiteLLM participates in pricing only.
+use crate::official_pricing_sync::is_first_party_models_dev;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock, RwLock},
 };
-use sumpter_core::{config::ModelParameters, config_store::ConfigDir};
+use sumpter_core::{config::ModelParameters, config_store::ConfigDir, model_name::valid_token};
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Reference {
     pub parameters: ModelParameters,
+    pub total_context: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub service_tiers: Vec<String>,
     pub reasoning: Option<bool>,
     pub tool_call: Option<bool>,
     pub name: Option<String>,
 }
-type Models = BTreeMap<String, Reference>;
-pub(crate) type Feeds = BTreeMap<&'static str, Arc<Models>>;
-const SOURCES: [(&str, &str); 2] = [
-    ("models.dev", "models_dev.json"),
-    ("LiteLLM", "litellm.json"),
-];
-fn store() -> &'static RwLock<Feeds> {
-    static FEEDS: OnceLock<RwLock<Feeds>> = OnceLock::new();
-    FEEDS.get_or_init(Default::default)
+pub(crate) type Models = BTreeMap<String, Reference>;
+const CACHE: &str = "models_dev.json";
+fn store() -> &'static RwLock<Arc<Models>> {
+    static MODELS: OnceLock<RwLock<Arc<Models>>> = OnceLock::new();
+    MODELS.get_or_init(Default::default)
 }
-pub(crate) fn snapshot() -> Feeds {
+pub(crate) fn snapshot() -> Arc<Models> {
     store().read().unwrap().clone()
 }
 fn limit(v: &Value) -> Option<u64> {
@@ -41,111 +41,145 @@ fn modes(v: &Value) -> Option<Vec<String>> {
         .collect::<Vec<_>>();
     (!modes.is_empty() && modes.len() <= 8).then_some(modes)
 }
-fn parse(payload: &Value, dev: bool) -> Models {
-    let mut out = Models::new();
-    let mut add = |id: &str, m: &Value| {
-        if id.is_empty() || id.len() > 256 || out.len() >= 20000 {
-            return;
+fn effort_levels(model: &Value) -> Option<Vec<String>> {
+    if model["reasoning"] == false {
+        return Some(vec!["none".into()]);
+    }
+    let mut levels = Vec::new();
+    for value in model["reasoning_options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| o["type"] == "effort")
+        .flat_map(|o| o["values"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|s| valid_token(s, 32))
+    {
+        let level = value.to_ascii_lowercase();
+        if !levels.contains(&level) {
+            levels.push(level);
         }
-        let (ctx, output, input_modalities, output_modalities, reasoning, tool_call) = if dev {
-            (
-                limit(&m["limit"]["context"]),
-                limit(&m["limit"]["output"]),
-                modes(&m["modalities"]["input"]),
-                modes(&m["modalities"]["output"]),
-                m["reasoning"].as_bool(),
-                m["tool_call"].as_bool(),
-            )
-        } else {
-            (
-                limit(&m["max_input_tokens"]),
-                limit(&m["max_output_tokens"]),
-                m["supports_vision"].as_bool().map(|vision| {
-                    if vision {
-                        vec!["text".into(), "image".into()]
-                    } else {
-                        vec!["text".into()]
-                    }
-                }),
-                None,
-                m["supports_reasoning"].as_bool(),
-                m["supports_function_calling"].as_bool(),
-            )
-        };
-        if ctx.is_none() && output.is_none() && input_modalities.is_none() && reasoning.is_none() {
-            return;
+        if levels.len() == 32 {
+            break;
         }
-        out.insert(
-            id.to_ascii_lowercase(),
-            Reference {
-                parameters: ModelParameters {
-                    context_window: ctx,
-                    max_output_tokens: output,
-                    input_modalities,
-                    output_modalities,
-                    ..Default::default()
-                },
-                reasoning,
-                tool_call,
-                name: m["name"]
-                    .as_str()
-                    .filter(|n| n.len() <= 256)
-                    .map(str::to_owned),
-            },
-        );
-    };
-    for (key, value) in payload.as_object().into_iter().flatten() {
-        if dev && is_first_party_models_dev(key) {
-            for (id, m) in value["models"].as_object().into_iter().flatten() {
-                add(id, m);
-            }
-        } else if !dev
-            && is_first_party_litellm_provider(
-                value["litellm_provider"].as_str().unwrap_or_default(),
-            )
+    }
+    (!levels.is_empty()).then_some(levels)
+}
+
+fn speed_tiers(model: &Value) -> Vec<String> {
+    // Only import speed modes, never vendor request fragments, prices or
+    // unrelated modes such as pro (reasoning) and flex (deferred processing).
+    let mut tiers = Vec::new();
+    for (mode, id) in [
+        ("fast", "priority"),
+        ("priority", "priority"),
+        ("ultrafast", "ultrafast"),
+    ] {
+        if model["experimental"]["modes"][mode]["provider"]["body"]["service_tier"] == id
+            && !tiers.iter().any(|v| v == id)
         {
-            add(key, value);
+            tiers.push(id.to_owned());
+        }
+    }
+    tiers
+}
+
+pub(crate) fn parse(payload: &Value) -> Models {
+    let mut out = Models::new();
+    for (provider, value) in payload.as_object().into_iter().flatten() {
+        if !is_first_party_models_dev(provider) {
+            continue;
+        }
+        for (key, m) in value["models"].as_object().into_iter().flatten() {
+            let id = m["id"].as_str().unwrap_or(key).trim();
+            if id.is_empty()
+                || id.len() > 256
+                || id.contains(char::is_control)
+                || out.len() >= 20_000
+            {
+                continue;
+            }
+            let total_context = limit(&m["limit"]["context"]);
+            let max_input_tokens =
+                limit(&m["limit"]["input"]).filter(|n| total_context.is_none_or(|ctx| *n <= ctx));
+            let parameters = ModelParameters {
+                max_output_tokens: limit(&m["limit"]["output"]),
+                input_modalities: modes(&m["modalities"]["input"]),
+                output_modalities: modes(&m["modalities"]["output"]),
+                reasoning_levels: effort_levels(m),
+                ..Default::default()
+            };
+            let service_tiers = speed_tiers(m);
+            let reasoning = m["reasoning"].as_bool();
+            if total_context.is_none()
+                && max_input_tokens.is_none()
+                && parameters == ModelParameters::default()
+                && service_tiers.is_empty()
+                && reasoning.is_none()
+            {
+                continue;
+            }
+            out.insert(
+                id.to_ascii_lowercase(),
+                Reference {
+                    parameters,
+                    total_context,
+                    max_input_tokens,
+                    service_tiers,
+                    reasoning,
+                    tool_call: m["tool_call"].as_bool(),
+                    name: m["name"]
+                        .as_str()
+                        .filter(|n| n.len() <= 256)
+                        .map(str::to_owned),
+                },
+            );
         }
     }
     out
 }
+
 pub(crate) fn hydrate(dir: &ConfigDir) {
-    for (name, file) in SOURCES {
-        if let Ok(data) = dir.load_model_catalog(file)
-            && data.len() <= 4 * 1024 * 1024
-            && let Ok(models) = serde_json::from_slice::<Models>(&data)
-            && !models.is_empty()
-            && models.len() <= 20000
-            && models.values().all(|m| m.parameters.validate().is_ok())
-        {
-            store().write().unwrap().insert(name, Arc::new(models));
+    // v0.4.101 stored limit.context in parameters.contextWindow and had no
+    // serviceTiers. Read that cache as total context, never as a Codex limit.
+    if let Ok(data) = dir.load_model_catalog(CACHE)
+        && data.len() <= 4 * 1024 * 1024
+        && let Ok(mut models) = serde_json::from_slice::<Models>(&data)
+        && !models.is_empty()
+        && models.len() <= 20000
+        && models.values().all(|m| {
+            m.parameters.validate().is_ok()
+                && m.service_tiers
+                    .iter()
+                    .all(|s| matches!(s.as_str(), "priority" | "ultrafast"))
+        })
+    {
+        for r in models.values_mut() {
+            r.total_context = r.total_context.or(r.parameters.context_window.take());
         }
+        *store().write().unwrap() = Arc::new(models);
     }
 }
-pub(crate) fn publish(dir: Option<&ConfigDir>, dev: bool, payload: &Value) -> Result<(), String> {
-    let (name, file) = SOURCES[usize::from(!dev)];
-    let models = parse(payload, dev);
-    let mut feeds = store().write().unwrap();
-    if models.is_empty()
-        || feeds
-            .get(name)
-            .is_some_and(|old| models.len() * 2 < old.len())
-    {
-        return Err(format!("{name} 模型参数异常减少，保留上次结果"));
+
+pub(crate) fn publish(dir: Option<&ConfigDir>, payload: &Value) -> Result<(), String> {
+    let models = parse(payload);
+    let mut active = store().write().unwrap();
+    if models.is_empty() || models.len() * 2 < active.len() {
+        return Err("models.dev 模型参数异常减少，保留上次结果".into());
     }
-    if feeds.get(name).is_some_and(|old| **old == models) {
+    if **active == models {
         return Ok(());
     }
     let bytes = serde_json::to_vec(&models).map_err(|e| e.to_string())?;
     if bytes.len() > 4 * 1024 * 1024 {
-        return Err(format!("{name} 参数缓存超限"));
+        return Err("models.dev 参数缓存超限".into());
     }
     if let Some(dir) = dir {
         let _ = dir
-            .save_model_catalog(file, &bytes)
+            .save_model_catalog(CACHE, &bytes)
             .map_err(|e| e.to_string())?;
     }
-    feeds.insert(name, Arc::new(models));
+    *active = Arc::new(models);
     Ok(())
 }
 
@@ -157,19 +191,39 @@ mod tests {
     fn catalog_reference_parses_official_limits_and_ignores_resellers() {
         let dev = parse(
             &json!({"google":{"models":{"gemini-test":{"limit":{"context":1048576,"output":65536},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]}}}},"openrouter":{"models":{"gemini-test":{"limit":{"context":123}}}}}),
-            true,
         );
-        assert_eq!(dev["gemini-test"].parameters.context_window, Some(1048576));
+        assert_eq!(dev["gemini-test"].total_context, Some(1048576));
         assert_eq!(dev["gemini-test"].reasoning, Some(true));
         assert_eq!(dev["gemini-test"].parameters.reasoning_levels, None);
-        let lite = parse(
-            &json!({"test":{"litellm_provider":"openai","max_input_tokens":42000,"max_output_tokens":4096,"supports_vision":true}}),
-            false,
-        );
-        assert_eq!(lite["test"].parameters.max_output_tokens, Some(4096));
+        assert_eq!(dev["gemini-test"].max_input_tokens, None);
+    }
+
+    #[test]
+    fn catalog_reference_reads_distinct_limits_efforts_and_speed_modes() {
+        let models = parse(&json!({"openai":{"models":{"sample":{
+            "limit":{"context":1050000,"input":922000,"output":128000},
+            "reasoning_options":[{"type":"budget_tokens","values":["budget"]},{"type":"effort","values":["high","HIGH","future","bad/value"]}],
+            "experimental":{"modes":{
+                "fast":{"provider":{"body":{"service_tier":"priority"}}},
+                "ultrafast":{"provider":{"body":{"service_tier":"ultrafast"}}},
+                "flex":{"provider":{"body":{"service_tier":"flex"}}},
+                "pro":{"provider":{"body":{"reasoning":{"mode":"pro"}}}}
+            }}
+        }}}}));
+        let r = &models["sample"];
         assert_eq!(
-            lite["test"].parameters.input_modalities.as_deref().unwrap(),
-            ["text", "image"]
+            (
+                r.total_context,
+                r.max_input_tokens,
+                r.parameters.max_output_tokens
+            ),
+            (Some(1050000), Some(922000), Some(128000))
         );
+        assert_eq!(r.parameters.context_window, None);
+        assert_eq!(
+            r.parameters.reasoning_levels.as_deref().unwrap(),
+            ["high", "future"]
+        );
+        assert_eq!(r.service_tiers, ["priority", "ultrafast"]);
     }
 }

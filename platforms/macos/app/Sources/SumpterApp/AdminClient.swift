@@ -1917,6 +1917,8 @@ public enum AdminWire {
         public struct Reference: Decodable, Equatable, Sendable {
             public struct Spec: Decodable, Equatable, Sendable {
                 public let parameters: ModelParameters
+                public let totalContext, maxInputTokens: Int?
+                public let serviceTiers: [String]?
                 public let reasoning: Bool?
                 public let toolCall: Bool?
             }

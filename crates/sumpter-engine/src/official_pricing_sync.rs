@@ -85,12 +85,10 @@ pub(crate) async fn fetch_with_metadata(
         ),
     );
 
-    for (dev, result) in [(true, &models_dev_res), (false, &litellm_res)] {
-        if let Ok((payload, _)) = result
-            && let Err(error) = crate::catalog_reference::publish(dir, dev, payload)
-        {
-            tracing::warn!(%error,"模型参数同步失败");
-        }
+    if let Ok((payload, _)) = &models_dev_res
+        && let Err(error) = crate::catalog_reference::publish(dir, payload)
+    {
+        tracing::warn!(%error,"模型参数同步失败");
     }
     let mut errors = Vec::new();
     let models_dev_list = match models_dev_res {

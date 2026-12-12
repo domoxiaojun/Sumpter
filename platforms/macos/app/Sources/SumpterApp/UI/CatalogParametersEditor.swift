@@ -46,7 +46,7 @@ struct CatalogParametersEditor: View {
     let pattern: String
     @Binding var metadataModel: String
     @Binding var parameters: [String: String]
-    private let fields = [("contextWindow", "上下文"), ("maxContextWindow", "最大上下文"), ("maxOutputTokens", "最大输出"),
+    private let fields = [("contextWindow", "默认窗口"), ("maxContextWindow", "最大窗口"), ("maxOutputTokens", "最大输出"),
                           ("reasoningLevels", "推理档位"), ("defaultReasoningLevel", "默认档位"), ("inputModalities", "输入模态"), ("outputModalities", "输出模态")]
     var body: some View {
         let detail = model.modelCatalogStatus?.modelDetails.first { $0.endpointID == endpointID && $0.clientPattern == pattern }
@@ -64,9 +64,9 @@ struct CatalogParametersEditor: View {
                     }
                 }
                 if let detail {
-                    Text("入口速度：\(tierLabel(detail.serviceTiers)) · Responses 共同速度：\(tierLabel(detail.effectiveTiers))")
+                    Text("上游声明速度：\(tierLabel(detail.serviceTiers)) · Responses 共同速度：\(tierLabel(detail.effectiveTiers))")
                     if let effective = detail.effectiveParameters {
-                        Text("Responses 有效参数：上下文 \(effective.displayFields["contextWindow"] ?? "未知") · 最大输出 \(effective.displayFields["maxOutputTokens"] ?? "未知") · 推理 \(detail.effectiveEfforts.map { $0.isEmpty ? "无共同档位" : $0.joined(separator: "、") } ?? "未知")")
+                        Text("Codex / Responses：默认窗口 \(effective.displayFields["contextWindow"] ?? "未知") · 最大窗口 \(effective.displayFields["maxContextWindow"] ?? "未知") · 最大输出 \(effective.displayFields["maxOutputTokens"] ?? "未知") · 推理 \(detail.effectiveEfforts.map { $0.isEmpty ? "无共同档位" : $0.joined(separator: "、") } ?? "未知")")
                     }
                     ForEach(detail.routeNotes ?? [], id: \.self) { note in Text(note).foregroundStyle(.orange) }
                 }
@@ -75,7 +75,12 @@ struct CatalogParametersEditor: View {
                     set: { parameters["force"] = $0 ? "true" : nil }
                 ))
                 if let ref = detail?.reference {
-                    Text("\(ref.source) 参考（非部署保证）：输入 \(ref.spec.parameters.displayFields["inputModalities"] ?? "未知") · 输出 \(ref.spec.parameters.displayFields["outputModalities"] ?? "未知") · 推理 \(ref.spec.reasoning.map { $0 ? "支持" : "不支持" } ?? "未知")")
+                    let fields = ref.spec.parameters.displayFields
+                    let reasoning = fields["reasoningLevels"] ?? ref.spec.reasoning.map { $0 ? "支持" : "不支持" } ?? "未知"
+                    Text("\(ref.source) · 模型规格").fontWeight(.semibold)
+                    Text("总上下文 \(ref.spec.totalContext.map(String.init) ?? "未知") · 最大输入 \(ref.spec.maxInputTokens.map(String.init) ?? "未知") · 最大输出 \(fields["maxOutputTokens"] ?? "未知")")
+                    Text("输入 \(fields["inputModalities"] ?? "未知") · 输出 \(fields["outputModalities"] ?? "未知") · 推理 \(reasoning)")
+                    Text("速度 \(tierLabel(ref.spec.serviceTiers?.isEmpty == true ? nil : ref.spec.serviceTiers)) · 公开规格不代表账号已开通，未自动启用加速。")
                 }
                 if let conflicts = detail?.conflicts, !conflicts.isEmpty {
                     Text("来源差异：" + conflicts.joined(separator: "、")).foregroundStyle(.orange)

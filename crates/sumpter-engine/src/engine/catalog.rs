@@ -284,12 +284,23 @@ fn collect_local_models(
                     candidates.clear();
                 }
                 for route in plan.endpoints {
+                    let native = route.route_mode == sumpter_core::routing::RouteMode::Native;
+                    let mut caps = config
+                        .endpoint(&route.endpoint_id)
+                        .filter(|_| native)
+                        .and_then(|ep| resolver.claims(ep))
+                        .and_then(|models| models.get(&route.upstream_model))
+                        .cloned()
+                        .unwrap_or_default();
                     if capabilities.contains(&sumpter_core::capability::ModelCapability::Text)
                         && let Some(scoped) = scoped_endpoints.iter().find(|s| {
                             s.endpoint.id == route.endpoint_id && s.group_id == route.model_group_id
                         })
                         && let Some(mapping) = scoped.endpoint.mapping_for(&route.routed_model)
                     {
+                        if native {
+                            resolver.apply_speeds(mapping, &route.upstream_model, &mut caps);
+                        }
                         let mut row = resolver
                             .resolve(&scoped.endpoint, mapping, &route.upstream_model)
                             .metadata;
@@ -312,11 +323,11 @@ fn collect_local_models(
                         if explain {
                             let translated =
                                 route.route_mode != sumpter_core::routing::RouteMode::Native;
-                            let speeds = resolver
-                                .claims(&scoped.endpoint)
-                                .and_then(|claims| claims.get(&route.upstream_model))
-                                .and_then(|c| c.service_tiers.as_deref());
-                            selected.push((route.endpoint_name.clone(), translated, speeds));
+                            selected.push((
+                                route.endpoint_name.clone(),
+                                translated,
+                                caps.service_tiers.clone(),
+                            ));
                         }
                         candidates.push(row);
                     }
@@ -329,17 +340,6 @@ fn collect_local_models(
                         Some(current) => current.intersect(&profile),
                         None => compatibility = Some(profile),
                     }
-                    let caps = config
-                        .endpoint(&route.endpoint_id)
-                        .and_then(|endpoint| {
-                            ledger.get(&endpoint.id).filter(|(fingerprint, _)| {
-                                *fingerprint == crate::model_catalog::endpoint_fingerprint(endpoint)
-                            })
-                        })
-                        .and_then(|(_, models)| models.get(&route.upstream_model))
-                        .filter(|_| route.route_mode == sumpter_core::routing::RouteMode::Native)
-                        .cloned()
-                        .unwrap_or_default();
                     match &mut effective {
                         Some(current) => current.intersect(&caps),
                         None => effective = Some(caps),
@@ -370,6 +370,12 @@ pub(super) fn openai_model_object(model: &LocalModelEntry) -> Value {
         "capabilities": model.capabilities.iter().map(|capability| capability.as_str()).collect::<Vec<_>>(),
     });
     let m = &model.metadata;
+    if let Some(total) = m.total_context {
+        object["context_length"] = json!(total);
+    }
+    if let Some(input) = m.max_input_tokens {
+        object["max_input_tokens"] = json!(input);
+    }
     for (key, wire, value) in [
         ("contextWindow", "context_window", json!(m.context_window)),
         (
@@ -468,7 +474,9 @@ fn gemini_model_object(model: &LocalModelEntry) -> Value {
         "displayName": model.id,
         "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
     });
-    if model.metadata.known.contains("contextWindow") {
+    if let Some(input) = model.metadata.max_input_tokens {
+        object["inputTokenLimit"] = json!(input);
+    } else if model.metadata.known.contains("contextWindow") {
         object["inputTokenLimit"] = json!(model.metadata.context_window);
     }
     if model.metadata.known.contains("maxOutputTokens") {

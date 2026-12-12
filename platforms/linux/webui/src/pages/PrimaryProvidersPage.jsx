@@ -270,7 +270,7 @@ const MAPPING_CONTEXT_OPTIONS = [['passThrough', '标准/透传'], ['oneMillion'
 const MAPPING_EDITABLE_FIELDS = ['metadataModel', 'metadataOverrides', 'from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'];
 
 const parameterFields = [
-  ['contextWindow', '上下文', 'number'], ['maxContextWindow', '最大上下文', 'number'], ['maxOutputTokens', '最大输出', 'number'],
+  ['contextWindow', '默认窗口', 'number'], ['maxContextWindow', '最大窗口', 'number'], ['maxOutputTokens', '最大输出', 'number'],
   ['reasoningLevels', '推理档位', 'list'], ['defaultReasoningLevel', '默认档位', 'text'],
   ['inputModalities', '输入模态', 'list'], ['outputModalities', '输出模态', 'list'],
 ];
@@ -308,8 +308,8 @@ function CatalogParameters({ row, detail, patch }) {
         </div>
         {detail && (
           <div className="space-y-1 break-words">
-            <p>入口速度：{tierLabel(detail.serviceTiers)} · Responses 共同速度：{tierLabel(detail.effectiveTiers)}</p>
-            {detail.effectiveParameters && <p>Responses 有效参数：上下文 {detail.effectiveParameters.contextWindow} · 最大输出 {detail.effectiveParameters.maxOutputTokens} · 推理 {detail.effectiveEfforts?.join('、') ?? '未知'}{detail.effectiveEfforts?.length === 0 && '无共同档位'}</p>}
+            <p>上游声明速度：{tierLabel(detail.serviceTiers)} · Responses 共同速度：{tierLabel(detail.effectiveTiers)}</p>
+            {detail.effectiveParameters && <p>Codex / Responses：默认窗口 {detail.effectiveParameters.contextWindow} · 最大窗口 {detail.effectiveParameters.maxContextWindow} · 最大输出 {detail.effectiveParameters.maxOutputTokens} · 推理 {detail.effectiveEfforts?.join('、') ?? '未知'}{detail.effectiveEfforts?.length === 0 && '无共同档位'}</p>}
             {detail.routeNotes?.map((note, index) => <p className="text-status-warning" key={index}>{note}</p>)}
             {!!detail.conflicts.length && <p className="text-status-warning">来源差异：{detail.conflicts.join('、')}</p>}
           </div>
@@ -318,7 +318,14 @@ function CatalogParameters({ row, detail, patch }) {
           <Checkbox checked={row.parameters.force === 'true'} onChange={(e) => patch({ parameters: { ...row.parameters, force: String(e.target.checked) } })} />
           强制覆盖上游声明（可能导致请求失败，不会开通权限）
         </label>
-        {reference && <p>{reference.source} 参考（非部署保证）：输入 {String(reference.spec.parameters.inputModalities ?? '未知')} · 输出 {String(reference.spec.parameters.outputModalities ?? '未知')} · 推理 {reference.spec.reasoning == null ? '未知' : reference.spec.reasoning ? '支持' : '不支持'}</p>}
+        {reference && (
+          <div className="space-y-1 rounded-md border bg-background px-3 py-2">
+            <strong className="text-foreground">{reference.source} · 模型规格</strong>
+            <p>总上下文 {reference.spec.totalContext ?? '未知'} · 最大输入 {reference.spec.maxInputTokens ?? '未知'} · 最大输出 {reference.spec.parameters.maxOutputTokens ?? '未知'}</p>
+            <p>输入 {String(reference.spec.parameters.inputModalities ?? '未知')} · 输出 {String(reference.spec.parameters.outputModalities ?? '未知')} · 推理 {reference.spec.parameters.reasoningLevels?.join('、') ?? (reference.spec.reasoning == null ? '未知' : reference.spec.reasoning ? '支持' : '不支持')}</p>
+            <p>速度 {tierLabel(reference.spec.serviceTiers?.length ? reference.spec.serviceTiers : null)} · 公开规格不代表账号已开通，未自动启用加速。</p>
+          </div>
+        )}
         <Button type="button" variant="outline" size="sm" onClick={() => patch({ metadataModel: '', parameters: {} })}>恢复自动</Button>
       </div>
     </details>
