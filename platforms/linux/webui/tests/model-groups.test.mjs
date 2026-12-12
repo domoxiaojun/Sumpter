@@ -276,3 +276,25 @@ test('metadata overrides survive a provider save without replacing its upstream 
   assert.equal(saved.upstreamModel, 'alias');
   assert.deepEqual(saved.metadataOverrides, mapping.metadataOverrides);
 });
+
+test('dynamic options distinguish absent, empty and new catalog identifiers', async () => {
+  const { catalogEfforts, tierLabel, validEffort } = await import('../src/utils/catalogOptions.js');
+  const detail = { sources: {}, parameters: { reasoningLevels: ['none'] }, effectiveEfforts: [] };
+  assert.equal(catalogEfforts(detail), undefined);
+  assert.deepEqual(catalogEfforts(detail, true), []);
+  detail.sources.reasoningLevels = '上游';
+  detail.parameters.reasoningLevels = ['low', 'future-v2'];
+  assert.deepEqual(catalogEfforts(detail), ['low', 'future-v2']);
+  assert.equal(tierLabel(['priority', 'ultrafast', 'turbo']), 'Fast、Ultrafast、turbo');
+  assert.equal(tierLabel([]), '无');
+  assert.equal(tierLabel(null), '未知');
+  assert.ok(validEffort('future-v2'));
+  assert.ok(!validEffort('bad\nvalue'));
+  const c = config();
+  const row = c.endpoints[0].mappings[0];
+  row.effort = 'future-v2';
+  row.metadataOverrides = { force: true, reasoningLevels: ['future-v2'] };
+  const saved = toWireConfig(fromWireConfig({ config: c }).config).endpoints[0].mappings[0];
+  assert.equal(saved.effort, row.effort);
+  assert.deepEqual(saved.metadataOverrides, row.metadataOverrides);
+});

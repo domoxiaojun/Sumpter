@@ -119,6 +119,14 @@ pub fn validate_app_config(config: &sumpter_core::config::AppConfig) -> Result<(
             .map_err(|err| format!("Endpoint {} 的 {err}", endpoint.id))?;
         let mut mapping_patterns = HashSet::new();
         for mapping in &endpoint.mappings {
+            if let Some(overrides) = &mapping.metadata_overrides {
+                overrides.validate()?;
+            }
+            if mapping.metadata_model.as_ref().is_some_and(|id| {
+                id.trim().is_empty() || id.len() > 256 || id.contains(char::is_control)
+            }) {
+                return Err("规范型号无效".into());
+            }
             let pattern = mapping.client_pattern.trim();
             if pattern.is_empty() {
                 return Err(format!("Endpoint {} 存在空模型映射", endpoint.id));

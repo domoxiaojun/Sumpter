@@ -13,7 +13,11 @@ use sumpter_core::config::{Endpoint, ModelParameters, ProviderProtocol};
 use sumpter_core::config_store::ConfigDir;
 
 use crate::Engine;
+#[path = "catalog_claims.rs"]
+mod claims;
 use crate::engine::catalog::codex_client_catalog;
+pub use claims::ClientClaims;
+use sumpter_core::model_name::valid_token;
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +79,8 @@ pub struct ProviderCatalogSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouteCapabilities {
     pub parameters: ModelParameters,
+    #[serde(default)]
+    pub client: ClientClaims,
     /// Only CPA's filtered Codex catalog supplied the effort list.
     #[serde(default)]
     pub cpa_filtered_efforts: bool,
@@ -94,6 +100,7 @@ impl RouteCapabilities {
         self.supports_search_tool = None;
         self.supports_web_search = None;
         self.service_tiers = None;
+        self.client = ClientClaims::default();
         self.prefer_websockets = None;
     }
     /// A richer representation of the same discovery response may fill unknown
@@ -144,6 +151,7 @@ impl RouteCapabilities {
             (_, None) => self.cpa_filtered_efforts,
             _ => self.cpa_filtered_efforts && other.cpa_filtered_efforts,
         };
+        self.client.merge(&other.client, false);
         self.merge_parameters(other);
         fn claim(left: Option<bool>, right: Option<bool>) -> Option<bool> {
             match (left, right) {
@@ -181,6 +189,13 @@ impl RouteCapabilities {
     }
 
     pub(crate) fn intersect(&mut self, other: &Self) {
+        self.client.speeds = Some(
+            self.client
+                .aliases(self.service_tiers.as_deref().unwrap_or_default()),
+        );
+        let mut rhs = other.client.clone();
+        rhs.speeds = Some(rhs.aliases(other.service_tiers.as_deref().unwrap_or_default()));
+        self.client.merge(&rhs, true);
         self.intersect_flags(other);
         self.service_tiers = Some(intersect_strings(
             self.service_tiers.as_deref().unwrap_or_default(),
@@ -189,6 +204,7 @@ impl RouteCapabilities {
     }
 
     pub(crate) fn apply(&self, metadata: &mut ProviderModelMetadata) {
+        metadata.client = self.client.clone();
         metadata.supports_search_tool = Some(self.supports_search_tool == Some(true));
         metadata.supports_web_search = Some(self.supports_web_search == Some(true));
         metadata.prefer_websockets = Some(self.prefer_websockets == Some(true));
@@ -214,7 +230,10 @@ pub(crate) fn extract_route_capabilities(value: &Value) -> BTreeMap<String, Rout
                 }
             }
             if !nested && let Some(metadata) = parse_provider_model("endpoint", value) {
+                let mut tiers = metadata.service_tiers.clone();
+                let client = ClientClaims::parse(value, &mut tiers);
                 let caps = RouteCapabilities {
+                    client,
                     parameters: metadata.parameters(),
                     cpa_filtered_efforts: value["cpa_capabilities"].is_object()
                         && value["supports_reasoning_effort_updates"] == true
@@ -224,7 +243,7 @@ pub(crate) fn extract_route_capabilities(value: &Value) -> BTreeMap<String, Rout
                     supports_search_tool: metadata.supports_search_tool,
                     supports_web_search: metadata.supports_web_search,
                     prefer_websockets: metadata.prefer_websockets,
-                    service_tiers: metadata.service_tiers,
+                    service_tiers: tiers,
                 };
                 output
                     .entry(metadata.id)
@@ -324,6 +343,8 @@ pub(crate) struct ProviderModelMetadata {
     pub(crate) prefer_websockets: Option<bool>,
     pub(crate) service_tiers: Option<Vec<String>>,
     pub(crate) conflicts: Vec<String>,
+    pub(crate) client: ClientClaims,
+    pub(crate) route_names: Vec<String>,
     pub(crate) known: BTreeSet<&'static str>,
 }
 
@@ -393,6 +414,9 @@ fn metadata_aliases(id: &str) -> Vec<String> {
     aliases
 }
 
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 512 && !id.contains(char::is_control)
+}
 fn json_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| object.get(*key).and_then(Value::as_str))
@@ -402,64 +426,61 @@ fn json_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option
 }
 
 fn json_positive_u64(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
-    keys.iter()
-        .find_map(|key| object.get(*key).and_then(Value::as_u64))
-        .filter(|value| *value > 0 && *value <= i32::MAX as u64)
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0 && *value <= i32::MAX as u64)
+    })
+}
+
+fn token_list(value: &Value, key: &str, limit: usize) -> Option<Vec<String>> {
+    let values = value.as_array()?;
+    let mut seen = BTreeSet::new();
+    let list = values
+        .iter()
+        .filter_map(|item| item.as_str().or_else(|| item.get(key)?.as_str()))
+        .map(str::trim)
+        .filter(|s| valid_token(s, limit))
+        .map(str::to_ascii_lowercase)
+        .filter(|s| seen.insert(s.clone()))
+        .take(32)
+        .collect::<Vec<_>>();
+    (values.is_empty() || !list.is_empty()).then_some(list)
 }
 
 fn json_string_list(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<Vec<String>> {
-    keys.iter().find_map(|key| {
-        let values = object.get(*key)?.as_array()?;
-        let values = values
-            .iter()
-            .filter_map(|value| {
-                value
-                    .as_str()
-                    .or_else(|| value.get("id").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-            })
-            .filter(|s| s.len() <= 64)
-            .take(32)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        Some(values)
-    })
+    keys.iter()
+        .filter_map(|k| token_list(object.get(*k)?, "id", 64))
+        .reduce(|a, b| intersect_strings(&a, &b))
 }
 
 fn json_reasoning_levels(object: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
     if object.get("reasoning").and_then(Value::as_bool) == Some(false) {
         return Some(vec!["none".into()]);
     }
-    let value = object
-        .get("supported_reasoning_levels")
-        .or_else(|| object.get("reasoning_levels"))
-        .or_else(|| object.get("reasoning"))
-        .or_else(|| object.get("thinking"))?;
-    let value = value.get("levels").unwrap_or(value);
-    let values = value.as_array()?;
-    let levels = values
-        .iter()
-        .filter_map(|value| {
-            value
-                .as_str()
-                .or_else(|| value.get("effort").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|level| !level.is_empty())
-                .map(ToString::to_string)
-        })
-        .filter(|s| s.len() <= 32)
-        .take(32)
-        .collect::<Vec<_>>();
-    if levels.is_empty() && object.get("reasoning").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    Some(levels)
+    let mut empty = false;
+    let explicit = [
+        "supported_reasoning_levels",
+        "reasoning_levels",
+        "reasoning",
+        "thinking",
+    ]
+    .iter()
+    .filter_map(|key| object.get(*key))
+    .filter_map(|v| token_list(v.get("levels").unwrap_or(v), "effort", 32))
+    .filter(|l| {
+        empty |= l.is_empty();
+        !l.is_empty()
+    })
+    .reduce(|a, b| intersect_strings(&a, &b));
+    explicit.or_else(|| empty.then(Vec::new))
 }
 
 pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<ProviderModelMetadata> {
     let object = value.as_object()?;
-    let id = json_string(object, &["id", "slug", "name", "model", "model_id"])?;
+    let id = json_string(object, &["id", "slug", "name", "model", "model_id"])
+        .filter(|s| valid_model_id(s))?;
     let modalities = |kind: &str| {
         value
             .get("modalities")
@@ -494,7 +515,9 @@ pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<Prov
             ],
         ),
         reasoning_levels: json_reasoning_levels(object),
-        default_reasoning_level: json_string(object, &["default_reasoning_level"]),
+        default_reasoning_level: json_string(object, &["default_reasoning_level"])
+            .filter(|s| valid_token(s, 32))
+            .map(|s| s.to_ascii_lowercase()),
         input_modalities: json_string_list(
             object,
             &["supportedInputModalities", "input_modalities"],
@@ -521,8 +544,13 @@ pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<Prov
                     .and_then(Value::as_bool)
             }),
         prefer_websockets: object.get("prefer_websockets").and_then(Value::as_bool),
-        service_tiers: json_string_list(object, &["service_tiers"]),
+        service_tiers: json_string_list(object, &["service_tiers"]).map(|mut list| {
+            claims::normalize_tiers(&mut list);
+            list
+        }),
         conflicts: Vec::new(),
+        client: ClientClaims::default(),
+        route_names: Vec::new(),
         known: Default::default(),
     };
     Some(metadata)
@@ -531,6 +559,7 @@ pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<Prov
 impl ProviderModelMetadata {
     pub(crate) fn parameters(&self) -> ModelParameters {
         ModelParameters {
+            force: false,
             context_window: self.context_window,
             max_context_window: self.max_context_window,
             max_output_tokens: self.max_output_tokens,
@@ -657,6 +686,8 @@ pub(crate) fn fallback_metadata(id: &str) -> ProviderModelMetadata {
         prefer_websockets: Some(false),
         service_tiers: Some(Vec::new()),
         conflicts: Vec::new(),
+        client: ClientClaims::default(),
+        route_names: Vec::new(),
         known: Default::default(),
     }
 }
@@ -679,8 +710,9 @@ pub(crate) fn aggregate_metadata(
         .as_ref()
         .is_some_and(Vec::is_empty)
     {
-        aggregate.reasoning_levels = Some(vec!["none".into()]);
-        aggregate.default_reasoning_level = Some("none".into());
+        aggregate.conflicts.push("reasoningLevels".into());
+        aggregate.default_reasoning_level = None;
+        aggregate.known.remove("defaultReasoningLevel");
     }
     if let (Some(context), Some(max_context)) =
         (aggregate.context_window, aggregate.max_context_window)
@@ -728,7 +760,10 @@ pub(crate) fn complete_metadata(
         metadata.reasoning_levels = defaults.reasoning_levels;
     }
     if metadata.default_reasoning_level.is_none() {
-        metadata.default_reasoning_level = defaults.default_reasoning_level;
+        metadata.default_reasoning_level = metadata
+            .reasoning_levels
+            .as_ref()
+            .and_then(|levels| levels.first().cloned());
     }
     if metadata.input_modalities.is_none() {
         metadata.input_modalities = defaults.input_modalities;
@@ -946,7 +981,9 @@ impl ModelCatalogScheduler {
             crate::catalog_reference::hydrate(&dir);
             engine.hydrate_route_metadata(&dir);
             if let Ok(bytes) = dir.load_model_catalog("codex_client_models.json")
+                && bytes.len() <= MAX_METADATA_BYTES
                 && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && validate_codex_metadata(&value).is_ok()
                 && let Ok(revision) = codex_client_catalog::replace_templates(&value)
                 && let Ok(mut current) = status.write()
             {
@@ -955,7 +992,9 @@ impl ModelCatalogScheduler {
                     revision_for(&dir, "models.json").unwrap_or(1);
             }
             if let Ok(bytes) = dir.load_model_catalog("models.json")
+                && bytes.len() <= MAX_METADATA_BYTES
                 && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && validate_models_metadata(&value).is_ok()
                 && replace_provider_metadata(&value).is_ok()
                 && let Ok(mut current) = status.write()
             {
@@ -1367,14 +1406,23 @@ fn validate_models_metadata(value: &Value) -> Result<(), String> {
             }
         }
     }
+    if object
+        .values()
+        .filter_map(Value::as_array)
+        .map(Vec::len)
+        .sum::<usize>()
+        > MAX_METADATA_ITEMS
+    {
+        return Err("模型数量超限".into());
+    }
     parse_provider_metadata(value)?;
     validate_json_strings(value, 0)?;
     Ok(())
 }
 
 fn validate_json_strings(value: &Value, count: usize) -> Result<(), String> {
-    if count > MAX_METADATA_ITEMS {
-        return Err("模型数量超限".into());
+    if count > 64 {
+        return Err("元数据嵌套过深".into());
     }
     match value {
         Value::String(text) => {
@@ -1420,7 +1468,7 @@ pub(crate) fn validate_codex_metadata(value: &Value) -> Result<(), String> {
             .map(str::trim)
             .filter(|slug| !slug.is_empty())
             .ok_or_else(|| "Codex 模型缺少 slug".to_string())?;
-        if !slugs.insert(slug.to_string()) {
+        if !valid_model_id(slug) || !slugs.insert(slug.to_ascii_lowercase()) {
             return Err(format!("Codex 模型 slug 重复: {slug}"));
         }
         let context = object
@@ -1439,6 +1487,13 @@ pub(crate) fn validate_codex_metadata(value: &Value) -> Result<(), String> {
             .and_then(Value::as_array)
             .filter(|levels| !levels.is_empty())
             .ok_or_else(|| format!("{slug} reasoning levels 不能为空"))?;
+        if levels.len() > 32
+            || levels
+                .iter()
+                .any(|l| !l["effort"].as_str().is_some_and(|s| valid_token(s, 32)))
+        {
+            return Err(format!("{slug} 推理档位格式无效"));
+        }
         let default = object
             .get("default_reasoning_level")
             .and_then(Value::as_str)
@@ -1943,7 +1998,7 @@ pub fn extract_models(value: &Value) -> Vec<String> {
         }
         if let Some(model) = value.as_str() {
             let model = model.trim();
-            if !model.is_empty() {
+            if valid_model_id(model) {
                 models.push(model.to_string());
             }
             return;
@@ -1993,6 +2048,7 @@ pub fn extract_models(value: &Value) -> Vec<String> {
 
     let mut models = Vec::new();
     visit(value, &mut models, 0);
+    models.retain(|s| valid_model_id(s));
     models.sort();
     models.dedup();
     models.truncate(MAX_MODEL_CATALOG_ITEMS);

@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ModelParameters {
     var displayFields: [String: String] {
-        ["contextWindow": contextWindow.map(String.init), "maxContextWindow": maxContextWindow.map(String.init),
+        ["force": force == true ? "true" : nil, "contextWindow": contextWindow.map(String.init), "maxContextWindow": maxContextWindow.map(String.init),
          "maxOutputTokens": maxOutputTokens.map(String.init), "reasoningLevels": reasoningLevels?.joined(separator: ","),
          "defaultReasoningLevel": defaultReasoningLevel, "inputModalities": inputModalities?.joined(separator: ","),
          "outputModalities": outputModalities?.joined(separator: ",")].compactMapValues { $0 }
@@ -11,7 +11,7 @@ extension ModelParameters {
 
     static func readFields(_ fields: [String: String]) throws -> ModelParameters? {
         let values = fields.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.value.isEmpty }
-        guard !values.isEmpty else { return nil }
+        guard values.keys.contains(where: { $0 != "force" }) else { return nil }
         func number(_ key: String) throws -> Int? {
             guard let text = values[key] else { return nil }
             guard let n = Int(text), n > 0, n <= Int32.max else { throw AppModelError.invalidInput("窗口及输出上限须为正整数") }
@@ -21,6 +21,7 @@ extension ModelParameters {
             values[key]?.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         }
         var result = ModelParameters()
+        result.force = values["force"] == "true" ? true : nil
         result.contextWindow = try number("contextWindow")
         result.maxContextWindow = try number("maxContextWindow")
         result.maxOutputTokens = try number("maxOutputTokens")
@@ -28,6 +29,13 @@ extension ModelParameters {
         result.defaultReasoningLevel = values["defaultReasoningLevel"]?.lowercased()
         result.inputModalities = list("inputModalities")
         result.outputModalities = list("outputModalities")
+        if let levels = result.reasoningLevels {
+            guard !levels.isEmpty, levels.count <= 32, Set(levels).count == levels.count,
+                  levels.allSatisfy({ ReasoningEffort(rawValue: $0) != nil }) else { throw AppModelError.invalidInput("推理档位格式无效或重复") }
+        }
+        if let level = result.defaultReasoningLevel, ReasoningEffort(rawValue: level) == nil || result.reasoningLevels?.contains(level) == false {
+            throw AppModelError.invalidInput("默认档位不在支持列表中")
+        }
         return result
     }
 }
@@ -55,6 +63,17 @@ struct CatalogParametersEditor: View {
                         }
                     }
                 }
+                if let detail {
+                    Text("入口速度：\(tierLabel(detail.serviceTiers)) · Responses 共同速度：\(tierLabel(detail.effectiveTiers))")
+                    if let effective = detail.effectiveParameters {
+                        Text("Responses 有效参数：上下文 \(effective.displayFields["contextWindow"] ?? "未知") · 最大输出 \(effective.displayFields["maxOutputTokens"] ?? "未知") · 推理 \(detail.effectiveEfforts.map { $0.isEmpty ? "无共同档位" : $0.joined(separator: "、") } ?? "未知")")
+                    }
+                    ForEach(detail.routeNotes ?? [], id: \.self) { note in Text(note).foregroundStyle(.orange) }
+                }
+                Toggle("强制覆盖上游声明（可能导致请求失败，不会开通权限）", isOn: Binding(
+                    get: { parameters["force"] == "true" },
+                    set: { parameters["force"] = $0 ? "true" : nil }
+                ))
                 if let ref = detail?.reference {
                     Text("\(ref.source) 参考（非部署保证）：输入 \(ref.spec.parameters.displayFields["inputModalities"] ?? "未知") · 输出 \(ref.spec.parameters.displayFields["outputModalities"] ?? "未知") · 推理 \(ref.spec.reasoning.map { $0 ? "支持" : "不支持" } ?? "未知")")
                 }
@@ -67,5 +86,53 @@ struct CatalogParametersEditor: View {
                 }
             }.font(.caption).padding(.top, 6)
         }.onAppear { if !model.modelCatalogBusy { model.refreshModelCatalogStatus() } }
+    }
+}
+
+private func tierLabel(_ tiers: [String]?) -> String {
+    guard let tiers else { return "未知" }
+    return tiers.isEmpty ? "无" : tiers.map { ["priority": "Fast", "ultrafast": "Ultrafast"][$0] ?? $0 }.joined(separator: "、")
+}
+
+func catalogEffort(_ value: String) throws -> ReasoningEffort? {
+    guard !value.isEmpty else { return nil }
+    guard let effort = ReasoningEffort(rawValue: value) else { throw AppModelError.invalidInput("推理档位格式无效") }
+    return effort
+}
+
+struct CatalogEffortChoice: View {
+    @ObservedObject var model: AppModel
+    let endpointID: String
+    let pattern: String
+    @Binding var choice: String
+    var manualLevels: String?
+
+    private var levels: [String]? {
+        if let text = manualLevels, !text.isEmpty {
+            return text.split(separator: ",").compactMap {
+                ReasoningEffort(rawValue: $0.trimmingCharacters(in: .whitespaces))?.rawValue
+            }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        }
+        let row = model.modelCatalogStatus?.modelDetails.first {
+            (endpointID.isEmpty || $0.endpointID == endpointID) && $0.clientPattern == pattern
+        }
+        if endpointID.isEmpty { return row?.effectiveEfforts }
+        return row?.sources["reasoningLevels"] == nil ? nil : row?.parameters.reasoningLevels
+    }
+
+    var body: some View {
+        Group {
+            if let levels {
+                Picker("推理档位", selection: $choice) {
+                    Text("跟随原请求").tag("")
+                    if !choice.isEmpty && !levels.contains(choice) { Text("\(choice)（未列出）").tag(choice) }
+                    ForEach(levels, id: \.self) { level in
+                        Text(level).tag(level)
+                    }
+                }.labelsHidden()
+            } else {
+                TextField("未提供档位，留空跟随原请求", text: $choice)
+            }
+        }.onAppear { if model.modelCatalogStatus == nil && !model.modelCatalogBusy { model.refreshModelCatalogStatus() } }
     }
 }

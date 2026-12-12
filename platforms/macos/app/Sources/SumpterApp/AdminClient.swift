@@ -1928,6 +1928,8 @@ public enum AdminWire {
         public let parameters: ModelParameters
         public let conflicts: [String]
         public let reference: Reference?
+        public let serviceTiers, effectiveTiers, routeNotes, effectiveEfforts: [String]?
+        public let effectiveParameters: ModelParameters?
     }
 
     public struct ModelCatalogStatusResponse: Decodable, Equatable, Sendable {

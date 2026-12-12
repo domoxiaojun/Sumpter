@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// CPA / CLIProxyAPI 兼容的 reasoning effort 档位(模型名后缀 `model(high)`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String", into = "String")]
 pub enum ReasoningEffort {
     None,
     Auto,
@@ -17,9 +17,46 @@ pub enum ReasoningEffort {
     Max,
     Ultra,
     Persistent,
+    Other(ExtensionEffort),
+}
+
+/// Bounded wire identifier; it cannot be confused with an arbitrary model suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionEffort([u8; 32]);
+
+pub fn valid_token(s: &str, max: usize) -> bool {
+    s.len() <= max
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl TryFrom<String> for ReasoningEffort {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::from_wire(&s).ok_or("invalid reasoning effort")
+    }
+}
+impl From<ReasoningEffort> for String {
+    fn from(value: ReasoningEffort) -> Self {
+        value.as_str().to_owned()
+    }
 }
 
 impl ReasoningEffort {
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        if !valid_token(raw, 32) {
+            return None;
+        }
+        let normalized = raw.to_ascii_lowercase();
+        Self::parse(&normalized).or_else(|| {
+            let mut bytes = [0; 32];
+            bytes[..normalized.len()].copy_from_slice(normalized.as_bytes());
+            Some(Self::Other(ExtensionEffort(bytes)))
+        })
+    }
+
+    // Bare model names and cross-protocol translations require a known meaning.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "none" => Some(Self::None),
@@ -36,7 +73,7 @@ impl ReasoningEffort {
         }
     }
 
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::None => "none",
             Self::Auto => "auto",
@@ -48,6 +85,9 @@ impl ReasoningEffort {
             Self::Max => "max",
             Self::Ultra => "ultra",
             Self::Persistent => "persistent",
+            Self::Other(ExtensionEffort(bytes)) => std::str::from_utf8(bytes)
+                .expect("ASCII effort")
+                .trim_end_matches('\0'),
         }
     }
 }
@@ -165,6 +205,16 @@ mod tests {
         assert_eq!(reasoning_effort("m(XHIGH)"), Some(ReasoningEffort::Xhigh));
         assert_eq!(reasoning_effort("m (max)"), Some(ReasoningEffort::Max));
         assert_eq!(reasoning_effort("m(none)"), Some(ReasoningEffort::None));
+    }
+
+    #[test]
+    fn effort_extensions_are_bounded_and_round_trip() {
+        let effort: ReasoningEffort = serde_json::from_str(r#""future-v2""#).unwrap();
+        assert_eq!(serde_json::to_string(&effort).unwrap(), r#""future-v2""#);
+        assert_eq!(clean("demo(future-v2)"), "demo(future-v2)");
+        for bad in ["", "a b", "oops\n", "(", "bad/name", &"x".repeat(33)] {
+            assert!(ReasoningEffort::from_wire(bad).is_none());
+        }
     }
 
     #[test]

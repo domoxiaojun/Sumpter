@@ -380,7 +380,7 @@ pub fn build_outbound(
     // 本会话上一轮真实收到的 Gemini assistant parts(含签名);只在目标是 Gemini
     // 时用得上。
     gemini_replay: Option<&bridge_gemini::GeminiReplay>,
-) -> OutboundBuild {
+) -> Result<OutboundBuild, bridge::TranslationError> {
     build_outbound_with_json(
         endpoint,
         request,
@@ -409,7 +409,7 @@ pub(crate) fn build_outbound_with_json(
     passthrough: Option<PassthroughRequest<'_>>,
     gemini_replay: Option<&bridge_gemini::GeminiReplay>,
     parsed_json: Option<&Value>,
-) -> OutboundBuild {
+) -> Result<OutboundBuild, bridge::TranslationError> {
     build_outbound_with_history_and_json(
         endpoint,
         request,
@@ -438,7 +438,7 @@ pub(crate) fn build_outbound_with_history_and_json(
     gemini_replay: &[bridge_gemini::GeminiReplay],
     legacy_gemini: bool,
     parsed_json: Option<&Value>,
-) -> OutboundBuild {
+) -> Result<OutboundBuild, bridge::TranslationError> {
     let raw_passthrough = passthrough.as_ref().is_some_and(|request| {
         matches!(
             request.kind,
@@ -617,7 +617,7 @@ pub(crate) fn build_outbound_with_history_and_json(
             openai_resource_path(&base_path, inbound_path_and_query)
         };
         apply_endpoint_custom_headers(&mut headers, &endpoint.custom_headers);
-        return OutboundBuild {
+        return Ok(OutboundBuild {
             request: OutboundRequest {
                 method: inbound_method.to_string(),
                 base_url: endpoint.base_url.clone(),
@@ -644,15 +644,29 @@ pub(crate) fn build_outbound_with_history_and_json(
                         &endpoint.upstream_model,
                         passthrough.content_type,
                         passthrough.kind,
+                        endpoint.effort_override.or_else(|| {
+                            parsed_json
+                                .and_then(|body| body["model"].as_str())
+                                .and_then(model_name::reasoning_effort)
+                        }),
                         parsed_json.filter(|_| passthrough.kind != PassthroughKind::AlphaSearch),
                     )
                 },
                 keep_alive: endpoint.keep_alive,
             },
             effort,
-        };
+        });
     }
 
+    let tier = translation_controls(endpoint, request, parsed_json)?;
+    let encode = |mut body: Value| -> Result<Bytes, bridge::TranslationError> {
+        if let Some(tier) = tier {
+            body["service_tier"] = json!(tier);
+        }
+        crate::ingress::to_vec(&body).map(Bytes::from).map_err(|_| {
+            bridge::TranslationError::InvalidInput("cannot encode translated body".into())
+        })
+    };
     let (path, body) = match protocol {
         ProviderProtocol::Anthropic => {
             set_default_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
@@ -694,15 +708,12 @@ pub(crate) fn build_outbound_with_history_and_json(
             set_header(&mut headers, "accept", "text/event-stream");
             (
                 openai_suffix_path(&base_path, "/chat/completions"),
-                Bytes::from(
-                    crate::ingress::to_vec(&bridge::make_openai_chat_body(
-                        request,
-                        &endpoint.upstream_model,
-                        effort,
-                        server_retrieval,
-                    ))
-                    .unwrap_or_default(),
-                ),
+                encode(bridge::make_openai_chat_body(
+                    request,
+                    &endpoint.upstream_model,
+                    effort,
+                    server_retrieval,
+                ))?,
             )
         }
         ProviderProtocol::OpenAIResponses => {
@@ -713,10 +724,7 @@ pub(crate) fn build_outbound_with_history_and_json(
                 effort,
                 server_retrieval,
             );
-            (
-                openai_suffix_path(&base_path, "/responses"),
-                Bytes::from(crate::ingress::to_vec(&body).unwrap_or_default()),
-            )
+            (openai_suffix_path(&base_path, "/responses"), encode(body)?)
         }
         ProviderProtocol::Gemini => {
             // 仅转换面选择 API。原生请求在上面按客户端指定的路径转发。
@@ -727,8 +735,7 @@ pub(crate) fn build_outbound_with_history_and_json(
                 .unwrap_or(&endpoint.upstream_model);
             let level = effort.or_else(|| bridge::output_config_effort(request));
             let body =
-                bridge_gemini::try_make_gemini_body_with_history(request, level, gemini_replay)
-                    .unwrap_or_default();
+                bridge_gemini::try_make_gemini_body_with_history(request, level, gemini_replay)?;
             let (path, body) = if !legacy_gemini
                 && let Some(interaction) = bridge_gemini::make_interaction(&body, model, level)
             {
@@ -745,15 +752,12 @@ pub(crate) fn build_outbound_with_history_and_json(
                     body,
                 )
             };
-            (
-                path,
-                Bytes::from(crate::ingress::to_vec(&body).unwrap_or_default()),
-            )
+            (path, encode(body)?)
         }
     };
 
     apply_endpoint_custom_headers(&mut headers, &endpoint.custom_headers);
-    OutboundBuild {
+    Ok(OutboundBuild {
         request: OutboundRequest {
             method: inbound_method.to_string(),
             base_url: endpoint.base_url.clone(),
@@ -765,7 +769,46 @@ pub(crate) fn build_outbound_with_history_and_json(
             keep_alive: endpoint.keep_alive,
         },
         effort,
+    })
+}
+
+/// Only bridge controls with an equivalent wire meaning. Native requests are
+/// opaque; an unknown service tier must never silently become standard speed.
+pub(crate) fn translation_controls<'a>(
+    endpoint: &PlannedEndpoint,
+    request: &'a RoutingRequest,
+    original: Option<&'a Value>,
+) -> Result<Option<&'a str>, bridge::TranslationError> {
+    use ProviderProtocol::{OpenAI, OpenAIResponses};
+    if endpoint.source_format == endpoint.protocol {
+        return Ok(None);
     }
+    let raw = original.and_then(Value::as_object).unwrap_or(&request.raw);
+    let level = endpoint
+        .effort_override
+        .or_else(|| model_name::reasoning_effort(&request.model))
+        .or_else(|| bridge::output_config_effort(request));
+    if matches!(
+        level,
+        Some(ReasoningEffort::Persistent | ReasoningEffort::Other(_))
+    ) {
+        return Err(bridge::TranslationError::UnsupportedField(
+            "reasoning.effort".into(),
+        ));
+    }
+    if let Some(value) = raw.get("service_tier").filter(|v| !v.is_null()) {
+        if matches!(
+            (endpoint.source_format, endpoint.protocol),
+            (OpenAI, OpenAIResponses) | (OpenAIResponses, OpenAI)
+        ) && let Some(tier @ ("priority" | "auto" | "default" | "flex")) = value.as_str()
+        {
+            return Ok(Some(tier));
+        }
+        return Err(bridge::TranslationError::UnsupportedField(
+            "service_tier".into(),
+        ));
+    }
+    Ok(None)
 }
 
 pub fn apply_user_agent(
@@ -827,6 +870,7 @@ fn rewrite_passthrough_model(
     upstream_model: &str,
     content_type: Option<&str>,
     kind: PassthroughKind,
+    effort: Option<ReasoningEffort>,
     parsed_json: Option<&Value>,
 ) -> Bytes {
     let envelope_prefix = sumpter_core::thinking_compat::REASONING_ENVELOPE_PREFIX.as_bytes();
@@ -879,7 +923,9 @@ fn rewrite_passthrough_model(
             .then(|| original.pointer("/session/model").and_then(Value::as_str))
             .flatten()
     });
-    if !may_sanitize_responses && model == Some(upstream_model) {
+    let effort =
+        effort.filter(|_| matches!(kind, PassthroughKind::Responses | PassthroughKind::Chat));
+    if effort.is_none() && !may_sanitize_responses && model == Some(upstream_model) {
         return raw.clone();
     }
     let mut value = original.into_owned();
@@ -951,7 +997,20 @@ fn rewrite_passthrough_model(
                     .get("model")
                     .and_then(Value::as_str)
                     .is_some_and(|model| model == upstream_model);
-            if model_unchanged && !sanitized {
+            if let Some(level) = effort {
+                if kind == PassthroughKind::Chat {
+                    object.insert("reasoning_effort".into(), json!(level.as_str()));
+                } else {
+                    let reasoning = object.entry("reasoning").or_insert_with(|| json!({}));
+                    if reasoning.is_null() {
+                        *reasoning = json!({});
+                    }
+                    if let Some(reasoning) = reasoning.as_object_mut() {
+                        reasoning.insert("effort".into(), json!(level.as_str()));
+                    }
+                }
+            }
+            if model_unchanged && !sanitized && effort.is_none() {
                 return raw.clone();
             }
             if !upstream_model.is_empty() {
@@ -1689,7 +1748,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&with_client, "user-agent"), vec!["client/1"]);
         let without_client = build_outbound(
             &endpoint,
@@ -1701,7 +1761,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             header(&without_client, "user-agent"),
             vec!["custom-anthropic/1"]
@@ -1729,7 +1790,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&build, "user-agent"), vec!["gateway/2"]);
     }
 
@@ -1823,7 +1885,8 @@ mod tests {
                     stream: false,
                 }),
                 None,
-            );
+            )
+            .unwrap();
             assert_eq!(build.request.method, "PUT");
             assert_eq!(
                 build.request.path_and_query,
@@ -1880,7 +1943,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&build, "authorization"), vec!["Bearer cpa-key"]);
         assert!(header(&build, "x-api-key").is_empty());
     }
@@ -1925,7 +1989,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         // 直接钉死黑名单常量:从名单里摘掉任一项都会立刻红,等价于负向验证。
         for name in [
             "x-sumpter-project",
@@ -1987,7 +2052,8 @@ mod tests {
                     stream: false,
                 }),
                 None,
-            );
+            )
+            .unwrap();
             assert!(header(&build, "x-sumpter-future-private").is_empty());
             assert!(header(&build, "x-goog-api-key").is_empty());
             assert_eq!(header(&build, "x-public-test"), vec!["keep"]);
@@ -2020,7 +2086,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&build, "user-agent"), vec!["some-other-client/1.0"]); // 透传
         assert_eq!(header(&build, "content-type"), vec!["application/json"]); // 恰一份
         assert_eq!(header(&build, "authorization"), vec!["Bearer sk-key"]);
@@ -2046,7 +2113,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&build, "anthropic-version"), vec!["2023-06-01"]);
         assert_eq!(
             header(&build, "anthropic-dangerous-direct-browser-access"),
@@ -2085,7 +2153,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&build, "anthropic-version"), vec!["2023-06-01"]);
         assert_eq!(
             header(&build, "anthropic-dangerous-direct-browser-access"),
@@ -2125,7 +2194,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             header(&build, "user-agent"),
             vec!["claude-cli/2.1.280 (external, cli)"]
@@ -2166,7 +2236,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             header(&build, "anthropic-beta"),
             vec![
@@ -2187,7 +2258,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             header(&build, "anthropic-beta"),
             vec![
@@ -2218,7 +2290,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let sent = header(&build, "anthropic-beta");
         assert_eq!(sent.len(), 1, "只发一份 anthropic-beta");
         let tokens: Vec<&str> = sent[0].split(',').collect();
@@ -2263,7 +2336,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let tokens: Vec<&str> = header(&build, "anthropic-beta")[0].split(',').collect();
         assert!(tokens.contains(&"context-1m-2025-08-07"));
         assert_eq!(
@@ -2297,7 +2371,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let tokens: Vec<&str> = header(&build, "anthropic-beta")[0].split(',').collect();
         assert!(
             tokens
@@ -2329,7 +2404,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(body["model"], "up-model");
         assert_eq!(body["thinking"]["type"], "enabled");
@@ -2349,7 +2425,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert!(body.get("thinking").is_none());
 
@@ -2368,7 +2445,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(body["thinking"], json!({"type": "adaptive"}));
     }
@@ -2393,7 +2471,8 @@ mod tests {
             RequestPurpose::WebSearch,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(body["model"], "opaque-upstream-alias");
         assert_eq!(body["tool_choice"], json!({"type": "any"}));
@@ -2409,7 +2488,8 @@ mod tests {
             RequestPurpose::WebSearch,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(
             body["tool_choice"],
@@ -2427,7 +2507,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(
             body["tool_choice"],
@@ -2461,7 +2542,8 @@ mod tests {
                     purpose,
                     None,
                     None,
-                );
+                )
+                .unwrap();
                 let body: Value = serde_json::from_slice(&build.request.body).unwrap();
                 match protocol {
                     ProviderProtocol::Anthropic => {
@@ -2509,7 +2591,8 @@ mod tests {
             RequestPurpose::WebFetch,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert!(body.get("tools").is_none());
         assert!(body.get("tool_choice").is_none());
@@ -2551,7 +2634,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(body["thinking"], json!({"type": "adaptive"}));
         assert_eq!(body["output_config"]["effort"], "high");
@@ -2578,7 +2662,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert!(body.get("thinking").is_none());
         assert!(body.get("output_config").is_none());
@@ -2600,7 +2685,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(body["thinking"], json!({"type": "adaptive"}));
         assert!(body.get("output_config").is_none());
@@ -2627,7 +2713,8 @@ mod tests {
                 RequestPurpose::Classifier,
                 None,
                 None,
-            );
+            )
+            .unwrap();
             assert_eq!(build.effort, Some(ReasoningEffort::High));
             let body: Value = serde_json::from_slice(&build.request.body).unwrap();
             match protocol {
@@ -2664,7 +2751,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(build.request.path_and_query, "/v1/chat/completions");
         assert_eq!(header(&build, "accept"), vec!["text/event-stream"]);
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
@@ -2683,7 +2771,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(build.request.path_and_query, "/v1/chat/completions");
 
         ep.protocol = ProviderProtocol::OpenAIResponses;
@@ -2698,7 +2787,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(build.request.path_and_query, "/v1/responses");
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert!(body.get("input").is_some());
@@ -2768,7 +2858,8 @@ mod tests {
                     purpose,
                     None,
                     None,
-                );
+                )
+                .unwrap();
                 let body: Value = serde_json::from_slice(&built.request.body).unwrap();
                 assert_eq!(body["model"], "provider/opaque-model");
                 match protocol {
@@ -2821,7 +2912,8 @@ mod tests {
                 stream: true,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             built.request.path_and_query,
             "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
@@ -2866,7 +2958,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             build.request.path_and_query,
             "/v1/videos/video_123/content?variant=video"
@@ -2901,7 +2994,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(header(&build, "accept"), vec!["application/sdp"]);
         assert_eq!(header(&build, "content-type"), vec!["application/sdp"]);
         assert_eq!(build.request.body.as_ref(), b"v=0\r\n");
@@ -2929,7 +3023,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             build.request.path_and_query,
             "/v1/realtime/calls?model=up-model&voice=alloy"
@@ -2949,7 +3044,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(leaked.request.path_and_query, "/v1/realtime?model=up-model");
         let body: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(body["session"]["model"], "up-model");
@@ -3047,7 +3143,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(build.request.body.as_ref(), raw);
         assert!(header(&build, "content-type").is_empty());
     }
@@ -3083,7 +3180,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             header(&build, "accept"),
             vec!["application/vnd.one", "application/vnd.two"]
@@ -3118,7 +3216,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             build.request.path_and_query,
             "/apps/anthropic/v1/messages?beta=true"
@@ -3168,7 +3267,8 @@ mod tests {
                 stream: false,
             }),
             None,
-        );
+        )
+        .unwrap();
         let forwarded: Value = serde_json::from_slice(&build.request.body).unwrap();
         let input = forwarded["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
@@ -3204,7 +3304,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let forwarded: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert_eq!(
             forwarded["messages"][1]["content"],
@@ -3236,7 +3337,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let forwarded: Value = serde_json::from_slice(&build.request.body).unwrap();
         assert!(forwarded.get("_sumpter_reasoning_summary").is_none());
         assert_eq!(forwarded["output_config"], json!({"effort": "high"}));
@@ -3257,7 +3359,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         let forwarded_only: Value = serde_json::from_slice(&build_only.request.body).unwrap();
         assert!(forwarded_only.get("output_config").is_none());
     }
@@ -3287,7 +3390,8 @@ mod tests {
             RequestPurpose::Standard,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(build.request.proxy_url, "socks5h://127.0.0.1:1080");
         let org_headers: Vec<&str> = build
             .request

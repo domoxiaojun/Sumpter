@@ -199,31 +199,42 @@ public enum ThinkingMode: String, Codable, Sendable, CaseIterable {
 
 /// CPA / CLIProxyAPI 兼容的 reasoning effort 档位(模型名后缀 `model(high)`)。
 /// 对齐 Rust `ReasoningEffort`，包含 Codex 扩展档位。
-public enum ReasoningEffort: String, Codable, Sendable, CaseIterable {
-    case none
-    case auto
-    case minimal
-    case low
-    case medium
-    case high
-    case xhigh
-    case max
-    case ultra
-    case persistent
+public struct ReasoningEffort: RawRepresentable, Codable, Hashable, Sendable, CaseIterable {
+    public let rawValue: String
 
-    public var displayName: String {
-        switch self {
-        case .none: return "关闭推理"
-        case .auto: return "自动"
-        case .minimal: return "最低"
-        case .low: return "低"
-        case .medium: return "中"
-        case .high: return "高"
-        case .xhigh: return "很高"
-        case .max: return "最高"
-        case .ultra: return "极致"
-        case .persistent: return "持续工作（Persistent）"
+    public init?(rawValue: String) {
+        guard rawValue.utf8.count <= 32, rawValue.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_.-]*\z"#, options: .regularExpression) != nil else { return nil }
+        self.rawValue = rawValue.lowercased()
+    }
+
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        guard let level = Self(rawValue: try value.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "无效的推理档位")
         }
+        self = level
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+
+    public static let none = Self(rawValue: "none")!
+    public static let auto = Self(rawValue: "auto")!
+    public static let minimal = Self(rawValue: "minimal")!
+    public static let low = Self(rawValue: "low")!
+    public static let medium = Self(rawValue: "medium")!
+    public static let high = Self(rawValue: "high")!
+    public static let xhigh = Self(rawValue: "xhigh")!
+    public static let max = Self(rawValue: "max")!
+    public static let ultra = Self(rawValue: "ultra")!
+    public static let persistent = Self(rawValue: "persistent")!
+
+    public static let allCases: [Self] = [.none, .auto, .minimal, .low, .medium, .high, .xhigh, .max, .ultra, .persistent]
+    public var displayName: String {
+        ["none": "关闭推理", "auto": "自动", "minimal": "最低", "low": "低", "medium": "中", "high": "高",
+         "xhigh": "很高", "max": "最高", "ultra": "极致", "persistent": "持续工作"][rawValue] ?? rawValue
     }
 }
 
@@ -634,6 +645,7 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
 
 /// 入口自带的模型映射:客户端模型 → 上游模型,附带 thinking / 1M / 首个超时。
 public struct ModelParameters: Codable, Hashable, Sendable {
+    public var force: Bool?
     public var contextWindow: Int?
     public var maxContextWindow: Int?
     public var maxOutputTokens: Int?
@@ -1687,7 +1699,7 @@ public enum ModelName {
             let raw = String(cleaned[rawStart..<rawEnd])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            if let effort = ReasoningEffort(rawValue: raw) {
+            if let effort = ReasoningEffort(rawValue: raw), ReasoningEffort.allCases.contains(effort) {
                 let base = String(cleaned[..<open])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 return Parsed(baseName: base, effort: effort)

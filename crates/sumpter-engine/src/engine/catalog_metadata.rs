@@ -45,7 +45,7 @@ impl Resolved {
         // A route-specific window without an extended limit must not inherit a larger public maximum.
         if p.context_window.is_some()
             && p.max_context_window.is_none()
-            && matches!(source, "上游" | "手动")
+            && matches!(source, "上游" | "手动限制" | "强制覆盖")
         {
             m.max_context_window = p.context_window;
             self.sources.insert("maxContextWindow", source);
@@ -96,7 +96,10 @@ impl<'a> Resolver<'a> {
         }
         raw
     }
-    fn claims(&self, endpoint: &Endpoint) -> Option<&BTreeMap<String, RouteCapabilities>> {
+    pub(super) fn claims(
+        &self,
+        endpoint: &Endpoint,
+    ) -> Option<&BTreeMap<String, RouteCapabilities>> {
         self.ledger
             .get(&endpoint.id)
             .filter(|(fp, _)| *fp == endpoint_fingerprint(endpoint))
@@ -144,10 +147,10 @@ impl<'a> Resolver<'a> {
         base.max_output_tokens = result.metadata.max_output_tokens;
         base.conflicts.extend(result.metadata.conflicts);
         result.metadata = base;
-        if let Some(route) = self
+        let route = self
             .claims(endpoint)
-            .and_then(|claims| claims.get(upstream))
-        {
+            .and_then(|claims| claims.get(upstream));
+        if let Some(route) = route {
             // Older CPA catalogs whitelist efforts only through Ultra. Restore
             // exactly the missing final Codex level, never an arbitrary union.
             let restore_persistent = route.cpa_filtered_efforts
@@ -178,7 +181,9 @@ impl<'a> Resolver<'a> {
                     .reasoning_levels
                     .get_or_insert_default()
                     .push("persistent".into());
-                result.sources.insert("reasoningLevels", "上游 + Codex");
+                result
+                    .sources
+                    .insert("reasoningLevels", "上游 + Codex 推断");
             }
             let m = &mut result.metadata;
             m.source = MetadataSource::EndpointCatalog;
@@ -190,21 +195,98 @@ impl<'a> Resolver<'a> {
             }
         }
         if let Some(p) = &mapping.metadata_overrides {
-            result.overlay(p, "手动");
+            let mut manual = p.clone();
+            if let Some(levels) = &mut manual.reasoning_levels {
+                for level in levels {
+                    level.make_ascii_lowercase();
+                }
+            }
+            if let Some(level) = &mut manual.default_reasoning_level {
+                level.make_ascii_lowercase();
+            }
+            if !p.force
+                && let Some(route) = route
+            {
+                let limits = &route.parameters;
+                let max = limits.max_context_window.or(limits.context_window);
+                for (field, requested, limit) in [
+                    (
+                        "contextWindow",
+                        &mut manual.context_window,
+                        limits.context_window.or(max),
+                    ),
+                    ("maxContextWindow", &mut manual.max_context_window, max),
+                    (
+                        "maxOutputTokens",
+                        &mut manual.max_output_tokens,
+                        limits.max_output_tokens,
+                    ),
+                ] {
+                    if let (Some(value), Some(limit)) = (*requested, limit)
+                        && value > limit
+                    {
+                        *requested = None;
+                        result
+                            .metadata
+                            .conflicts
+                            .push(format!("{field} 超过上游限制，未应用"));
+                    }
+                }
+                for (field, requested, allowed) in [
+                    (
+                        "reasoningLevels",
+                        &mut manual.reasoning_levels,
+                        &limits.reasoning_levels,
+                    ),
+                    (
+                        "inputModalities",
+                        &mut manual.input_modalities,
+                        &limits.input_modalities,
+                    ),
+                    (
+                        "outputModalities",
+                        &mut manual.output_modalities,
+                        &limits.output_modalities,
+                    ),
+                ] {
+                    if let (Some(values), Some(allowed)) = (requested.as_mut(), allowed) {
+                        let before = values.len();
+                        values.retain(|s| allowed.contains(s));
+                        if values.len() != before {
+                            result
+                                .metadata
+                                .conflicts
+                                .push(format!("{field} 已按上游限制收窄"));
+                        }
+                        if values.is_empty() {
+                            *requested = None;
+                        }
+                    }
+                }
+            }
+            result.overlay(
+                &manual,
+                if p.force {
+                    "强制覆盖"
+                } else {
+                    "手动限制"
+                },
+            );
         }
         let m = &mut result.metadata;
         if let Some(levels) = &mut m.reasoning_levels {
-            levels.retain(|s| sumpter_core::model_name::ReasoningEffort::parse(s).is_some());
-            if levels.is_empty() {
-                levels.push("none".into());
-            }
+            levels.retain(|s| sumpter_core::model_name::valid_token(s, 32));
             if !m
                 .default_reasoning_level
                 .as_ref()
                 .is_some_and(|s| levels.contains(s))
             {
                 m.default_reasoning_level = levels.first().cloned();
-                result.sources.insert("defaultReasoningLevel", "按档位推导");
+                if levels.is_empty() {
+                    result.sources.remove("defaultReasoningLevel");
+                } else {
+                    result.sources.insert("defaultReasoningLevel", "按档位推导");
+                }
             }
         } else {
             m.default_reasoning_level = None;
@@ -234,10 +316,98 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// Explain actual fallback restrictions without exposing endpoint names in /v1/models.
+pub(super) fn route_notes(
+    rows: &[ProviderModelMetadata],
+    selected: &[(String, bool, Option<&[String]>)],
+) -> Vec<String> {
+    if selected.is_empty()
+        || rows.len() < 2 && !selected.iter().any(|(_, translated, _)| *translated)
+    {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    for (i, (row, (name, translated, tiers))) in rows.iter().zip(selected).enumerate() {
+        let mut reasons = Vec::new();
+        if *translated {
+            reasons.push("跨协议，不能声明原生速度和专用档位".to_owned());
+        }
+        macro_rules! limit {
+            ($field:ident, $key:literal, $label:literal) => {
+                if rows.iter().any(|other| other.$field > row.$field) {
+                    let reason = if row.known.contains($key) {
+                        ""
+                    } else {
+                        "（兼容默认）"
+                    };
+                    reasons.push(format!(
+                        "{} {}{}",
+                        $label,
+                        row.$field.unwrap_or_default(),
+                        reason
+                    ));
+                }
+            };
+        }
+        limit!(context_window, "contextWindow", "上下文");
+        limit!(max_context_window, "maxContextWindow", "最大上下文");
+        limit!(max_output_tokens, "maxOutputTokens", "最大输出");
+        macro_rules! restricted {
+            ($field:ident, $label:literal) => {
+                let values = row.$field.as_deref().unwrap_or_default();
+                if rows
+                    .iter()
+                    .any(|other| other.$field.iter().flatten().any(|v| !values.contains(v)))
+                {
+                    let text = if values.is_empty() {
+                        "无共同项".into()
+                    } else {
+                        values.join(",")
+                    };
+                    reasons.push(format!("{} {}", $label, text));
+                }
+            };
+        }
+        restricted!(reasoning_levels, "推理档位");
+        restricted!(input_modalities, "输入模态");
+        restricted!(output_modalities, "输出模态");
+        if !translated
+            && selected.iter().enumerate().any(|(j, (_, _, other))| {
+                i != j
+                    && other
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|id| !tiers.unwrap_or_default().contains(id))
+            })
+        {
+            reasons.push(if tiers.is_none() {
+                "速度未知".into()
+            } else {
+                "速度档位受限".into()
+            });
+        }
+        if !reasons.is_empty() {
+            notes.push(format!("{name}：{}", reasons.join("；")));
+        }
+    }
+    notes
+}
+
 impl crate::Engine {
     pub fn catalog_details(&self) -> Value {
         let config = self.config();
         let ledger = self.inner.endpoint_capabilities.read().unwrap();
+        let effective = super::collect_local_models(
+            &config,
+            None,
+            None,
+            &ledger,
+            sumpter_core::config::ProviderProtocol::OpenAIResponses,
+            true,
+        )
+        .into_iter()
+        .map(|row| (row.id, row.metadata))
+        .collect::<BTreeMap<_, _>>();
         let templates = codex_client_catalog::templates().read().unwrap();
         let resolver = Resolver::new(&templates, &ledger);
         let mut details = Vec::new();
@@ -287,7 +457,18 @@ impl crate::Engine {
                 } else {
                     "待刷新"
                 };
-                details.push(json!({"endpointID":endpoint.id,"clientPattern":mapping.client_pattern,"upstream":upstream,"canonical":id,"status":status,"sources":resolved.sources,"parameters":resolved.metadata.parameters(),"conflicts":resolved.metadata.conflicts,"reference":reference}));
+                let active = effective.get(&mapping.client_pattern);
+                let reported = claims.and_then(|list| list.get(&upstream));
+                details.push(json!({
+                    "endpointID":endpoint.id,"clientPattern":mapping.client_pattern,"upstream":upstream,
+                    "canonical":id,"status":status,"sources":resolved.sources,"parameters":resolved.metadata.parameters(),
+                    "conflicts":resolved.metadata.conflicts,"reference":reference,
+                    "serviceTiers":reported.and_then(|r|r.service_tiers.as_ref()),
+                    "effectiveTiers":active.and_then(|m|m.service_tiers.as_ref()),
+                    "effectiveParameters":active.map(|m|m.parameters()),
+                    "effectiveEfforts":active.filter(|m|m.known.contains("reasoningLevels")).and_then(|m|m.reasoning_levels.as_ref()),
+                    "routeNotes":active.map(|m|&m.route_names)
+                }));
             }
         }
         Value::Array(details)

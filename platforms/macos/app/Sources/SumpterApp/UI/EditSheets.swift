@@ -306,13 +306,8 @@ struct MappingEditorSheet: View {
                         }
                         .labelsHidden()
                         if thinking == .adaptive {
-                            Picker("思考级别覆盖", selection: $effortChoice) {
-                                Text("自动（跟随客户端）").tag("")
-                                ForEach(ReasoningEffort.allCases, id: \.rawValue) { effort in
-                                    Text("\(effort.displayName)（\(effort.rawValue)）").tag(effort.rawValue)
-                                }
-                            }
-                            .labelsHidden()
+                            CatalogEffortChoice(model: model, endpointID: endpointID, pattern: clientPattern,
+                                                choice: $effortChoice, manualLevels: parameters["reasoningLevels"])
                             Text("仅在自适应模式下生效；留空跟随客户端 effort。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -351,7 +346,7 @@ struct MappingEditorSheet: View {
         Task {
             do {
                 let timeout = try InputValidation.optionalPositiveDouble(failoverTimeout, field: "首个超时")
-                let effort = ReasoningEffort(rawValue: effortChoice)
+                let effort = try catalogEffort(thinking == .adaptive ? effortChoice : "")
                 let canonical = metadataModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 let overrides = try ModelParameters.readFields(parameters)
                 if let mapping {
@@ -492,14 +487,8 @@ struct FeatureRuleEditorSheet: View {
                 }
                 FormLine(title: "Effort 覆盖") {
                     VStack(alignment: .leading, spacing: 2) {
-                        Picker("Effort 覆盖", selection: $effortChoice) {
-                            Text("跟随原请求").tag("")
-                            ForEach(ReasoningEffort.allCases, id: \.rawValue) { effort in
-                                Text("\(effort.displayName)（\(effort.rawValue)）").tag(effort.rawValue)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 210, alignment: .leading)
+                        CatalogEffortChoice(model: model, endpointID: endpointID, pattern: targetModel, choice: $effortChoice)
+                            .frame(width: 210, alignment: .leading)
                         Text("仅在命中这条路由时覆盖客户端 effort；跟随原请求不会改写。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -582,7 +571,7 @@ struct FeatureRuleEditorSheet: View {
                     id: rule.id,
                     enabled: enabled,
                     model: targetModel,
-                    effortOverride: ReasoningEffort(rawValue: effortChoice),
+                    effortOverride: try catalogEffort(effortChoice),
                     protocolOverride: ProviderProtocol(rawValue: protocolChoice),
                     endpointID: endpointID.isEmpty ? nil : endpointID,
                     toolTypePrefix: toolTypePrefix,

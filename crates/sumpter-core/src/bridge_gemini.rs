@@ -705,7 +705,7 @@ fn anthropic_tool_choice_to_gemini(
 
 fn thinking_budget(effort: ReasoningEffort) -> Result<i64, TranslationError> {
     Ok(match effort {
-        ReasoningEffort::Persistent => {
+        ReasoningEffort::Persistent | ReasoningEffort::Other(_) => {
             return Err(TranslationError::UnsupportedField(
                 "reasoning.effort".into(),
             ));

@@ -435,6 +435,9 @@ fn apply_metadata_overrides(
                 .filter(|level| levels.iter().any(|entry| entry["effort"] == *level))
                 .unwrap_or_else(|| levels[0]["effort"].as_str().unwrap_or("none"));
             object.insert("default_reasoning_level".into(), json!(default));
+        } else {
+            object.insert("supported_reasoning_levels".into(), json!([]));
+            object.remove("default_reasoning_level");
         }
     }
     if let Some(modalities) = &metadata.input_modalities {
@@ -462,11 +465,36 @@ fn apply_metadata_overrides(
         object.insert("upgrade".into(), Value::Null);
         object.insert("availability_nux".into(), Value::Null);
     }
+    // Do not grant a tool just because an unrelated client template lists it.
+    let client = &metadata.client;
+    object.insert(
+        "supports_parallel_tool_calls".into(),
+        json!(client.parallel == Some(true)),
+    );
+    if client.updates == Some(false) {
+        object.insert("supports_reasoning_effort_updates".into(), json!(false));
+    }
+    if let Some(tools) = object
+        .get_mut("experimental_supported_tools")
+        .and_then(Value::as_array_mut)
+    {
+        tools.retain(|tool| {
+            tool.as_str().is_some_and(|id| {
+                client
+                    .tools
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|s| s == id))
+            })
+        });
+    }
     let tier_ids = metadata.service_tiers.as_deref().unwrap_or_default();
     let template_tiers = object.get("service_tiers").and_then(Value::as_array);
     let tiers: Vec<_> = tier_ids
         .iter()
         .map(|id| {
+            if let Some(label)=client.labels.get(id) && (label.name.is_some() || label.description.is_some()){
+                return json!({"id":id,"name":label.name.as_deref().unwrap_or(if id=="priority" {"Fast"}else{id}),"description":label.description.as_deref().unwrap_or("")});
+            }
             template_tiers
                 .and_then(|tiers| tiers.iter().find(|tier| tier["id"] == *id))
                 .cloned()
@@ -480,15 +508,12 @@ fn apply_metadata_overrides(
                 })
         })
         .collect();
-    // Codex also checks the legacy speed aliases when deciding whether to show Fast.
-    let speeds: Vec<_> = tier_ids
-        .iter()
-        .filter_map(|id| match id.as_str() {
-            "priority" => Some("fast"),
-            "ultrafast" => Some("ultrafast"),
-            _ => None,
-        })
-        .collect();
+    let speeds = client.aliases(tier_ids);
+    let default = client
+        .default_tier
+        .as_ref()
+        .filter(|id| tier_ids.contains(id));
+    object.insert("default_service_tier".into(), json!(default));
     object.insert("service_tiers".into(), json!(tiers));
     object.insert("additional_speed_tiers".into(), json!(speeds));
 }
@@ -545,7 +570,8 @@ fn sanitize_reasoning_levels(entry: &mut Value, client_version: &str) {
             .get("effort")
             .and_then(Value::as_str)
             .is_some_and(|effort| {
-                effort != "persistent" && (extended || LEGACY_REASONING_LEVELS.contains(&effort))
+                LEGACY_REASONING_LEVELS.contains(&effort)
+                    || (extended && matches!(effort, "max" | "ultra"))
             })
     });
     let allowed: Vec<String> = levels

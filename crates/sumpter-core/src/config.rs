@@ -1514,6 +1514,9 @@ pub struct ModelMapping {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelParameters {
+    /// Explicitly opt into replacing reported limits, never tools or routing grants.
+    #[serde(skip_serializing_if = "is_false")]
+    pub force: bool,
     #[serde(skip_serializing_if = "is_none")]
     pub context_window: Option<u64>,
     #[serde(skip_serializing_if = "is_none")]
@@ -1562,15 +1565,20 @@ impl ModelParameters {
         }
         if self.reasoning_levels.as_ref().is_some_and(|l| {
             l.is_empty()
-                || l.len() > 10
+                || l.len() > 32
                 || l.iter()
-                    .any(|s| model_name::ReasoningEffort::parse(s).is_none())
+                    .map(|v| v.to_ascii_lowercase())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != l.len()
+                || l.iter()
+                    .any(|s| model_name::ReasoningEffort::from_wire(s).is_none())
         }) || self.default_reasoning_level.as_ref().is_some_and(|s| {
-            model_name::ReasoningEffort::parse(s).is_none()
+            model_name::ReasoningEffort::from_wire(s).is_none()
                 || self
                     .reasoning_levels
                     .as_ref()
-                    .is_some_and(|l| !l.contains(s))
+                    .is_some_and(|l| !l.iter().any(|level| level.eq_ignore_ascii_case(s)))
         }) {
             return Err("推理档位或默认档位无效".into());
         }

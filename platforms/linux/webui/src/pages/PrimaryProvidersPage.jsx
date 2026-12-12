@@ -15,6 +15,8 @@ import {
 import { cn } from '../lib/utils.js';
 import { useAppControls } from '../context/AppContext.jsx';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges.js';
+import { EffortChoice } from '../components/EffortChoice.jsx';
+import { catalogEfforts, tierLabel, validEffort } from '../utils/catalogOptions.js';
 import { DataTable } from '../components/DataTable.jsx';
 import { PricingPanel } from '../components/AnalyticsV2Workspace.jsx';
 import { QuickToggle } from '../components/QuickToggle.jsx';
@@ -264,7 +266,6 @@ function CatalogModelPicker({ models, onChange }) {
 }
 
 const MAPPING_THINKING_OPTIONS = [['adaptive', '自适应'], ['passThrough', '透传'], ['disable', '禁用']];
-const MAPPING_EFFORT_OPTIONS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const MAPPING_CONTEXT_OPTIONS = [['passThrough', '标准/透传'], ['oneMillion', '1M 上下文'], ['strip', '剥离 1M']];
 const MAPPING_EDITABLE_FIELDS = ['metadataModel', 'metadataOverrides', 'from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'];
 
@@ -281,6 +282,7 @@ function metadataPatch(fields) {
     if (!value) continue;
     metadataOverrides[key] = kind === 'number' ? Number(value) : kind === 'list' ? value.split(',').map((s) => s.trim()).filter(Boolean) : value;
   }
+  if (fields.force === 'true' && Object.keys(metadataOverrides).length) metadataOverrides.force = true;
   return Object.keys(metadataOverrides).length ? { metadataOverrides } : {};
 }
 
@@ -304,6 +306,18 @@ function CatalogParameters({ row, detail, patch }) {
             </label>
           ))}
         </div>
+        {detail && (
+          <div className="space-y-1 break-words">
+            <p>入口速度：{tierLabel(detail.serviceTiers)} · Responses 共同速度：{tierLabel(detail.effectiveTiers)}</p>
+            {detail.effectiveParameters && <p>Responses 有效参数：上下文 {detail.effectiveParameters.contextWindow} · 最大输出 {detail.effectiveParameters.maxOutputTokens} · 推理 {detail.effectiveEfforts?.join('、') ?? '未知'}{detail.effectiveEfforts?.length === 0 && '无共同档位'}</p>}
+            {detail.routeNotes?.map((note, index) => <p className="text-status-warning" key={index}>{note}</p>)}
+            {!!detail.conflicts.length && <p className="text-status-warning">来源差异：{detail.conflicts.join('、')}</p>}
+          </div>
+        )}
+        <label className="flex items-center gap-2 text-foreground">
+          <Checkbox checked={row.parameters.force === 'true'} onChange={(e) => patch({ parameters: { ...row.parameters, force: String(e.target.checked) } })} />
+          强制覆盖上游声明（可能导致请求失败，不会开通权限）
+        </label>
         {reference && <p>{reference.source} 参考（非部署保证）：输入 {String(reference.spec.parameters.inputModalities ?? '未知')} · 输出 {String(reference.spec.parameters.outputModalities ?? '未知')} · 推理 {reference.spec.reasoning == null ? '未知' : reference.spec.reasoning ? '支持' : '不支持'}</p>}
         <Button type="button" variant="outline" size="sm" onClick={() => patch({ metadataModel: '', parameters: {} })}>恢复自动</Button>
       </div>
@@ -396,6 +410,8 @@ function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast, detai
   const rowError = (row) => {
     const p = metadataPatch(row.parameters).metadataOverrides || {};
     if ([p.contextWindow, p.maxContextWindow, p.maxOutputTokens].some((n) => n != null && (!Number.isInteger(n) || n <= 0 || n > 2147483647))) return '窗口及输出上限须为正整数';
+    if ((row.effort && !validEffort(row.effort)) || p.reasoningLevels?.some((v) => !validEffort(v)) || (p.defaultReasoningLevel && !validEffort(p.defaultReasoningLevel))) return '推理档位须为 1–32 位字母、数字、点、横线或下划线';
+    if (p.reasoningLevels && (!p.reasoningLevels.length || p.reasoningLevels.length > 32 || new Set(p.reasoningLevels).size !== p.reasoningLevels.length)) return '推理档位应为 1–32 个不重复的值';
     if (p.contextWindow > p.maxContextWindow) return '上下文不能大于最大上下文';
     if (p.defaultReasoningLevel && p.reasoningLevels && !p.reasoningLevels.includes(p.defaultReasoningLevel)) return '默认档位必须在推理档位内';
     if (!row.from.trim()) return '客户端模型不能为空';
@@ -608,6 +624,8 @@ function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast, detai
             <div className="divide-y divide-border/65">
               {visible.map((row) => {
                 const error = rowError(row);
+                const detail = details.find((d) => d.endpointID === endpoint.id && d.clientPattern === row.from && d.upstream === (row.to || row.from));
+                const levels = metadataPatch(row.parameters).metadataOverrides?.reasoningLevels ?? catalogEfforts(detail);
                 return (
                   <div
                     key={row._key}
@@ -660,17 +678,7 @@ function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast, detai
                         ))}
                       </NativeSelect>
                       {row.thinking === 'adaptive' && (
-                        <NativeSelect
-                          size="sm"
-                          wrapperClassName="w-[74px] shrink-0"
-                          aria-label="思考级别"
-                          value={row.effort}
-                          onChange={(e) => update(row._key, { effort: e.target.value })}
-                        >
-                          {MAPPING_EFFORT_OPTIONS.map((value) => (
-                            <option key={value} value={value}>{value === 'auto' ? '自动' : value}</option>
-                          ))}
-                        </NativeSelect>
+                        <EffortChoice compact label="思考级别" placeholder="自动" levels={levels?.filter((id) => id !== 'auto')} value={row.effort === 'auto' ? '' : row.effort} onChange={(value) => update(row._key, { effort: value || 'auto' })} />
                       )}
                     </span>
                     <span>
@@ -710,7 +718,7 @@ function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast, detai
                         <Trash2 className="size-3.5" />
                       </Button>
                     </span>
-                    <CatalogParameters row={row} detail={details.find((d) => d.endpointID === endpoint.id && d.clientPattern === row.from && d.upstream === (row.to || row.from))} patch={(values) => update(row._key, values)} />
+                    <CatalogParameters row={row} detail={detail} patch={(values) => update(row._key, values)} />
                   </div>
                 );
               })}

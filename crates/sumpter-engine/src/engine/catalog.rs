@@ -22,25 +22,21 @@ pub(super) fn supports_extended_reasoning_levels(client_version: &str) -> bool {
 }
 
 pub(super) fn client_version_at_least(client_version: &str, minimum: (u64, u64, u64)) -> bool {
-    let trimmed = client_version.trim().trim_start_matches('v');
-    if trimmed.is_empty() {
+    let version = client_version.trim().trim_start_matches('v');
+    if matches!(version, "cpa" | "latest") {
         return true;
     }
-    let parts = trimmed.split('.').collect::<Vec<_>>();
-    if !(2..=3).contains(&parts.len()) {
-        return true;
-    }
-    let Some(major) = parts[0].parse::<u64>().ok() else {
-        return true;
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
     };
-    let Some(minor) = parts[1].parse::<u64>().ok() else {
-        return true;
+    let Some(minor) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
     };
-    let patch = parts
-        .get(2)
-        .and_then(|part| part.parse::<u64>().ok())
-        .unwrap_or(0);
-    (major, minor, patch) >= minimum
+    let Ok(patch) = parts.next().unwrap_or("0").parse::<u64>() else {
+        return false;
+    };
+    parts.next().is_none() && (major, minor, patch) >= minimum
 }
 
 pub(super) fn is_gemini_models_tree(path: &str) -> bool {
@@ -97,11 +93,56 @@ pub(super) struct LocalModelEntry {
     pub(super) metadata: ProviderModelMetadata,
 }
 
+/// Resolve an extension suffix only when the base is authorized and all
+/// native routes advertise it. An actual model containing parentheses wins.
+pub(super) fn extension_suffix(
+    config: &AppConfig,
+    model: &str,
+    ledger: &crate::model_catalog::EndpointCapabilities,
+    source: sumpter_core::config::ProviderProtocol,
+) -> Option<(String, sumpter_core::model_name::ReasoningEffort)> {
+    use sumpter_core::model_name::ReasoningEffort;
+    let (base, token) = model.strip_suffix(')')?.rsplit_once('(')?;
+    let effort @ ReasoningEffort::Other(_) = ReasoningEffort::from_wire(token.trim())? else {
+        return None;
+    };
+    let base = base.trim();
+    if base.is_empty()
+        || config.routing_endpoints().iter().any(|s| {
+            s.endpoint.enabled
+                && (s
+                    .endpoint
+                    .mappings
+                    .iter()
+                    .any(|m| m.client_pattern == model)
+                    || s.endpoint
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|c| c.models.iter().any(|id| id == model)))
+        })
+    {
+        return None;
+    }
+    let rows = collect_local_models(config, None, Some(base), ledger, source, false);
+    rows.iter()
+        .any(|row| {
+            row.metadata.known.contains("reasoningLevels")
+                && row
+                    .metadata
+                    .reasoning_levels
+                    .as_ref()
+                    .is_some_and(|levels| levels.iter().any(|s| s == effort.as_str()))
+        })
+        .then(|| (base.to_owned(), effort))
+}
+
 fn collect_local_models(
     config: &AppConfig,
     requested_capability: Option<sumpter_core::capability::ModelCapability>,
     requested_id: Option<&str>,
     ledger: &crate::model_catalog::EndpointCapabilities,
+    source: sumpter_core::config::ProviderProtocol,
+    explain: bool,
 ) -> Vec<LocalModelEntry> {
     let templates = codex_client_catalog::templates()
         .read()
@@ -114,11 +155,8 @@ fn collect_local_models(
             Vec<ProviderModelMetadata>,
         ),
     >::new();
-    for scoped in config
-        .routing_endpoints()
-        .iter()
-        .filter(|e| e.endpoint.enabled)
-    {
+    let scoped_endpoints = config.routing_endpoints();
+    for scoped in scoped_endpoints.iter().filter(|e| e.endpoint.enabled) {
         let endpoint = &scoped.endpoint;
         // Endpoint-level native capabilities are intentionally absent from
         // this model catalog. The upstream may omit private/Realtime IDs;
@@ -195,6 +233,14 @@ fn collect_local_models(
                         entry.0.push(capability);
                     }
                 }
+                // Text metadata is resolved below using the exact plan, including
+                // wildcard fallbacks whose own catalog may omit this concrete ID.
+                if entry
+                    .0
+                    .contains(&sumpter_core::capability::ModelCapability::Text)
+                {
+                    continue;
+                }
                 let mut upstream_candidates = std::collections::BTreeMap::new();
                 for wanted in [
                     sumpter_core::capability::ModelCapability::Text,
@@ -221,7 +267,8 @@ fn collect_local_models(
         .into_iter()
         .map(|(id, (mut capabilities, metadata))| {
             capabilities.sort_by_key(|capability| capability.as_str());
-            let mut metadata = aggregate_metadata(&id, metadata);
+            let mut candidates = metadata;
+            let mut selected = Vec::new();
             // Use the same native-first candidate set as Responses dispatch.
             // Templates describe model semantics; only endpoint discovery can
             // assert transport/tool capabilities of an actual route.
@@ -230,12 +277,49 @@ fn collect_local_models(
             let mut effective: Option<crate::model_catalog::RouteCapabilities> = None;
             let mut compatibility: Option<sumpter_core::request_policy::CompatibilityProfile> =
                 None;
-            if let Ok(plan) = sumpter_core::routing::RoutePlanner::plan_for_source(
-                &request,
-                config,
-                sumpter_core::config::ProviderProtocol::OpenAIResponses,
-            ) {
+            if let Ok(plan) =
+                sumpter_core::routing::RoutePlanner::plan_for_source(&request, config, source)
+            {
+                if capabilities.contains(&sumpter_core::capability::ModelCapability::Text) {
+                    candidates.clear();
+                }
                 for route in plan.endpoints {
+                    if capabilities.contains(&sumpter_core::capability::ModelCapability::Text)
+                        && let Some(scoped) = scoped_endpoints.iter().find(|s| {
+                            s.endpoint.id == route.endpoint_id && s.group_id == route.model_group_id
+                        })
+                        && let Some(mapping) = scoped.endpoint.mapping_for(&route.routed_model)
+                    {
+                        let mut row = resolver
+                            .resolve(&scoped.endpoint, mapping, &route.upstream_model)
+                            .metadata;
+                        if route.route_mode != sumpter_core::routing::RouteMode::Native {
+                            if let Some(levels) = &mut row.reasoning_levels {
+                                levels.retain(|s| {
+                                    sumpter_core::model_name::ReasoningEffort::parse(s).is_some_and(
+                                        |e| {
+                                            e!=sumpter_core::model_name::ReasoningEffort::Persistent
+                                        },
+                                    )
+                                });
+                            }
+                            row.default_reasoning_level = row.default_reasoning_level.filter(|v| {
+                                row.reasoning_levels
+                                    .as_ref()
+                                    .is_some_and(|levels| levels.contains(v))
+                            });
+                        }
+                        if explain {
+                            let translated =
+                                route.route_mode != sumpter_core::routing::RouteMode::Native;
+                            let speeds = resolver
+                                .claims(&scoped.endpoint)
+                                .and_then(|claims| claims.get(&route.upstream_model))
+                                .and_then(|c| c.service_tiers.as_deref());
+                            selected.push((route.endpoint_name.clone(), translated, speeds));
+                        }
+                        candidates.push(row);
+                    }
                     let profile = config
                         .request_policy
                         .profile(&route.endpoint_id, &route.upstream_model, route.protocol)
@@ -262,6 +346,9 @@ fn collect_local_models(
                     }
                 }
             }
+            let notes = catalog_metadata::route_notes(&candidates, &selected);
+            let mut metadata = aggregate_metadata(&id, candidates);
+            metadata.route_names = notes;
             effective.unwrap_or_default().apply(&mut metadata);
             LocalModelEntry {
                 compatibility: compatibility.unwrap_or_default(),
@@ -419,17 +506,27 @@ pub(super) fn local_models_json_with_capabilities(
             _ => None,
         });
     let requested_id = local_model_id_from_path(path);
-    let mut models = collect_local_models(
-        config,
-        requested_capability,
-        requested_id.as_deref(),
-        ledger,
-    );
     let gemini = is_gemini_models_tree(path);
     let user_agent = header_value(headers, "user-agent").unwrap_or("");
     let grok_shell = user_agent.to_ascii_lowercase().contains("grok-shell");
     let claude_cli = user_agent.starts_with("claude-cli/")
         || header_value(headers, "anthropic-version").is_some();
+    use sumpter_core::config::ProviderProtocol;
+    let source = if gemini {
+        ProviderProtocol::Gemini
+    } else if claude_cli {
+        ProviderProtocol::Anthropic
+    } else {
+        ProviderProtocol::OpenAIResponses
+    };
+    let mut models = collect_local_models(
+        config,
+        requested_capability,
+        requested_id.as_deref(),
+        ledger,
+        source,
+        false,
+    );
     if gemini {
         models.retain(|model| {
             model

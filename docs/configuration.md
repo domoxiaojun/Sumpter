@@ -130,7 +130,11 @@ Responses 入站仅支持 HTTP/SSE，模型目录始终声明 `prefer_websockets
 
 `metadataModel` 只用于查参数，不改转发名。`metadataOverrides` 可单独指定 `contextWindow`、`maxContextWindow`、`maxOutputTokens`、`reasoningLevels`、`defaultReasoningLevel`、`inputModalities` 和 `outputModalities`。只覆盖窗口而不指定最大值时，两者相同。删除覆盖字段恢复自动匹配；覆盖不会修改实际部署、开通工具或新增授权模型。上游未列出不等于不可调用，不自动删除映射。
 
-同一入口按字段优先使用手动值、上游声明（包括 CPA 扩展目录）、Codex 模板、公共模型目录，最后用 models.dev 和 LiteLLM 补齐长度限制。公共源的推理布尔值和视觉规格只作参考，不据此编造档位或开通图片输入。多入口取共同能力和较小窗口。Codex 必填字段缺失时仍使用兼容默认值，管理界面会标明来源；普通 OpenAI 目录不把这些默认值当作已确认参数返回。
+同一入口合并各协议目录和 CPA 扩展信息，缺失字段可补齐，明确拒绝不能由其他目录重新开启。Codex 模板、公共目录及 models.dev / LiteLLM 用于补缺；仅有公开视觉规格或推理布尔值不能开通识图或推导档位。手动设置默认只能补缺或收窄上游参数。确认上游声明有误时，可在映射中勾选「强制覆盖上游声明」（即在 `metadataOverrides` 中设 `"force": true`），不改变工具、速度或模型授权。声明高于实际能力可能导致请求失败。
+
+目录先选择实际候选再合并：原生入口可用时排除仅能转换的候选，故障转移入口取共同档位和较小窗口。没有共同推理档位时不捏造 `none`。管理界面分别展示入口和 Responses 共同参数，以及造成收窄的入口。未知字段的兼容默认值不代表部署保证。CPA 仅缺少模板末尾 Persistent 的兼容补齐会标注「推断」，不是账号权限证明。
+
+推理档位可使用 1–32 位英文字母、数字、点、下划线或短横线，首位为字母或数字。原生 OpenAI 请求支持透传新的 `reasoning.effort` 和 `service_tier`；新模型后缀只在目录确认且不与实际模型名冲突时解析。Fast 对应 `priority`，Ultrafast 对应 `ultrafast`，与推理档位独立。旧客户端仍按版本过滤。Chat 与 Responses 间可转换共有的 `priority`、`default`、`auto`、`flex`；没有明确等价表达的速度、Persistent 或未知推理档位会排除不兼容候选，全部不兼容时返回 400，不自动降级或请求加速。
 
 `modelCatalog.refreshIntervalMinutes` 默认 180 分钟。自动刷新开启时，入口连接信息变化会触发该入口重新发现。公共目录与模板成功后至少间隔 3 小时，公共规格和定价共用下载，成功后至少间隔 12 小时，在下一个到期轮次更新。手动刷新可跳过间隔和入口自动刷新开关，但仍遵守 `remoteMetadataEnabled`。刷新失败时保留同一入口的历史参数，搜索和服务档位需重新确认；连接或凭据变化后不复用原入口缓存。
 

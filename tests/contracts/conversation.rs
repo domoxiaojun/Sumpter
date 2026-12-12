@@ -1223,3 +1223,82 @@ async fn auto_gemini_uses_interactions_and_agy_identity_for_each_client() {
         );
     }
 }
+
+#[tokio::test]
+async fn dynamic_catalog_controls_are_preserved_or_rejected_before_dispatch() {
+    for (target, tier, effort, allowed) in [
+        (Wire::Responses, Some("new-speed"), Some("future"), true),
+        (Wire::Chat, Some("priority"), None, true),
+        (Wire::Chat, Some("ultrafast"), None, false),
+        (Wire::Anthropic, Some("priority"), None, false),
+        (Wire::Gemini, Some("ultrafast"), None, false),
+        (Wire::Gemini, None, Some("persistent"), false),
+        (Wire::Anthropic, None, Some("persistent"), false),
+        (Wire::Chat, None, Some("future"), false),
+    ] {
+        let mut input = Wire::Responses.body();
+        if let Some(t) = tier {
+            input["service_tier"] = json!(t);
+        }
+        if let Some(v) = effort {
+            input["reasoning"] = json!({"effort":v});
+        }
+        let fake = FakeTransport::new();
+        if allowed {
+            fake.push("a.example.com", sse_ok(&[&target.upstream_stream()]));
+        }
+        let engine = engine_with(single_wire_config(target), fake.clone());
+        let (status, body) = call(
+            &engine,
+            loopback(),
+            "/v1/responses",
+            vec![("content-type".into(), "application/json".into())],
+            Bytes::from(input.to_string()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            if allowed { 200 } else { 400 },
+            "{target:?} {tier:?} {effort:?}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        if !allowed {
+            assert!(fake.requests().is_empty());
+            continue;
+        }
+        let sent: Value = serde_json::from_slice(&fake.requests()[0].body).unwrap();
+        assert_eq!(sent["service_tier"], input["service_tier"]);
+        if target == Wire::Responses {
+            assert_eq!(sent, input);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dynamic_catalog_declared_extension_suffix_reaches_native_wire() {
+    let mut cfg = single_wire_config(Wire::Responses);
+    let mapping = &mut cfg.endpoints[0].mappings[0];
+    mapping.client_pattern = "demo".into();
+    mapping.metadata_overrides =
+        Some(serde_json::from_value(json!({"reasoningLevels":["high","future"]})).unwrap());
+    let fake = FakeTransport::new();
+    fake.push(
+        "a.example.com",
+        sse_ok(&[&Wire::Responses.upstream_stream()]),
+    );
+    let engine = engine_with(cfg, fake.clone());
+    let mut body = Wire::Responses.body();
+    body["model"] = json!("demo(future)");
+    let (status, result) = call(
+        &engine,
+        loopback(),
+        "/v1/responses",
+        vec![("content-type".into(), "application/json".into())],
+        Bytes::from(body.to_string()),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&result));
+    let sent: Value = serde_json::from_slice(&fake.requests()[0].body).unwrap();
+    assert_eq!(sent["model"], "demo");
+    assert_eq!(sent["reasoning"]["effort"], "future");
+}

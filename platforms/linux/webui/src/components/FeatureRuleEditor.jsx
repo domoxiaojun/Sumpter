@@ -9,19 +9,9 @@ import { Input } from './ui/input.jsx';
 import { Label } from './ui/label.jsx';
 import { NativeSelect } from './ui/native-select.jsx';
 
-const effortOptions = [
-  ['', '跟随原请求'],
-  ['none', '关闭推理（none）'],
-  ['auto', '自动（auto）'],
-  ['minimal', '最低（minimal）'],
-  ['low', '低（low）'],
-  ['medium', '中（medium）'],
-  ['high', '高（high）'],
-  ['xhigh', '很高（xhigh）'],
-  ['max', '最高（max）'],
-  ['ultra', '极致（ultra）'],
-  ['persistent', '持续工作（persistent）'],
-];
+import { api } from '../services/api.js';
+import { EffortChoice } from './EffortChoice.jsx';
+import { catalogEfforts, validEffort } from '../utils/catalogOptions.js';
 
 export function FeatureRuleEditor({ rule, catalogLoader }) {
   const { config, configDoc, saveConfig, closeModal } = useAppControls();
@@ -39,6 +29,15 @@ export function FeatureRuleEditor({ rule, catalogLoader }) {
     protocol: rule?.target?.protocol || '',
     effort: rule?.target?.effort || '',
   }));
+  const [details, setDetails] = useState([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    api.getModelCatalogStatus({ signal: controller.signal }).then((status) => {
+      if (!controller.signal.aborted) setDetails(status?.modelDetails || []);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, []);
+  const detail = details.find((item) => (!draft.endpointID || item.endpointID === draft.endpointID) && item.clientPattern === draft.model);
   const [modelState, setModelState] = useState(null);
   const [refresh, setRefresh] = useState(0);
   const [query, setQuery] = useState('');
@@ -114,6 +113,7 @@ export function FeatureRuleEditor({ rule, catalogLoader }) {
   const submit = async (event) => {
     event.preventDefault();
     if (savingRef.current) return;
+    if (draft.effort && !validEffort(draft.effort)) { setSaveError('推理档位格式无效'); return; }
     savingRef.current = true;
     setSaving(true);
     setModalBusy(true);
@@ -327,14 +327,8 @@ export function FeatureRuleEditor({ rule, catalogLoader }) {
           </label>
           <label className="flex flex-col gap-1.5 text-xs">
             <span className="font-medium text-foreground/85">Effort 覆盖</span>
-            <NativeSelect
-              value={draft.effort}
-              onChange={(event) => edit('effort', event.target.value)}
-            >
-              {effortOptions.map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </NativeSelect>
+            <EffortChoice label="Effort 覆盖" placeholder="跟随原请求" levels={catalogEfforts(detail, !draft.endpointID)} value={draft.effort} onChange={(value) => edit('effort', value)} />
+            {draft.effort && !validEffort(draft.effort) && <span role="alert">推理档位格式无效</span>}
           </label>
         </div>
         <p className="text-[11px] leading-relaxed text-muted-foreground">

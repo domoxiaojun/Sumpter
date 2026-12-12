@@ -311,6 +311,23 @@ impl Engine {
             context.resources.finish_preprocessing();
         }
         let route_timer = StageTimer::new("route_check", inbound_body.len());
+        let mut request = request;
+        let mut suffix = None;
+        if request.model.ends_with(')')
+            && matches!(
+                source_format,
+                ProviderProtocol::OpenAI | ProviderProtocol::OpenAIResponses
+            )
+            && let Some((base, effort)) = super::catalog::extension_suffix(
+                config,
+                &request.model,
+                &self.inner.endpoint_capabilities.read().unwrap(),
+                source_format,
+            )
+        {
+            request.model = base;
+            suffix = Some(effort);
+        }
         let observed_session = observe_request_session(client_kind, &headers, &request.raw);
         let purpose = purpose_override.unwrap_or_else(|| inspector::request_purpose(&request));
         // 该形状告警只用于 Claude Code 的 Anthropic 内部辅助请求。
@@ -544,6 +561,11 @@ impl Engine {
                 return error_response(status, &[("error", error), ("message", &e.to_string())]);
             }
         };
+        if let Some(effort) = suffix {
+            for endpoint in &mut plan.endpoints {
+                endpoint.effort_override.get_or_insert(effort);
+            }
+        }
         let realtime_intent = client_out.as_ref().is_some_and(|client| {
             client.passthrough.is_some() && client.passthrough_kind == PassthroughKind::Realtime
         });
@@ -873,6 +895,12 @@ impl Engine {
             plan.endpoints.retain(|endpoint| {
                 if endpoint.route_mode == RouteMode::Native {
                     return true;
+                }
+                if let Err(error) =
+                    request_build::translation_controls(endpoint, &request, translation_body)
+                {
+                    capability_error.get_or_insert(error);
+                    return false;
                 }
                 let server_retrieval =
                     request_build::server_retrieval_enabled(endpoint, &request, purpose);
@@ -1524,6 +1552,7 @@ impl Engine {
         let mut consecutive_500_retries = 0_i64;
         let mut total_attempts = 0_u32;
         let mut legacy_gemini = HashSet::new();
+        let mut translation_rejected = false;
         let mut policy_rejection: Option<&'static str> = None;
         // These budgets span the entire request, including sticky/deferred
         // passes caused by unrelated HTTP failures on another endpoint.
@@ -1776,9 +1805,20 @@ impl Engine {
                             parsed_json,
                         )
                     },
-                    |build| Some(&mut build.request.body),
+                    |result| result.as_mut().ok().map(|build| &mut build.request.body),
                 ) {
-                    Ok(build) => build,
+                    Ok(Ok(build)) => build,
+                    Ok(Err(_)) => {
+                        guard.trace(
+                            "skip",
+                            Some(&endpoint.endpoint_id),
+                            "unsupported_translation",
+                            None,
+                        );
+                        translation_rejected = true;
+                        ineligible_endpoints.insert(endpoint.endpoint_id.clone());
+                        continue;
+                    }
                     Err(reason) => {
                         let mut failure = FailureInfo::endpoints_exhausted();
                         failure.kind =
@@ -2603,6 +2643,14 @@ impl Engine {
                         "requestID": request_id,
                         "scope": "local",
                     }),
+                );
+            }
+            if total_attempts == 0 && translation_rejected {
+                failure.kind = sumpter_core::events::RuntimeFailureKind::ClientRequestRejected;
+                guard.complete(400, Some("unsupported_translation".into()), failure);
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &[("error", "unsupported_translation")],
                 );
             }
             if total_attempts == 0

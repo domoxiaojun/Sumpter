@@ -132,3 +132,15 @@ extension ProviderModelCatalogTests {
         XCTAssertEqual(try JSONDecoder().decode(ModelMapping.self, from: JSONEncoder().encode(mapping)), mapping)
     }
 }
+
+extension ProviderModelCatalogTests {
+    func testDynamicEffortIsNotAnUnconditionalModelSuffix() throws {
+        let raw = #"{"clientPattern":"alias","effort":"future-v2","metadataOverrides":{"force":true,"reasoningLevels":["future-v2"]}}"#
+        let mapping = try JSONDecoder().decode(ModelMapping.self, from: Data(raw.utf8))
+        XCTAssertEqual(mapping.effort?.rawValue, "future-v2")
+        XCTAssertEqual(mapping.metadataOverrides?.force, true)
+        XCTAssertEqual(try JSONDecoder().decode(ModelMapping.self, from: JSONEncoder().encode(mapping)), mapping)
+        XCTAssertEqual(ModelName.clean("model(custom)"), "model(custom)")
+        XCTAssertNil(ReasoningEffort(rawValue: "bad\nvalue"))
+    }
+}

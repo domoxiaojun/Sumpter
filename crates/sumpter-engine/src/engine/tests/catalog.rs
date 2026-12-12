@@ -12,9 +12,9 @@ fn codex_model_reasoning_levels_follow_client_version() {
     assert!(!supports_extended_reasoning_levels("0.143.9"));
     assert!(supports_extended_reasoning_levels("0.144.0"));
     assert!(supports_extended_reasoning_levels("v0.149.1"));
-    assert!(supports_extended_reasoning_levels(""));
+    assert!(!supports_extended_reasoning_levels(""));
     assert!(supports_extended_reasoning_levels("latest"));
-    assert!(supports_extended_reasoning_levels("0"));
+    assert!(!supports_extended_reasoning_levels("0"));
 }
 
 #[test]
@@ -591,7 +591,10 @@ fn catalog_route_parameters_override_public_defaults_without_changing_request_id
     let mapping = &mut cfg.endpoints[0].mappings[0];
     mapping.metadata_model = Some("gpt-6.1-sol".into());
     mapping.metadata_overrides = Some(
-        serde_json::from_value(json!({"contextWindow":32000,"reasoningLevels":["none"]})).unwrap(),
+        serde_json::from_value(
+            json!({"force":true,"contextWindow":32000,"reasoningLevels":["none"]}),
+        )
+        .unwrap(),
     );
     assert_eq!(mapping.upstream_model_for("alias"), "auto/dev");
     let result = render(&cfg);
@@ -603,4 +606,100 @@ fn catalog_route_parameters_override_public_defaults_without_changing_request_id
         .unwrap();
     assert_eq!(alias["max_context_window"], 32000);
     assert_eq!(alias["default_reasoning_level"], "none");
+}
+
+#[test]
+fn dynamic_catalog_selects_native_routes_before_intersection_and_never_invents_none() {
+    let mut cfg:AppConfig=serde_json::from_value(json!({"schemaVersion":7,"endpoints":[
+        {"id":"a","baseURL":"https://a.invalid","protocol":"openai-responses","enabled":true,"mappings":[{"clientPattern":"demo","metadataOverrides":{"reasoningLevels":["high","future"],"contextWindow":900000}}]},
+        {"id":"b","baseURL":"https://b.invalid","protocol":"anthropic","enabled":true,"mappings":[{"clientPattern":"demo","metadataOverrides":{"reasoningLevels":["low"],"contextWindow":32000}}]}
+    ]})).unwrap();
+    let show = |cfg: &AppConfig, version: &str| {
+        local_models_json(
+            cfg,
+            "/v1/models",
+            Some(&format!("client_version={version}")),
+            &[],
+        )
+        .unwrap()["models"][0]
+            .clone()
+    };
+    let native = show(&cfg, "0.177.1");
+    assert_eq!(native["context_window"], 900000);
+    assert_eq!(native["supported_reasoning_levels"][1]["effort"], "future");
+    for v in ["invalid", "0.143.1"] {
+        assert_eq!(
+            show(&cfg, v)["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    cfg.endpoints[1].protocol = cfg.endpoints[0].protocol;
+    let common = show(&cfg, "0.177.1");
+    assert_eq!(common["context_window"], 32000);
+    assert_eq!(common["supported_reasoning_levels"], json!([]));
+    assert!(common.get("default_reasoning_level").is_none());
+}
+
+#[test]
+fn dynamic_catalog_retains_tiers_without_granting_unreported_tools_or_overrides() {
+    use crate::model_catalog::{
+        EndpointCapabilities, endpoint_fingerprint, extract_route_capabilities,
+    };
+    let mut cfg:AppConfig=serde_json::from_value(json!({"schemaVersion":7,"endpoints":[
+       {"id":"a","enabled":true,"baseURL":"https://test.invalid","protocol":"openai-responses","mappings":[{"clientPattern":"demo","metadataModel":"gpt-6.1-sol","metadataOverrides":{"contextWindow":900000,"reasoningLevels":["high"]}}]}
+    ]})).unwrap();
+    let claims = extract_route_capabilities(
+        &json!({"data":[{"id":"demo","context_length":32000,"reasoning":false,"service_tiers":[{"id":"priority","name":"Quick","description":"Extra usage","injected":true},"priority","turbo"],"default_service_tier":"turbo","additional_speed_tiers":["fast","turbo"],"supports_parallel_tool_calls":false,"experimental_supported_tools":[]}]}),
+    );
+    let ledger = EndpointCapabilities::from([(
+        "a".into(),
+        (endpoint_fingerprint(&cfg.endpoints[0]), claims),
+    )]);
+    let show = |cfg: &AppConfig| {
+        crate::engine::catalog::local_models_json_with_capabilities(
+            cfg,
+            "/v1/models",
+            Some("client_version=cpa"),
+            &[],
+            &ledger,
+        )
+        .unwrap()["models"][0]
+            .clone()
+    };
+    let row = show(&cfg);
+    assert_eq!(row["context_window"], 32000);
+    assert_eq!(row["default_reasoning_level"], "none");
+    assert_eq!(
+        row["service_tiers"][0],
+        json!({"id":"priority","name":"Quick","description":"Extra usage"})
+    );
+    assert_eq!(row["service_tiers"].as_array().unwrap().len(), 2);
+    assert_eq!(row["additional_speed_tiers"], json!(["fast", "turbo"]));
+    assert_eq!(row["default_service_tier"], "turbo");
+    assert_eq!(row["supports_parallel_tool_calls"], false);
+    assert_eq!(row["experimental_supported_tools"], json!([]));
+    cfg.endpoints[0].mappings[0]
+        .metadata_overrides
+        .as_mut()
+        .unwrap()
+        .force = true;
+    let forced = show(&cfg);
+    assert_eq!(forced["context_window"], 900000);
+    assert_eq!(forced["default_reasoning_level"], "high");
+    assert_eq!(forced["supports_parallel_tool_calls"], false);
+    let claims = extract_route_capabilities(
+        &json!({"data":[{"id":"a","additional_speed_tiers":["fast","fast","ultrafast","turbo"],"reasoning":true,"supported_reasoning_levels":[],"reasoning_levels":["high","HIGH","future","bad\nvalue"]},{"id":"b","service_tiers":[],"additional_speed_tiers":["fast"]}]}),
+    );
+    assert_eq!(
+        claims["a"].service_tiers.as_deref().unwrap(),
+        ["priority", "ultrafast", "turbo"]
+    );
+    assert_eq!(
+        claims["a"].parameters.reasoning_levels.as_deref().unwrap(),
+        ["high", "future"]
+    );
+    assert!(claims["b"].service_tiers.as_ref().unwrap().is_empty());
 }
