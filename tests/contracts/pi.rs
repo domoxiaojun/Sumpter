@@ -6,6 +6,8 @@ fn pi_config(protocol: EndpointProtocolMode) -> AppConfig {
     for endpoint in &mut config.endpoints {
         endpoint.protocol = protocol;
         endpoint.mappings = vec![ModelMapping {
+            metadata_model: None,
+            metadata_overrides: None,
             client_pattern: "pi-model".into(),
             context: ContextMode::Standard,
             failover_timeout_seconds: None,

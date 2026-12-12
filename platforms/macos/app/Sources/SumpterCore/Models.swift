@@ -631,6 +631,17 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
 }
 
 /// 入口自带的模型映射:客户端模型 → 上游模型,附带 thinking / 1M / 首个超时。
+public struct ModelParameters: Codable, Hashable, Sendable {
+    public var contextWindow: Int?
+    public var maxContextWindow: Int?
+    public var maxOutputTokens: Int?
+    public var reasoningLevels: [String]?
+    public var defaultReasoningLevel: String?
+    public var inputModalities: [String]?
+    public var outputModalities: [String]?
+    public init() {}
+}
+
 public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
     /// 列表选中用的稳定标识:**从内容派生**(清洗后的 clientPattern),不进配置文件。
     ///
@@ -641,6 +652,8 @@ public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
     public var id: String { ModelName.clean(clientPattern.rawValue) }
     public var clientPattern: ModelPattern
     public var upstreamModel: String
+    public var metadataModel: String?
+    public var metadataOverrides: ModelParameters?
     public var thinking: ThinkingMode
     public var effort: ReasoningEffort?
     public var context: ContextMode
@@ -653,7 +666,7 @@ public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case clientPattern
-        case upstreamModel
+        case upstreamModel, metadataModel, metadataOverrides
         case thinking
         case effort
         case context
@@ -664,6 +677,8 @@ public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
     public init(
         clientPattern: ModelPattern,
         upstreamModel: String = "",
+        metadataModel: String? = nil,
+        metadataOverrides: ModelParameters? = nil,
         thinking: ThinkingMode = .disabled,
         context: ContextMode = .standard,
         failoverTimeoutSeconds: Double? = nil,
@@ -672,6 +687,8 @@ public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
     ) {
         self.clientPattern = clientPattern
         self.upstreamModel = upstreamModel
+        self.metadataModel = metadataModel
+        self.metadataOverrides = metadataOverrides
         self.thinking = thinking
         self.context = context
         self.failoverTimeoutSeconds = failoverTimeoutSeconds
@@ -682,6 +699,8 @@ public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
     public init(from decoder: Decoder) throws {
         let keyed = try decoder.container(keyedBy: CodingKeys.self)
         clientPattern = try keyed.decode(ModelPattern.self, forKey: .clientPattern)
+        metadataModel = try keyed.decodeIfPresent(String.self, forKey: .metadataModel)
+        metadataOverrides = try keyed.decodeIfPresent(ModelParameters.self, forKey: .metadataOverrides)
         upstreamModel = ModelName.clean(try keyed.decodeIfPresent(String.self, forKey: .upstreamModel) ?? "")
         thinking = try keyed.decodeIfPresent(ThinkingMode.self, forKey: .thinking) ?? .disabled
         context = try keyed.decodeIfPresent(ContextMode.self, forKey: .context) ?? .standard
@@ -693,6 +712,8 @@ public struct ModelMapping: Codable, Equatable, Sendable, Identifiable {
     public func encode(to encoder: Encoder) throws {
         var keyed = encoder.container(keyedBy: CodingKeys.self)
         try keyed.encode(clientPattern, forKey: .clientPattern)
+        try keyed.encodeIfPresent(metadataModel, forKey: .metadataModel)
+        try keyed.encodeIfPresent(metadataOverrides, forKey: .metadataOverrides)
         try keyed.encode(upstreamModel, forKey: .upstreamModel)
         try keyed.encode(thinking, forKey: .thinking)
         try keyed.encode(context, forKey: .context)

@@ -76,6 +76,8 @@ fn endpoint_with_priority(id: &str, priority: i64) -> Endpoint {
 
 fn mapping(pattern: &str, upstream: &str) -> ModelMapping {
     ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: pattern.into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -1494,6 +1496,8 @@ fn explicit_mapping_capabilities_override_name_inference_for_routing() {
     let mut video = endpoint(
         "video",
         vec![ModelMapping {
+            metadata_model: None,
+            metadata_overrides: None,
             client_pattern: "grok-imagine-video".into(),
             context: ContextMode::Standard,
             failover_timeout_seconds: None,

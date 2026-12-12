@@ -35,6 +35,7 @@ async fn route_capability_snapshots_are_isolated_and_invalidated_by_endpoint_cha
             supports_web_search: Some(true),
             prefer_websockets: Some(true),
             service_tiers: Some(vec![]),
+            ..Default::default()
         },
     );
     engine
@@ -235,4 +236,47 @@ async fn connection_nominated_headers_stay_on_their_hop() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn catalog_cached_parameters_survive_restart_but_never_cross_credentials() {
+    use sumpter_engine::model_catalog::{ModelCatalogScheduler, RouteCapabilities};
+    let dir = temp_config_dir("catalog-parameters");
+    let mut config = two_endpoint_config();
+    config.endpoints.truncate(1);
+    config.schema_version = 7;
+    let ep = &mut config.endpoints[0];
+    ep.mappings.truncate(1);
+    ep.mappings[0].client_pattern = "test-alias".into();
+    ep.mappings[0].upstream_model = "test-upstream".into();
+    let mut discovery = snapshot(ep);
+    discovery.models = vec!["test-upstream".into()];
+    let mut caps = RouteCapabilities::default();
+    caps.parameters.context_window = Some(987654);
+    discovery
+        .route_capabilities
+        .insert("test-upstream".into(), caps);
+    let engine = engine_with_dir(config.clone(), dir.clone(), FakeTransport::new());
+    engine
+        .apply_provider_catalog_snapshot(&discovery)
+        .await
+        .unwrap();
+    discovery.error = Some("unavailable".into());
+    engine
+        .apply_provider_catalog_snapshot(&discovery)
+        .await
+        .unwrap();
+    let restored = engine_with_dir(config.clone(), dir.clone(), FakeTransport::new());
+    let _ = ModelCatalogScheduler::new(restored.shared().clone());
+    assert_eq!(
+        restored.shared().catalog_details()[0]["parameters"]["contextWindow"],
+        987654
+    );
+    config.endpoints[0].api_key = "rotated-synthetic".into();
+    restored.replace_config(config);
+    assert_ne!(
+        restored.shared().catalog_details()[0]["parameters"]["contextWindow"],
+        987654
+    );
+    std::fs::remove_dir_all(dir.root).unwrap();
 }

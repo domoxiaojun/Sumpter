@@ -24,7 +24,7 @@ test('endpoint mapping table edits rows inline with bulk selection and a single 
 
 test('mapping table keeps future mapping fields through the draft roundtrip', async () => {
   const page = await readFile(new URL('../src/pages/PrimaryProvidersPage.jsx', import.meta.url), 'utf8');
-  assert.match(page, /MAPPING_EDITABLE_FIELDS = \['from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'\]/);
+  assert.match(page, /MAPPING_EDITABLE_FIELDS = \['metadataModel', 'metadataOverrides', 'from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'\]/);
   const table = page.slice(page.indexOf('function EndpointMappingTable('), page.indexOf('function EndpointPricingEditor('));
   assert.match(table, /mapping-grid-row[\s\S]*?is-invalid border-l-2 border-l-status-critical/);
   assert.match(table, /overflow-x-auto[\s\S]*?min-w-\[820px\][\s\S]*?mapping-grid-head/);

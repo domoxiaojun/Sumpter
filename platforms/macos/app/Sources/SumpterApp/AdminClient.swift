@@ -1913,19 +1913,38 @@ public enum AdminWire {
         }
     }
 
+    public struct CatalogDetail: Decodable, Equatable, Sendable {
+        public struct Reference: Decodable, Equatable, Sendable {
+            public struct Spec: Decodable, Equatable, Sendable {
+                public let parameters: ModelParameters
+                public let reasoning: Bool?
+                public let toolCall: Bool?
+            }
+            public let source: String
+            public let spec: Spec
+        }
+        public let endpointID, clientPattern, upstream, canonical, status: String
+        public let sources: [String: String]
+        public let parameters: ModelParameters
+        public let conflicts: [String]
+        public let reference: Reference?
+    }
+
     public struct ModelCatalogStatusResponse: Decodable, Equatable, Sendable {
         public let providerCatalog: ProviderCatalogStatus?
         public let remoteMetadata: RemoteMetadataStatus?
+        public let modelDetails: [CatalogDetail]
         public let endpoints: [EndpointCatalogStatus]
 
         enum CodingKeys: String, CodingKey {
-            case providerCatalog, remoteMetadata, endpoints
+            case providerCatalog, remoteMetadata, endpoints, modelDetails
         }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             providerCatalog = try c.decodeIfPresent(ProviderCatalogStatus.self, forKey: .providerCatalog)
             remoteMetadata = try c.decodeIfPresent(RemoteMetadataStatus.self, forKey: .remoteMetadata)
+            modelDetails = try c.decodeIfPresent([CatalogDetail].self, forKey: .modelDetails) ?? []
             endpoints = try c.decodeIfPresent([EndpointCatalogStatus].self, forKey: .endpoints) ?? []
         }
     }

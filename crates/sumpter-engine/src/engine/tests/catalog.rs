@@ -34,6 +34,7 @@ fn route_capability_ledger_uses_effective_routes_and_never_template_guesses() {
         supports_web_search: Some(false),
         prefer_websockets: Some(true),
         service_tiers: Some(vec!["priority".into()]),
+        ..Default::default()
     };
     let render = |config: &AppConfig, ledger: &EndpointCapabilities, version: &str| {
         local_models_json_with_capabilities(
@@ -549,4 +550,57 @@ fn codex_catalog_stays_within_client_size_limit_for_custom_models() {
         .expect("custom catalog");
     let bytes = serde_json::to_vec(&body).expect("catalog JSON");
     assert!(bytes.len() <= crate::model_catalog::MAX_CODEX_CATALOG_BYTES);
+}
+
+#[test]
+fn catalog_route_parameters_override_public_defaults_without_changing_request_ids() {
+    use crate::engine::catalog::local_models_json_with_capabilities;
+    use crate::model_catalog::{
+        EndpointCapabilities, endpoint_fingerprint, extract_route_capabilities,
+    };
+    let mut cfg:AppConfig=serde_json::from_value(json!({"schemaVersion":7,"endpoints":[{"id":"ep","baseURL":"https://test.invalid","enabled":true,"protocol":"openai-responses","mappings":[{"clientPattern":"alias","upstreamModel":"auto/dev"},{"clientPattern":"grok-tts"}]}]})).unwrap();
+    let claims = extract_route_capabilities(
+        &json!({"data":[{"id":"auto/dev","context_window":1048576,"max_output_tokens":393216,"reasoning":true,"reasoning_levels":["low","high","max"],"modalities":{"input":["text","image"],"output":["text"]}}]}),
+    );
+    let mut ledger = EndpointCapabilities::new();
+    ledger.insert(
+        "ep".into(),
+        (endpoint_fingerprint(&cfg.endpoints[0]), claims),
+    );
+    let render = |cfg: &AppConfig| {
+        local_models_json_with_capabilities(
+            cfg,
+            "/v1/models",
+            Some("client_version=0.171.0"),
+            &[],
+            &ledger,
+        )
+        .unwrap()
+    };
+    let result = render(&cfg);
+    let models = result["models"].as_array().unwrap();
+    assert_eq!(
+        models.iter().find(|m| m["slug"] == "grok-tts").unwrap()["visibility"],
+        "hide"
+    );
+    let alias = models.iter().find(|m| m["slug"] == "alias").unwrap();
+    assert_eq!(alias["max_context_window"], 1048576);
+    assert_eq!(alias["max_tokens"], 393216);
+    assert_eq!(alias["input_modalities"], json!(["text", "image"]));
+    assert_eq!(alias["supported_reasoning_levels"][2]["effort"], "max");
+    let mapping = &mut cfg.endpoints[0].mappings[0];
+    mapping.metadata_model = Some("gpt-6.1-sol".into());
+    mapping.metadata_overrides = Some(
+        serde_json::from_value(json!({"contextWindow":32000,"reasoningLevels":["none"]})).unwrap(),
+    );
+    assert_eq!(mapping.upstream_model_for("alias"), "auto/dev");
+    let result = render(&cfg);
+    let alias = result["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "alias")
+        .unwrap();
+    assert_eq!(alias["max_context_window"], 32000);
+    assert_eq!(alias["default_reasoning_level"], "none");
 }

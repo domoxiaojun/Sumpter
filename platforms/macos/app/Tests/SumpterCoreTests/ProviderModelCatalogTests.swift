@@ -121,3 +121,14 @@ private final class DialectCatalogURLProtocol: URLProtocol, @unchecked Sendable 
     }
     override func stopLoading() {}
 }
+
+extension ProviderModelCatalogTests {
+    func testMetadataOverrideKeepsAliasAndRoundTrips() throws {
+        let raw = #"{"clientPattern":"alias","upstreamModel":"upstream","metadataModel":"canonical","metadataOverrides":{"contextWindow":960000,"reasoningLevels":["high"],"inputModalities":["text","image"]}}"#
+        let mapping = try JSONDecoder().decode(ModelMapping.self, from: Data(raw.utf8))
+        XCTAssertEqual(mapping.upstreamModel(for: "alias"), "upstream")
+        XCTAssertEqual(mapping.metadataModel, "canonical")
+        XCTAssertEqual(mapping.metadataOverrides?.contextWindow, 960000)
+        XCTAssertEqual(try JSONDecoder().decode(ModelMapping.self, from: JSONEncoder().encode(mapping)), mapping)
+    }
+}

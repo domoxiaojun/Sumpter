@@ -672,6 +672,8 @@ async fn codex_live_rejects_a_wildcard_mapping_to_a_text_model() {
         .mappings
         .retain(|mapping| mapping.client_pattern == "gpt-4o");
     config.endpoints[0].mappings.push(ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "*".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -713,6 +715,8 @@ async fn realtime_rejects_a_wildcard_mapping_to_a_text_model() {
         .mappings
         .retain(|mapping| mapping.client_pattern == "gpt-4o");
     config.endpoints[0].mappings.push(ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "*".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,

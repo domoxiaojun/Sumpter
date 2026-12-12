@@ -266,11 +266,56 @@ function CatalogModelPicker({ models, onChange }) {
 const MAPPING_THINKING_OPTIONS = [['adaptive', '自适应'], ['passThrough', '透传'], ['disable', '禁用']];
 const MAPPING_EFFORT_OPTIONS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const MAPPING_CONTEXT_OPTIONS = [['passThrough', '标准/透传'], ['oneMillion', '1M 上下文'], ['strip', '剥离 1M']];
-const MAPPING_EDITABLE_FIELDS = ['from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'];
+const MAPPING_EDITABLE_FIELDS = ['metadataModel', 'metadataOverrides', 'from', 'to', 'clientPattern', 'upstreamModel', 'thinking', 'effort', 'context', 'failoverTimeoutSeconds'];
+
+const parameterFields = [
+  ['contextWindow', '上下文', 'number'], ['maxContextWindow', '最大上下文', 'number'], ['maxOutputTokens', '最大输出', 'number'],
+  ['reasoningLevels', '推理档位', 'list'], ['defaultReasoningLevel', '默认档位', 'text'],
+  ['inputModalities', '输入模态', 'list'], ['outputModalities', '输出模态', 'list'],
+];
+
+function metadataPatch(fields) {
+  const metadataOverrides = {};
+  for (const [key, , kind] of parameterFields) {
+    const value = fields[key]?.trim().toLowerCase();
+    if (!value) continue;
+    metadataOverrides[key] = kind === 'number' ? Number(value) : kind === 'list' ? value.split(',').map((s) => s.trim()).filter(Boolean) : value;
+  }
+  return Object.keys(metadataOverrides).length ? { metadataOverrides } : {};
+}
+
+function CatalogParameters({ row, detail, patch }) {
+  const reference = detail?.reference;
+  return (
+    <details className="col-span-full ml-11 text-xs text-muted-foreground">
+      <summary className="cursor-pointer py-1 hover:text-foreground">
+        目录参数 · {detail?.status || '待匹配'} · {detail?.canonical || row.metadataModel || '自动'}
+        {detail && !Object.keys(detail.sources).length && ' · 使用兼容默认'}
+        {!!detail?.conflicts.length && ` · ${new Set(detail.conflicts).size} 项差异`}
+      </summary>
+      <div className="my-2 space-y-3 rounded-lg border bg-muted/20 p-3">
+        <p>下方显示已保存的入口参数，切换路由时取交集。留空自动，多值用英文逗号分隔。规范型号不改变请求名。</p>
+        <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+          <label>规范型号<Input className="my-1 h-8" placeholder={detail?.canonical || '自动匹配'} value={row.metadataModel} onChange={(e) => patch({ metadataModel: e.target.value })} /></label>
+          {parameterFields.map(([key, label, kind]) => (
+            <label key={key} className="min-w-0 break-words">{label}
+              <Input className="my-1 h-8" type={kind === 'number' ? 'number' : 'text'} placeholder="自动" value={row.parameters[key] ?? ''} onChange={(e) => patch({ parameters: { ...row.parameters, [key]: e.target.value } })} />
+              {detail && <span className={detail.conflicts.includes(key) ? 'text-status-warning' : ''}>{String(detail.parameters[key] ?? '未知')} · {detail.sources[key] || '兼容默认'}</span>}
+            </label>
+          ))}
+        </div>
+        {reference && <p>{reference.source} 参考（非部署保证）：输入 {String(reference.spec.parameters.inputModalities ?? '未知')} · 输出 {String(reference.spec.parameters.outputModalities ?? '未知')} · 推理 {reference.spec.reasoning == null ? '未知' : reference.spec.reasoning ? '支持' : '不支持'}</p>}
+        <Button type="button" variant="outline" size="sm" onClick={() => patch({ metadataModel: '', parameters: {} })}>恢复自动</Button>
+      </div>
+    </details>
+  );
+}
 
 function mappingDraftRow(mapping, key) {
   return {
     _key: key,
+    metadataModel: mapping?.metadataModel || '',
+    parameters: Object.fromEntries(Object.entries(mapping?.metadataOverrides || {}).map(([k, v]) => [k, String(v)])),
     from: mappingClient(mapping),
     to: mappingUpstream(mapping),
     thinking: mapping?.thinking || 'passThrough',
@@ -286,6 +331,8 @@ function mappingFromDraftRow(row) {
   const timeout = row.failoverTimeoutSeconds === '' ? null : Number(row.failoverTimeoutSeconds);
   return {
     ...row._extra,
+    ...(row.metadataModel.trim() ? { metadataModel: row.metadataModel.trim() } : {}),
+    ...metadataPatch(row.parameters),
     from: row.from.trim(),
     to: row.to.trim(),
     thinking: row.thinking,
@@ -297,7 +344,7 @@ function mappingFromDraftRow(row) {
 
 // 入口的模型映射表:所有单元格就地编辑,勾选多行批量删除 / 批量改策略,改完一次保存。
 // 此前每条映射都要点“编辑”进弹窗、再点“删除”确认;几十个模型一条条点太慢。
-function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast }) {
+function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast, details }) {
   const baseline = JSON.stringify(endpointMappings(endpoint).map((mapping) => mappingFromDraftRow(mappingDraftRow(mapping, ''))));
   const keyRef = useRef(0);
   const nextKey = () => `m${keyRef.current += 1}`;
@@ -347,6 +394,10 @@ function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast }) {
     }
   }
   const rowError = (row) => {
+    const p = metadataPatch(row.parameters).metadataOverrides || {};
+    if ([p.contextWindow, p.maxContextWindow, p.maxOutputTokens].some((n) => n != null && (!Number.isInteger(n) || n <= 0 || n > 2147483647))) return '窗口及输出上限须为正整数';
+    if (p.contextWindow > p.maxContextWindow) return '上下文不能大于最大上下文';
+    if (p.defaultReasoningLevel && p.reasoningLevels && !p.reasoningLevels.includes(p.defaultReasoningLevel)) return '默认档位必须在推理档位内';
     if (!row.from.trim()) return '客户端模型不能为空';
     if (duplicateKeys.has(row._key)) return '与另一行的客户端模型重复';
     if (row.failoverTimeoutSeconds !== '' && !(Number(row.failoverTimeoutSeconds) > 0)) return '首响超时须留空或大于 0';
@@ -659,6 +710,7 @@ function EndpointMappingTable({ endpoint, configDoc, saveConfig, addToast }) {
                         <Trash2 className="size-3.5" />
                       </Button>
                     </span>
+                    <CatalogParameters row={row} detail={details.find((d) => d.endpointID === endpoint.id && d.clientPattern === row.from && d.upstream === (row.to || row.from))} patch={(values) => update(row._key, values)} />
                   </div>
                 );
               })}
@@ -764,6 +816,15 @@ export function PrimaryProvidersPage() {
   const [savingStickyTTL, setSavingStickyTTL] = useState(false);
   const modelCatalog = config?.modelCatalog || {};
   const [catalogRefreshing, setCatalogRefreshing] = useState(false);
+  const [catalogDetails, setCatalogDetails] = useState([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!catalogRefreshing) api.getModelCatalogStatus({ signal: controller.signal }).then((status) => {
+      if (!controller.signal.aborted) setCatalogDetails(status?.modelDetails || []);
+    }).catch(() => { if (!controller.signal.aborted) setCatalogDetails([]); });
+    return () => controller.abort();
+  }, [configDoc, catalogRefreshing]);
+  const activeDetails = catalogDetails.filter((d) => !['未启用', '通配映射'].includes(d.status));
   const [catalogIntervalDraft, setCatalogIntervalDraft] = useState(String(modelCatalog.refreshIntervalMinutes ?? 180));
 
   useEffect(() => {
@@ -2076,7 +2137,10 @@ export function PrimaryProvidersPage() {
         {/* Auto Catalog Card */}
         <Card className="flex flex-col justify-between">
           <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0 border-b border-border/70">
-            <CardTitle className="text-sm font-semibold">自动模型目录</CardTitle>
+            <div>
+              <CardTitle className="text-sm font-semibold">自动模型目录</CardTitle>
+              {activeDetails.length > 0 && <p className="mt-1 text-xs text-muted-foreground">映射参数覆盖 {activeDetails.filter((d) => Object.keys(d.sources).length).length}/{activeDetails.length} · 上游未列出 {activeDetails.filter((d) => d.status === '上游未列出').length}</p>}
+            </div>
             <StatusBadge
               text={modelCatalog.autoRefresh === false ? '已停用' : '已启用'}
               kind={modelCatalog.autoRefresh === false ? 'muted' : 'good'}
@@ -2459,7 +2523,7 @@ export function PrimaryProvidersPage() {
               </Button>
             </div>
 
-            <EndpointMappingTable endpoint={selectedEndpoint} configDoc={configDoc} saveConfig={saveConfig} addToast={addToast} />
+            <EndpointMappingTable details={catalogDetails} endpoint={selectedEndpoint} configDoc={configDoc} saveConfig={saveConfig} addToast={addToast} />
           </CardContent>
         </Card>
       )}

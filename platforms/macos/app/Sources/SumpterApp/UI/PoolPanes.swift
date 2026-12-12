@@ -236,8 +236,12 @@ struct ProvidersPane: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     if let status = model.modelCatalogStatus {
-                        let readyCount = status.endpoints.filter { $0.enabled && $0.status == "ready" }.count
+                        let readyCount = status.endpoints.filter { $0.enabled && ["ready", "已获取"].contains($0.status) && $0.error.isEmpty }.count
                         let failedCount = status.endpoints.filter { $0.enabled && !$0.error.isEmpty }.count
+                        let rows = status.modelDetails.filter { $0.status != "未启用" && $0.status != "通配映射" }
+                        if !rows.isEmpty {
+                            Text("映射参数覆盖 \(rows.filter { !$0.sources.isEmpty }.count)/\(rows.count) · 上游未列出 \(rows.filter { $0.status == "上游未列出" }.count)").font(.caption)
+                        }
                         let runningText = status.providerCatalog?.running == true ? "同步中" : "空闲"
                         let metaText: String = {
                             guard let meta = status.remoteMetadata else { return "元数据未知" }

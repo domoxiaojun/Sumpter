@@ -258,6 +258,8 @@ struct MappingEditorSheet: View {
 
     @State private var clientPattern: String
     @State private var upstreamModel: String
+    @State private var metadataModel: String
+    @State private var parameters: [String: String]
     @State private var thinking: ThinkingMode
     @State private var effortChoice: String
     @State private var context: ContextMode
@@ -270,6 +272,8 @@ struct MappingEditorSheet: View {
         self.mapping = mapping
         self.onClose = onClose
         _clientPattern = State(initialValue: mapping?.clientPattern ?? "")
+        _metadataModel = State(initialValue: mapping?.metadataModel ?? "")
+        _parameters = State(initialValue: mapping?.metadataOverrides?.displayFields ?? [:])
         _upstreamModel = State(initialValue: mapping?.upstreamModel ?? "")
         _thinking = State(initialValue: mapping?.thinking ?? .passthrough)
         _effortChoice = State(initialValue: mapping?.effort?.rawValue ?? "")
@@ -292,6 +296,7 @@ struct MappingEditorSheet: View {
                 FormLine(title: "上游模型") {
                     TextField("留空则同名", text: $upstreamModel)
                 }
+                CatalogParametersEditor(model: model, endpointID: endpointID, pattern: mapping?.clientPattern ?? "", metadataModel: $metadataModel, parameters: $parameters)
                 FormLine(title: "Thinking") {
                     VStack(alignment: .leading, spacing: 2) {
                         Picker("Thinking", selection: $thinking) {
@@ -347,12 +352,16 @@ struct MappingEditorSheet: View {
             do {
                 let timeout = try InputValidation.optionalPositiveDouble(failoverTimeout, field: "首个超时")
                 let effort = ReasoningEffort(rawValue: effortChoice)
+                let canonical = metadataModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let overrides = try ModelParameters.readFields(parameters)
                 if let mapping {
                     try await model.updateProviderMapping(
                         endpointID: endpointID,
                         mappingID: mapping.id,
                         clientPattern: clientPattern,
                         upstreamModel: upstreamModel,
+                        metadataModel: canonical.isEmpty ? nil : canonical,
+                        metadataOverrides: overrides,
                         thinking: thinking,
                         context: context,
                         failoverTimeoutSeconds: timeout,
@@ -363,6 +372,8 @@ struct MappingEditorSheet: View {
                         endpointID: endpointID,
                         clientPattern: clientPattern,
                         upstreamModel: upstreamModel,
+                        metadataModel: canonical.isEmpty ? nil : canonical,
+                        metadataOverrides: overrides,
                         thinking: thinking,
                         context: context,
                         failoverTimeoutSeconds: timeout,

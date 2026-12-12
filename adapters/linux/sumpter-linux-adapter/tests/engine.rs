@@ -258,6 +258,8 @@ fn two_endpoint_config() -> AppConfig {
     b.sticky_group = Some("default".into());
     for endpoint in [&mut a, &mut b] {
         endpoint.mappings = vec![ModelMapping {
+            metadata_model: None,
+            metadata_overrides: None,
             client_pattern: "claude-*".into(),
             context: ContextMode::OneMillion,
             failover_timeout_seconds: None,
@@ -2018,6 +2020,8 @@ async fn openai_endpoint_bridged_to_anthropic_sse() {
     // 迁移后入口已持有原池级 `claude-*` 显式映射；本用例要验证精确别名，
     // 因而用精确映射替换 fixture，避免被先出现的通配映射遮蔽。
     config.endpoints[0].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "claude-opus-5".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -2522,6 +2526,8 @@ async fn bridge_and_deferred_round_tokens() {
     let mut config = two_endpoint_config();
     config.endpoints[0].protocol = EndpointProtocolMode::OpenAI;
     config.endpoints[0].mappings.push(ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "claude-opus-5".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -3271,6 +3277,8 @@ async fn same_session_keeps_independent_assignments_per_effective_model() {
     let mut config = two_endpoint_config();
     config.endpoints[0].sticky_group = Some("ga".into());
     config.endpoints[0].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "claude-opus-5".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -3281,6 +3289,8 @@ async fn same_session_keeps_independent_assignments_per_effective_model() {
     }];
     config.endpoints[1].sticky_group = Some("gb".into());
     config.endpoints[1].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "gpt-5".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -4448,6 +4458,8 @@ async fn auto_endpoint_sends_raw_responses_body_natively() {
     // Auto 不是出站协议；本次请求实际解析为 openai-responses。
     assert_eq!(config.endpoints[0].protocol, EndpointProtocolMode::Auto);
     config.endpoints[0].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "claude-opus-*".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -5012,6 +5024,8 @@ fn native_passthrough_config(pattern: &str) -> AppConfig {
     config.endpoints[0].protocol = EndpointProtocolMode::Auto;
     // 新配置不再通过池级 globalModels 承接新规则；直接写入目标入口映射。
     config.endpoints[0].mappings.push(ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: pattern.into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -5517,6 +5531,8 @@ async fn events_separate_logical_model_from_upstream_alias() {
     config.endpoints.push({
         let mut ep = endpoint("relay", "relay.example.com", "sk-relay");
         ep.mappings = vec![ModelMapping {
+            metadata_model: None,
+            metadata_overrides: None,
             client_pattern: "gpt-5.6-luna".into(),
             context: ContextMode::Standard,
             failover_timeout_seconds: None,
@@ -5603,6 +5619,8 @@ async fn native_adapter_applies_endpoint_model_alias() {
     let mut config = two_endpoint_config();
     config.endpoints[0].protocol = EndpointProtocolMode::Auto;
     config.endpoints[0].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "gpt-5.6-terra".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -5666,6 +5684,8 @@ async fn native_adapter_applies_rule_then_endpoint_model_mapping() {
     let mut config = two_endpoint_config();
     config.endpoints[0].protocol = EndpointProtocolMode::Auto;
     config.endpoints[0].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "gpt-5.6-luna".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,

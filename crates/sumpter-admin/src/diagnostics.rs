@@ -28,6 +28,7 @@ pub async fn model_catalog_status(engine: &Engine) -> Response {
     let config = engine.config();
     json_ok(&json!({
         "providerCatalog": status,
+        "modelDetails": engine.catalog_details(),
         "remoteMetadata": status.remote_metadata,
         "endpoints": config.endpoints.iter().map(|endpoint| json!({
             "endpointID": endpoint.id,

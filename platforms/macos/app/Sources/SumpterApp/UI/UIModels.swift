@@ -78,6 +78,8 @@ struct MappingDisplayRow: Identifiable, Hashable {
     let endpointName: String
     let clientPattern: String
     let upstreamModel: String
+    let metadataModel: String?
+    let metadataOverrides: ModelParameters?
     let thinking: ThinkingMode
     let effort: ReasoningEffort?
     let context: ContextMode
@@ -89,6 +91,8 @@ struct MappingDisplayRow: Identifiable, Hashable {
         endpointName = endpoint.name
         clientPattern = mapping.clientPattern.rawValue
         upstreamModel = mapping.upstreamModel
+        metadataModel = mapping.metadataModel
+        metadataOverrides = mapping.metadataOverrides
         thinking = mapping.thinking
         effort = mapping.effort
         context = mapping.context

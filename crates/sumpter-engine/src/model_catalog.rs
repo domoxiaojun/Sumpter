@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::Value;
-use sumpter_core::config::{Endpoint, ProviderProtocol};
+use sumpter_core::config::{Endpoint, ModelParameters, ProviderProtocol};
 use sumpter_core::config_store::ConfigDir;
 
 use crate::Engine;
@@ -28,6 +28,10 @@ pub struct ModelCatalogStatus {
     /// Results discarded because the queried endpoint changed while fetching.
     pub stale_endpoints: Vec<String>,
     pub remote_metadata: RemoteMetadataStatus,
+    #[serde(skip)]
+    last_registry_sync: Option<Instant>,
+    #[serde(skip)]
+    last_reference_sync: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -68,8 +72,11 @@ pub struct ProviderCatalogSnapshot {
     pub route_capabilities: BTreeMap<String, RouteCapabilities>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RouteCapabilities {
+    pub parameters: ModelParameters,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
     pub supports_search_tool: Option<bool>,
     pub supports_web_search: Option<bool>,
     pub prefer_websockets: Option<bool>,
@@ -80,9 +87,53 @@ pub(crate) type EndpointCapabilities =
     std::collections::HashMap<String, (String, BTreeMap<String, RouteCapabilities>)>;
 
 impl RouteCapabilities {
+    pub(crate) fn clear_live_claims(&mut self) {
+        self.supports_search_tool = None;
+        self.supports_web_search = None;
+        self.service_tiers = None;
+        self.prefer_websockets = None;
+    }
     /// A richer representation of the same discovery response may fill unknown
     /// claims, but it cannot override an explicit denial in the basic catalog.
+    fn merge_parameters(&mut self, other: &Self) {
+        self.display_name = self
+            .display_name
+            .take()
+            .or_else(|| other.display_name.clone());
+        self.description = self
+            .description
+            .take()
+            .or_else(|| other.description.clone());
+        let a = &mut self.parameters;
+        let b = &other.parameters;
+        for (left, right) in [
+            (&mut a.context_window, b.context_window),
+            (&mut a.max_context_window, b.max_context_window),
+            (&mut a.max_output_tokens, b.max_output_tokens),
+        ] {
+            *left = match (*left, right) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+        }
+        for (left, right) in [
+            (&mut a.reasoning_levels, &b.reasoning_levels),
+            (&mut a.input_modalities, &b.input_modalities),
+            (&mut a.output_modalities, &b.output_modalities),
+        ] {
+            *left = match (left.take(), right) {
+                (Some(x), Some(y)) => Some(intersect_strings(&x, y)),
+                (x, y) => x.or_else(|| y.clone()),
+            };
+        }
+        a.default_reasoning_level = a
+            .default_reasoning_level
+            .take()
+            .or_else(|| b.default_reasoning_level.clone());
+    }
+
     fn supplement(&mut self, other: &Self) {
+        self.merge_parameters(other);
         fn claim(left: Option<bool>, right: Option<bool>) -> Option<bool> {
             match (left, right) {
                 (Some(left), Some(right)) => Some(left && right),
@@ -115,8 +166,7 @@ impl RouteCapabilities {
     // Catalogs of one endpoint may represent the same model in several protocols.
     // A Gemini catalog can list the model without describing Responses service tiers.
     fn merge_catalog_claims(&mut self, other: &Self) {
-        self.intersect_flags(other);
-        self.merge_reported_tiers(other);
+        self.supplement(other);
     }
 
     pub(crate) fn intersect(&mut self, other: &Self) {
@@ -135,7 +185,7 @@ impl RouteCapabilities {
     }
 }
 
-fn extract_route_capabilities(value: &Value) -> BTreeMap<String, RouteCapabilities> {
+pub(crate) fn extract_route_capabilities(value: &Value) -> BTreeMap<String, RouteCapabilities> {
     fn visit(value: &Value, output: &mut BTreeMap<String, RouteCapabilities>, depth: usize) {
         if depth > 8 || output.len() >= MAX_MODEL_CATALOG_ITEMS {
             return;
@@ -154,6 +204,9 @@ fn extract_route_capabilities(value: &Value) -> BTreeMap<String, RouteCapabiliti
             }
             if !nested && let Some(metadata) = parse_provider_model("endpoint", value) {
                 let caps = RouteCapabilities {
+                    parameters: metadata.parameters(),
+                    display_name: metadata.display_name.filter(|s| s.len() <= 256),
+                    description: metadata.description.filter(|s| s.len() <= 2048),
                     supports_search_tool: metadata.supports_search_tool,
                     supports_web_search: metadata.supports_web_search,
                     prefer_websockets: metadata.prefer_websockets,
@@ -257,6 +310,7 @@ pub(crate) struct ProviderModelMetadata {
     pub(crate) prefer_websockets: Option<bool>,
     pub(crate) service_tiers: Option<Vec<String>>,
     pub(crate) conflicts: Vec<String>,
+    pub(crate) known: BTreeSet<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -269,10 +323,13 @@ impl ModelMetadataIndex {
     pub(crate) fn lookup(&self, id: &str) -> Option<&ProviderModelMetadata> {
         let key = normalize_metadata_id(id);
         let base = key.split_once('/').map(|(_, base)| base);
+        if let Some(model) = self.models.get(&key) {
+            return Some(model);
+        }
         if let Some(canonical) = self.aliases.get(&key) {
             return self.models.get(canonical);
         }
-        if let Some(model) = self.models.get(&key) {
+        if let Some(model) = base.and_then(|key| self.models.get(key)) {
             return Some(model);
         }
         base.and_then(|base| self.aliases.get(base))
@@ -333,7 +390,7 @@ fn json_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option
 fn json_positive_u64(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
     keys.iter()
         .find_map(|key| object.get(*key).and_then(Value::as_u64))
-        .filter(|value| *value > 0)
+        .filter(|value| *value > 0 && *value <= i32::MAX as u64)
 }
 
 fn json_string_list(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<Vec<String>> {
@@ -348,6 +405,8 @@ fn json_string_list(object: &serde_json::Map<String, Value>, keys: &[&str]) -> O
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
             })
+            .filter(|s| s.len() <= 64)
+            .take(32)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         Some(values)
@@ -355,8 +414,12 @@ fn json_string_list(object: &serde_json::Map<String, Value>, keys: &[&str]) -> O
 }
 
 fn json_reasoning_levels(object: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    if object.get("reasoning").and_then(Value::as_bool) == Some(false) {
+        return Some(vec!["none".into()]);
+    }
     let value = object
         .get("supported_reasoning_levels")
+        .or_else(|| object.get("reasoning_levels"))
         .or_else(|| object.get("reasoning"))
         .or_else(|| object.get("thinking"))?;
     let value = value.get("levels").unwrap_or(value);
@@ -371,13 +434,24 @@ fn json_reasoning_levels(object: &serde_json::Map<String, Value>) -> Option<Vec<
                 .filter(|level| !level.is_empty())
                 .map(ToString::to_string)
         })
+        .filter(|s| s.len() <= 32)
+        .take(32)
         .collect::<Vec<_>>();
-    (!levels.is_empty()).then_some(levels)
+    if levels.is_empty() && object.get("reasoning").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    Some(levels)
 }
 
 pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<ProviderModelMetadata> {
     let object = value.as_object()?;
     let id = json_string(object, &["id", "slug", "name", "model", "model_id"])?;
+    let modalities = |kind: &str| {
+        value
+            .get("modalities")
+            .and_then(Value::as_object)
+            .and_then(|o| json_string_list(o, &[kind]))
+    };
     let metadata = ProviderModelMetadata {
         id: id.clone(),
         canonical_id: normalize_metadata_id(&id),
@@ -386,22 +460,37 @@ pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<Prov
         source: MetadataSource::ProviderRegistry,
         display_name: json_string(object, &["display_name", "displayName"]),
         description: json_string(object, &["description"]),
-        context_window: json_positive_u64(object, &["context_length", "context_window"]),
+        context_window: json_positive_u64(
+            object,
+            &[
+                "context_window",
+                "context_length",
+                "inputTokenLimit",
+                "max_input_tokens",
+            ],
+        ),
         max_context_window: json_positive_u64(object, &["max_context_window"]),
         max_output_tokens: json_positive_u64(
             object,
-            &["max_completion_tokens", "max_output_tokens", "max_tokens"],
+            &[
+                "max_completion_tokens",
+                "max_output_tokens",
+                "max_tokens",
+                "outputTokenLimit",
+            ],
         ),
         reasoning_levels: json_reasoning_levels(object),
         default_reasoning_level: json_string(object, &["default_reasoning_level"]),
         input_modalities: json_string_list(
             object,
             &["supportedInputModalities", "input_modalities"],
-        ),
+        )
+        .or_else(|| modalities("input")),
         output_modalities: json_string_list(
             object,
             &["supportedOutputModalities", "output_modalities"],
-        ),
+        )
+        .or_else(|| modalities("output")),
         supports_search_tool: object.get("supports_search_tool").and_then(Value::as_bool),
         supports_web_search: object
             .get("supports_web_search")
@@ -420,8 +509,23 @@ pub(crate) fn parse_provider_model(provider: &str, value: &Value) -> Option<Prov
         prefer_websockets: object.get("prefer_websockets").and_then(Value::as_bool),
         service_tiers: json_string_list(object, &["service_tiers"]),
         conflicts: Vec::new(),
+        known: Default::default(),
     };
     Some(metadata)
+}
+
+impl ProviderModelMetadata {
+    pub(crate) fn parameters(&self) -> ModelParameters {
+        ModelParameters {
+            context_window: self.context_window,
+            max_context_window: self.max_context_window,
+            max_output_tokens: self.max_output_tokens,
+            reasoning_levels: self.reasoning_levels.clone(),
+            default_reasoning_level: self.default_reasoning_level.clone(),
+            input_modalities: self.input_modalities.clone(),
+            output_modalities: self.output_modalities.clone(),
+        }
+    }
 }
 
 fn intersect_strings(left: &[String], right: &[String]) -> Vec<String> {
@@ -439,6 +543,7 @@ pub(crate) fn merge_provider_metadata(
     current: &mut ProviderModelMetadata,
     next: ProviderModelMetadata,
 ) {
+    current.known.retain(|k| next.known.contains(k));
     current.aliases.extend(next.aliases);
     current.providers.extend(next.providers);
     if next.source == MetadataSource::Fallback {
@@ -538,6 +643,7 @@ pub(crate) fn fallback_metadata(id: &str) -> ProviderModelMetadata {
         prefer_websockets: Some(false),
         service_tiers: Some(Vec::new()),
         conflicts: Vec::new(),
+        known: Default::default(),
     }
 }
 
@@ -657,6 +763,11 @@ pub(crate) fn parse_provider_metadata(value: &Value) -> Result<ModelMetadataInde
             index
                 .aliases
                 .entry(alias.clone())
+                .and_modify(|old| {
+                    if old != key {
+                        old.clear();
+                    }
+                })
                 .or_insert_with(|| key.clone());
         }
     }
@@ -674,7 +785,7 @@ mod cache_tests;
 
 #[derive(Clone)]
 struct ConditionalCatalog {
-    etag: reqwest::header::HeaderValue,
+    validator: (reqwest::header::HeaderName, reqwest::header::HeaderValue),
     body: Bytes,
     at: Instant,
 }
@@ -690,7 +801,7 @@ fn sanitize_catalog_error(error: reqwest::Error) -> String {
 }
 
 /// Scope by transport identity as well as the exact URL and header bytes.
-async fn send_catalog_request(
+pub(crate) async fn send_catalog_request(
     client: &reqwest::Client,
     request: reqwest::RequestBuilder,
     scope: &str,
@@ -719,12 +830,12 @@ async fn send_catalog_request(
         .lock()
         .unwrap()
         .get(&key)
-        .filter(|entry| entry.at.elapsed() < Duration::from_secs(3600))
+        .filter(|entry| entry.at.elapsed() < Duration::from_secs(25 * 3600))
         .cloned();
     if let Some(entry) = &cached {
         request
             .headers_mut()
-            .insert(reqwest::header::IF_NONE_MATCH, entry.etag.clone());
+            .insert(entry.validator.0.clone(), entry.validator.1.clone());
     }
     let response = client
         .execute(request)
@@ -744,18 +855,31 @@ async fn send_catalog_request(
     if response.status() != StatusCode::OK {
         return Ok(response);
     }
-    let etag = response
-        .headers()
-        .get(reqwest::header::ETAG)
-        .filter(|v| v.as_bytes().len() <= 1024)
-        .cloned();
+    use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+    let validator = [(ETAG, IF_NONE_MATCH), (LAST_MODIFIED, IF_MODIFIED_SINCE)]
+        .into_iter()
+        .find_map(|(from, to)| {
+            response
+                .headers()
+                .get(from)
+                .filter(|v| v.as_bytes().len() <= 1024)
+                .map(|v| (to, v.clone()))
+        });
     let headers = response.headers().clone();
-    let body = read_body(response).await?;
-    if let Some(etag) = etag
+    let body = read_limited(
+        response,
+        if scope == "public-pricing" {
+            12 * 1024 * 1024
+        } else {
+            MAX_MODEL_CATALOG_BYTES
+        },
+    )
+    .await?;
+    if let Some(validator) = validator
         && serde_json::from_slice::<Value>(&body).is_ok()
     {
         let mut cache = conditional_catalogs().lock().unwrap();
-        cache.retain(|_, entry| entry.at.elapsed() < Duration::from_secs(3600));
+        cache.retain(|_, entry| entry.at.elapsed() < Duration::from_secs(25 * 3600));
         while cache.len() >= 32
             || cache.values().map(|e| e.body.len()).sum::<usize>() + body.len() > 16 * 1024 * 1024
         {
@@ -771,7 +895,7 @@ async fn send_catalog_request(
         cache.insert(
             key,
             ConditionalCatalog {
-                etag,
+                validator,
                 body: body.clone(),
                 at: Instant::now(),
             },
@@ -805,6 +929,8 @@ impl ModelCatalogScheduler {
         if engine.claim_catalog_hydration()
             && let Some(dir) = engine.config_dir()
         {
+            crate::catalog_reference::hydrate(&dir);
+            engine.hydrate_route_metadata(&dir);
             if let Ok(bytes) = dir.load_model_catalog("codex_client_models.json")
                 && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
                 && let Ok(revision) = codex_client_catalog::replace_templates(&value)
@@ -847,6 +973,16 @@ impl ModelCatalogScheduler {
                     return;
                 }
                 let settings = self.engine.config().model_catalog.clone();
+                let fingerprint = || {
+                    self.engine
+                        .config()
+                        .endpoints
+                        .iter()
+                        .filter(|e| e.enabled)
+                        .map(endpoint_fingerprint)
+                        .collect::<BTreeSet<_>>()
+                };
+                let mut observed_endpoints = fingerprint();
                 let mut observed_settings = (
                     settings.auto_refresh,
                     settings.refresh_interval_minutes,
@@ -858,7 +994,7 @@ impl ModelCatalogScheduler {
                 {
                     tokio::select! {
                         _ = shutdown.cancelled() => return,
-                        _ = self.refresh_once() => {}
+                        _ = self.refresh(false) => {}
                     }
                 }
                 startup = false;
@@ -880,6 +1016,14 @@ impl ModelCatalogScheduler {
                             };
                             if should_check {
                                 let next = self.engine.config().model_catalog.clone();
+                                let current = fingerprint();
+                                if next.auto_refresh && current != observed_endpoints {
+                                    tokio::select! {
+                                        _ = shutdown.cancelled() => return,
+                                        _ = self.refresh_changed(&observed_endpoints) => {}
+                                    }
+                                }
+                                observed_endpoints = current;
                                 let next_key = (
                                     next.auto_refresh,
                                     next.refresh_interval_minutes,
@@ -908,7 +1052,7 @@ impl ModelCatalogScheduler {
                 if settings.auto_refresh || settings.remote_metadata_enabled {
                     tokio::select! {
                         _ = shutdown.cancelled() => return,
-                        _ = self.refresh_once() => {}
+                        _ = self.refresh(false) => {}
                     }
                 }
             }
@@ -922,9 +1066,32 @@ impl ModelCatalogScheduler {
             .clone()
     }
 
+    async fn refresh_changed(&self, previous: &BTreeSet<String>) {
+        let changed = self
+            .engine
+            .config()
+            .endpoints
+            .iter()
+            .filter(|ep| ep.enabled && !previous.contains(&endpoint_fingerprint(ep)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut probes = futures_util::stream::iter(changed)
+            .map(|ep| async move { ProviderCatalogFetcher::fetch(&ep).await })
+            .buffer_unordered(4);
+        while let Some(snapshot) = probes.next().await {
+            if let Err(error) = self.engine.apply_provider_catalog_snapshot(&snapshot).await {
+                tracing::warn!(%error,"刷新变更入口失败");
+            }
+        }
+    }
+
     pub async fn refresh_once(&self) {
+        self.refresh(true).await;
+    }
+
+    async fn refresh(&self, manual: bool) {
         let config = self.engine.config();
-        {
+        let (registry_due, reference_due) = {
             let mut status = self
                 .status
                 .write()
@@ -932,29 +1099,47 @@ impl ModelCatalogScheduler {
             status.running = true;
             status.last_error.clear();
             status.last_run_at = unix_timestamp();
-        }
-
-        let metadata = if config.model_catalog.remote_metadata_enabled {
-            let (meta_status, _pricing_sync) = tokio::join!(
-                refresh_remote_metadata(self.engine.config_dir()),
-                self.engine.runtime_sync_official_pricing_async(),
-            );
-            Some(meta_status)
-        } else {
-            None
+            let due = |last: Option<Instant>, hours| {
+                config.model_catalog.remote_metadata_enabled
+                    && (manual
+                        || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(hours * 3600u64)))
+            };
+            (
+                due(status.last_registry_sync, 3u64),
+                due(status.last_reference_sync, 12u64),
+            )
         };
-        let mut tasks = futures_util::stream::iter(if config.model_catalog.auto_refresh {
-            config
-                .endpoints
-                .iter()
-                .filter(|endpoint| endpoint.enabled)
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        })
-        .map(|endpoint| async move { ProviderCatalogFetcher::fetch(&endpoint).await })
-        .buffer_unordered(4);
+        // Both public specifications share the pricing downloads. A manual refresh
+        // bypasses the cadence, but never the remote metadata opt-out.
+        let (metadata, pricing_sync) = tokio::join!(
+            async {
+                if registry_due {
+                    Some(refresh_remote_metadata(self.engine.config_dir()).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if reference_due {
+                    Some(self.engine.runtime_sync_official_pricing_async().await)
+                } else {
+                    None
+                }
+            }
+        );
+        let mut tasks =
+            futures_util::stream::iter(if manual || config.model_catalog.auto_refresh {
+                config
+                    .endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.enabled)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            })
+            .map(|endpoint| async move { ProviderCatalogFetcher::fetch(&endpoint).await })
+            .buffer_unordered(4);
 
         let mut failures = Vec::new();
         let mut stale_endpoints = Vec::new();
@@ -980,11 +1165,19 @@ impl ModelCatalogScheduler {
             .write()
             .expect("model catalog status lock poisoned");
         status.running = false;
+        match pricing_sync {
+            Some(Ok(_)) => status.last_reference_sync = Some(Instant::now()),
+            Some(Err(error)) => failures.push(format!("公共参数与定价：{error}")),
+            None => {}
+        }
         status.last_error = failures.join("；");
         status.stale_endpoints = stale_endpoints;
         let minutes = self.engine.config().model_catalog.refresh_interval_minutes;
         status.next_run_at = unix_timestamp_after(minutes.saturating_mul(60));
         if let Some(metadata) = metadata {
+            if metadata.error.is_empty() {
+                status.last_registry_sync = Some(Instant::now());
+            }
             status.remote_metadata = metadata;
             if status.remote_metadata.models_revision != previous_metadata.models_revision {
                 let _ =
@@ -1046,12 +1239,18 @@ async fn refresh_remote_metadata(dir: Option<ConfigDir>) -> RemoteMetadataStatus
             return status;
         }
     };
-    let models = fetch_metadata(&client, &[MODELS_PRIMARY, MODELS_MIRROR]).await;
-    let codex = fetch_metadata(&client, &[CODEX_PRIMARY, CODEX_MIRROR]).await;
+    let (models, codex) = tokio::join!(
+        fetch_metadata(&client, &[MODELS_PRIMARY, MODELS_MIRROR]),
+        fetch_metadata(&client, &[CODEX_PRIMARY, CODEX_MIRROR])
+    );
     let mut errors = Vec::new();
     if let Ok((payload, source)) = models {
         if let Err(error) = validate_models_metadata(&payload) {
             errors.push(format!("models.json: {error}"));
+        } else if parse_provider_metadata(&payload)
+            .is_ok_and(|new| new.models.len() * 2 < provider_metadata_snapshot().models.len())
+        {
+            errors.push("公共模型数量异常减少，保留上次结果".into());
         } else if let Err(error) = replace_provider_metadata(&payload) {
             errors.push(format!("models.json: {error}"));
         } else if let Some(dir) = &dir {
@@ -1540,13 +1739,16 @@ async fn fetch_inner(
 }
 
 async fn read_body(response: reqwest::Response) -> Result<Bytes, String> {
+    read_limited(response, MAX_MODEL_CATALOG_BYTES).await
+}
+async fn read_limited(response: reqwest::Response, limit: usize) -> Result<Bytes, String> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk =
             chunk.map_err(|error| format!("读取响应失败 {}", sanitize_catalog_error(error)))?;
-        if body.len().saturating_add(chunk.len()) > MAX_MODEL_CATALOG_BYTES {
-            return Err(format!("响应过大(>{} KiB)", MAX_MODEL_CATALOG_BYTES / 1024));
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("响应过大(>{} KiB)", limit / 1024));
         }
         body.extend_from_slice(&chunk);
     }

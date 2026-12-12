@@ -277,6 +277,8 @@ mod tests {
             request_policy: Default::default(),
             endpoints: vec![Endpoint {
                 mappings: vec![ModelMapping {
+                    metadata_model: None,
+                    metadata_overrides: None,
                     client_pattern: "claude-opus-*".into(),
                     context: ContextMode::OneMillion,
                     failover_timeout_seconds: None,
@@ -330,6 +332,8 @@ mod tests {
 
         // 同一目标协议组合的多个模型应合并为单条提示，避免刷屏。
         c.endpoints[0].mappings.push(ModelMapping {
+            metadata_model: None,
+            metadata_overrides: None,
             client_pattern: "claude-sonnet-*".into(),
             context: ContextMode::OneMillion,
             failover_timeout_seconds: None,
@@ -440,6 +444,8 @@ mod tests {
         let mut c = config();
         let mut b = endpoint("b", "sk-33334444");
         b.mappings.push(ModelMapping {
+            metadata_model: None,
+            metadata_overrides: None,
             client_pattern: "claude-opus-5".into(),
             context: ContextMode::Standard,
             failover_timeout_seconds: None,

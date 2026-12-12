@@ -13,6 +13,7 @@ pub enum ModelCapability {
     Text,
     Image,
     Video,
+    Audio,
     /// Realtime / Live 语音面。可由入口直接声明，也兼容旧的 mapping 声明；
     /// 用来确认某个入口确实支持原生语音面，而不是靠普通文本模型名猜测。
     Live,
@@ -29,6 +30,7 @@ impl ModelCapability {
             Self::Text => "text",
             Self::Image => "image",
             Self::Video => "video",
+            Self::Audio => "audio",
             Self::Live => "live",
             Self::Files => "files",
         }
@@ -39,7 +41,17 @@ impl ModelCapability {
 pub fn inferred_capabilities(client_pattern: &str) -> Vec<ModelCapability> {
     let cleaned = model_name::clean(client_pattern).to_ascii_lowercase();
     let stem = cleaned.strip_suffix("-*").unwrap_or(&cleaned);
-    if is_live_stem(stem) {
+    if ["grok-tts", "grok-voice-tts", "tts-1", "gpt-4o-mini-tts"]
+        .iter()
+        .any(|name| {
+            stem == *name
+                || stem
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('-'))
+        })
+    {
+        vec![ModelCapability::Audio]
+    } else if is_live_stem(stem) {
         vec![ModelCapability::Live]
     } else if is_video_stem(stem) {
         vec![ModelCapability::Video]

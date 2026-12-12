@@ -6,6 +6,7 @@
 //! a fake adapter.
 
 pub mod boundary;
+mod catalog_reference;
 pub mod health;
 mod http_headers;
 pub mod inbound_tls;

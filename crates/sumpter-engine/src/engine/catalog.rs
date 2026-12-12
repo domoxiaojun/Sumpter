@@ -6,15 +6,14 @@ use serde_json::{Value, json};
 
 use sumpter_core::config::AppConfig;
 
-use crate::model_catalog::{
-    MetadataSource, ProviderModelMetadata, aggregate_metadata, fallback_metadata,
-    provider_metadata_snapshot,
-};
+use crate::model_catalog::{ProviderModelMetadata, aggregate_metadata};
 
 use super::context::header_value;
 use super::http_response::{error_response, json_response};
 use super::protocol::{decoded_query_value, strict_percent_decode};
 
+#[path = "catalog_metadata.rs"]
+mod catalog_metadata;
 #[path = "codex_client_catalog.rs"]
 pub(crate) mod codex_client_catalog;
 
@@ -100,10 +99,10 @@ fn collect_local_models(
     requested_id: Option<&str>,
     ledger: &crate::model_catalog::EndpointCapabilities,
 ) -> Vec<LocalModelEntry> {
-    let metadata_index = provider_metadata_snapshot();
     let templates = codex_client_catalog::templates()
         .read()
         .expect("Codex client catalog lock poisoned");
+    let resolver = catalog_metadata::Resolver::new(&templates, ledger);
     let mut models = std::collections::BTreeMap::<
         String,
         (
@@ -164,6 +163,7 @@ fn collect_local_models(
                         sumpter_core::capability::ModelCapability::Text,
                         sumpter_core::capability::ModelCapability::Image,
                         sumpter_core::capability::ModelCapability::Video,
+                        sumpter_core::capability::ModelCapability::Audio,
                         sumpter_core::capability::ModelCapability::Live,
                         sumpter_core::capability::ModelCapability::Files,
                     ]
@@ -196,28 +196,17 @@ fn collect_local_models(
                     sumpter_core::capability::ModelCapability::Text,
                     sumpter_core::capability::ModelCapability::Image,
                     sumpter_core::capability::ModelCapability::Video,
+                    sumpter_core::capability::ModelCapability::Audio,
                     sumpter_core::capability::ModelCapability::Live,
                     sumpter_core::capability::ModelCapability::Files,
                 ] {
                     if let Some(mapping) = endpoint.mapping_for_capability(&model, wanted) {
                         let upstream = mapping.upstream_model_for(&model);
-                        let mut metadata = metadata_index
-                            .lookup(&upstream)
-                            .cloned()
-                            .unwrap_or_else(|| fallback_metadata(&upstream));
-                        if metadata.source == MetadataSource::Fallback
-                            && endpoint.catalog.as_ref().is_some_and(|catalog| {
-                                catalog.models.iter().any(|model| {
-                                    sumpter_core::model_name::clean(model)
-                                        == sumpter_core::model_name::clean(&upstream)
-                                })
-                            })
-                        {
-                            metadata.source = MetadataSource::EndpointCatalog;
-                        }
                         upstream_candidates
                             .entry(upstream.clone())
-                            .or_insert_with(|| templates.resolve_metadata(&upstream, metadata));
+                            .or_insert_with(|| {
+                                resolver.resolve(endpoint, mapping, &upstream).metadata
+                            });
                     }
                 }
                 entry.1.extend(upstream_candidates.into_values());
@@ -281,14 +270,53 @@ fn collect_local_models(
 }
 
 pub(super) fn openai_model_object(model: &LocalModelEntry) -> Value {
-    json!({
+    let mut object = json!({
         "id": model.id,
         "object": "model",
         "created": 0,
         "owned_by": "sumpter",
         "sumpter_compatibility": model.compatibility,
         "capabilities": model.capabilities.iter().map(|capability| capability.as_str()).collect::<Vec<_>>(),
-    })
+    });
+    let m = &model.metadata;
+    for (key, wire, value) in [
+        ("contextWindow", "context_window", json!(m.context_window)),
+        (
+            "maxContextWindow",
+            "max_context_window",
+            json!(m.max_context_window),
+        ),
+        (
+            "maxOutputTokens",
+            "max_output_tokens",
+            json!(m.max_output_tokens),
+        ),
+        (
+            "reasoningLevels",
+            "reasoning_levels",
+            json!(m.reasoning_levels),
+        ),
+        (
+            "defaultReasoningLevel",
+            "default_reasoning_level",
+            json!(m.default_reasoning_level),
+        ),
+        (
+            "inputModalities",
+            "input_modalities",
+            json!(m.input_modalities),
+        ),
+        (
+            "outputModalities",
+            "output_modalities",
+            json!(m.output_modalities),
+        ),
+    ] {
+        if m.known.contains(key) {
+            object[wire] = value;
+        }
+    }
+    object
 }
 
 pub(super) fn is_media_only_conversation_model(model: &str) -> bool {
@@ -297,6 +325,7 @@ pub(super) fn is_media_only_conversation_model(model: &str) -> bool {
         matches!(
             capability,
             sumpter_core::capability::ModelCapability::Image
+                | sumpter_core::capability::ModelCapability::Audio
                 | sumpter_core::capability::ModelCapability::Video
         )
     });
@@ -311,6 +340,7 @@ pub(super) fn is_codex_chat_model(
             matches!(
                 capability,
                 sumpter_core::capability::ModelCapability::Image
+                    | sumpter_core::capability::ModelCapability::Audio
                     | sumpter_core::capability::ModelCapability::Video
                     | sumpter_core::capability::ModelCapability::Live
             )
@@ -341,12 +371,19 @@ pub(super) fn anthropic_model_object(model: &LocalModelEntry) -> Value {
 }
 
 fn gemini_model_object(model: &LocalModelEntry) -> Value {
-    json!({
+    let mut object = json!({
         "name": format!("models/{}", model.id),
         "baseModelId": model.id,
         "displayName": model.id,
         "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
-    })
+    });
+    if model.metadata.known.contains("contextWindow") {
+        object["inputTokenLimit"] = json!(model.metadata.context_window);
+    }
+    if model.metadata.known.contains("maxOutputTokens") {
+        object["outputTokenLimit"] = json!(model.metadata.max_output_tokens);
+    }
+    object
 }
 
 #[cfg(test)]
@@ -371,6 +408,7 @@ pub(super) fn local_models_json_with_capabilities(
         .and_then(|value| match value.to_ascii_lowercase().as_str() {
             "text" => Some(sumpter_core::capability::ModelCapability::Text),
             "image" => Some(sumpter_core::capability::ModelCapability::Image),
+            "audio" => Some(sumpter_core::capability::ModelCapability::Audio),
             "video" => Some(sumpter_core::capability::ModelCapability::Video),
             "live" | "realtime" => Some(sumpter_core::capability::ModelCapability::Live),
             "files" => Some(sumpter_core::capability::ModelCapability::Files),

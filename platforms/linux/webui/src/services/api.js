@@ -395,6 +395,8 @@ export function toWireConfig(document) {
         // wire names for callers that pass a raw Rust document directly.
         clientPattern: String(mapping.from ?? mapping.clientPattern ?? '').trim(),
         upstreamModel: String(mapping.to ?? mapping.upstreamModel ?? '').trim(),
+        ...(mapping.metadataModel?.trim() ? { metadataModel: mapping.metadataModel.trim() } : {}),
+        ...(Object.keys(mapping.metadataOverrides || {}).length ? { metadataOverrides: mapping.metadataOverrides } : {}),
         thinking: thinkingToWire[mapping.thinking] || 'disabled',
         context: contextToWire[mapping.context] || 'standard',
         ...(mapping.effort && mapping.effort !== 'auto' ? { effort: mapping.effort } : {}),

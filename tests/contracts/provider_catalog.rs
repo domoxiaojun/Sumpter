@@ -94,7 +94,7 @@ async fn cpa_capability_discovery_does_not_expand_model_membership() {
     let router = Router::new().route("/v1/models", get(|uri: axum::http::Uri| async move {
         if uri.query() == Some("client_version=cpa") {
             Json(json!({"models":[
-                {"slug":"synthetic", "supports_search_tool":true,"prefer_websockets":true,"service_tiers":[{"id":"priority"}],"cpa_capabilities":{"web_search":false}},
+                {"slug":"synthetic", "context_window":272000,"max_context_window":872000,"input_modalities":["text","image"],"supported_reasoning_levels":[{"effort":"ultra"}],"supports_search_tool":true,"prefer_websockets":true,"service_tiers":[{"id":"priority"}],"cpa_capabilities":{"web_search":false}},
                 {"slug":"hidden-extra", "supports_search_tool":true},
                 {"slug":"denied", "supports_search_tool":true,"prefer_websockets":true,"service_tiers":[{"id":"priority"}],"cpa_capabilities":{"web_search":true}}
             ]}))
@@ -116,6 +116,16 @@ async fn cpa_capability_discovery_does_not_expand_model_membership() {
     assert_eq!(snapshot.models, ["denied", "synthetic"]);
     assert_eq!(snapshot.route_capabilities.len(), 2);
     let caps = &snapshot.route_capabilities["synthetic"];
+    assert_eq!(caps.parameters.context_window, Some(272000));
+    assert_eq!(caps.parameters.max_context_window, Some(872000));
+    assert_eq!(
+        caps.parameters.reasoning_levels.as_deref().unwrap(),
+        ["ultra"]
+    );
+    assert_eq!(
+        caps.parameters.input_modalities.as_deref().unwrap(),
+        ["text", "image"]
+    );
     assert_eq!(caps.supports_search_tool, Some(true));
     assert_eq!(caps.supports_web_search, Some(false));
     assert_eq!(caps.prefer_websockets, Some(true));

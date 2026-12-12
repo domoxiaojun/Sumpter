@@ -130,6 +130,8 @@ fn single_wire_config(wire: Wire) -> AppConfig {
     let endpoint = &mut config.endpoints[0];
     endpoint.protocol = wire.mode();
     endpoint.mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "claude-*".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,
@@ -914,6 +916,8 @@ async fn output_speed_observes_passthrough_openai_responses_stream() {
     cfg.endpoints.truncate(1);
     cfg.endpoints[0].protocol = EndpointProtocolMode::Auto;
     cfg.endpoints[0].mappings = vec![ModelMapping {
+        metadata_model: None,
+        metadata_overrides: None,
         client_pattern: "*".into(),
         context: ContextMode::Standard,
         failover_timeout_seconds: None,

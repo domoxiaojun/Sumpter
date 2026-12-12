@@ -11,8 +11,7 @@ use super::LocalModelEntry;
 use super::is_codex_chat_model;
 use super::supports_extended_reasoning_levels;
 use crate::model_catalog::{
-    MAX_CODEX_CATALOG_BYTES, MetadataSource, ProviderModelMetadata, complete_metadata,
-    parse_provider_model,
+    MAX_CODEX_CATALOG_BYTES, MetadataSource, ProviderModelMetadata, parse_provider_model,
 };
 
 const CODEX_CLIENT_MODELS_JSON: &str = include_str!("codex_client_models.json");
@@ -32,7 +31,7 @@ pub(super) fn templates() -> &'static RwLock<CodexClientTemplates> {
 }
 
 impl CodexClientTemplates {
-    fn lookup(&self, id: &str) -> Option<&Value> {
+    pub(super) fn lookup(&self, id: &str) -> Option<&Value> {
         let id = id.trim().to_ascii_lowercase();
         self.by_slug.get(&id).or_else(|| {
             id.split_once('/')
@@ -40,7 +39,16 @@ impl CodexClientTemplates {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_metadata(
+        &self,
+        upstream: &str,
+        metadata: ProviderModelMetadata,
+    ) -> ProviderModelMetadata {
+        crate::model_catalog::complete_metadata(upstream, self.resolve_sparse(upstream, metadata))
+    }
+
+    pub(super) fn resolve_sparse(
         &self,
         upstream: &str,
         mut metadata: ProviderModelMetadata,
@@ -80,7 +88,7 @@ impl CodexClientTemplates {
             metadata.prefer_websockets = Some(false);
             metadata.service_tiers = Some(Vec::new());
         }
-        complete_metadata(upstream, metadata)
+        metadata
     }
 }
 
@@ -386,7 +394,7 @@ fn apply_metadata_overrides(
     let Some(object) = entry.as_object_mut() else {
         return;
     };
-    if !from_template {
+    if !from_template || metadata.source == MetadataSource::EndpointCatalog {
         object.insert(
             "display_name".into(),
             json!(metadata.display_name.as_deref().unwrap_or(&metadata.id)),

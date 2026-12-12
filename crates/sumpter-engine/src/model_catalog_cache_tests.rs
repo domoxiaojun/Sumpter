@@ -114,3 +114,22 @@ async fn overlapping_catalog_refreshes_share_one_probe() {
     assert_eq!(all.load(Ordering::SeqCst), 1);
     task.abort();
 }
+
+#[tokio::test]
+async fn catalog_manual_refresh_bypasses_automatic_interval_without_enabling_remote_sources() {
+    let (base, all, _, task) = server().await;
+    let config=serde_json::from_value(serde_json::json!({"schemaVersion":7,"modelCatalog":{"autoRefresh":false,"remoteMetadataEnabled":false},"endpoints":[{"id":"local","baseURL":base,"enabled":true,"protocol":"openai","mappings":[{"clientPattern":"fixture-model"}]}]})).unwrap();
+    let engine = Engine::new(
+        config,
+        None,
+        Arc::new(crate::outbound::ReqwestTransport::new()),
+    );
+    let scheduler = ModelCatalogScheduler::new(engine.clone());
+    scheduler.refresh(false).await;
+    assert_eq!(all.load(Ordering::SeqCst), 0);
+    scheduler.refresh_once().await;
+    task.abort();
+    assert!(all.load(Ordering::SeqCst) > 0);
+    assert_eq!(engine.catalog_details()[0]["status"], "上游已列出");
+    assert!(!scheduler.status().await.remote_metadata.enabled);
+}

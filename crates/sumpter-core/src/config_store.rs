@@ -231,7 +231,12 @@ impl ConfigDir {
     fn is_supported_model_catalog_file(name: &str) -> bool {
         matches!(
             name,
-            "models.json" | "codex_client_models.json" | "official_pricing.json"
+            "models.json"
+                | "codex_client_models.json"
+                | "official_pricing.json"
+                | "route_metadata.json"
+                | "models_dev.json"
+                | "litellm.json"
         )
     }
 
@@ -778,6 +783,23 @@ fn validate_current_wire_secrets(value: &Value, require_secrets: bool) -> Result
             .ok_or_else(|| "endpoints 必须是数组".to_string())?,
     };
     for (endpoint_index, endpoint) in endpoints.iter().enumerate() {
+        for mapping in endpoint
+            .get("mappings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(value) = mapping.get("metadataOverrides").filter(|v| !v.is_null()) {
+                serde_json::from_value::<crate::config::ModelParameters>(value.clone())
+                    .map_err(|e| format!("模型参数无效: {e}"))?
+                    .validate()?;
+            }
+            if let Some(id) = mapping.get("metadataModel").and_then(Value::as_str)
+                && (id.trim().is_empty() || id.len() > 256 || id.contains(char::is_control))
+            {
+                return Err("规范型号无效".into());
+            }
+        }
         if endpoint.get("searchDialect").is_some() {
             return Err(format!(
                 "endpoints[{endpoint_index}] 不允许遗留 searchDialect；WebSearch 能力由目标协议决定"

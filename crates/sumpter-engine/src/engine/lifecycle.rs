@@ -147,12 +147,6 @@ impl Engine {
             {
                 return Ok(CatalogApplyOutcome::Stale);
             }
-            engine
-                .inner
-                .catalog_attempted_at
-                .write()
-                .unwrap()
-                .insert(snapshot.endpoint_id.clone(), snapshot.attempted_at.clone());
             let mut catalog = endpoint.catalog.clone().unwrap_or_default();
             catalog.attempted_at = snapshot.attempted_at.clone();
             if let Some(error) = &snapshot.error {
@@ -217,6 +211,11 @@ impl Engine {
         {
             return;
         }
+        self.inner
+            .catalog_attempted_at
+            .write()
+            .unwrap()
+            .insert(snapshot.endpoint_id.clone(), snapshot.attempted_at.clone());
         let mut ledger = self.inner.endpoint_capabilities.write().unwrap();
         ledger.retain(|id, (fingerprint, _)| {
             config.endpoint(id).is_some_and(|endpoint| {
@@ -224,17 +223,54 @@ impl Engine {
                     && crate::model_catalog::endpoint_fingerprint(endpoint) == *fingerprint
             })
         });
-        ledger.insert(
-            snapshot.endpoint_id.clone(),
-            (
-                snapshot.endpoint_fingerprint.clone(),
-                if snapshot.error.is_none() {
-                    snapshot.route_capabilities.clone()
-                } else {
-                    Default::default()
-                },
-            ),
+        if snapshot.error.is_some() {
+            if let Some((_, models)) = ledger.get_mut(&snapshot.endpoint_id) {
+                for route in models.values_mut() {
+                    route.clear_live_claims();
+                }
+            }
+            return;
+        }
+        let next = (
+            snapshot.endpoint_fingerprint.clone(),
+            snapshot.route_capabilities.clone(),
         );
+        if ledger.get(&snapshot.endpoint_id) == Some(&next) {
+            return;
+        }
+        ledger.insert(snapshot.endpoint_id.clone(), next);
+        if let Some(dir) = self.config_dir() {
+            // Persist only normalized fields. No headers, instructions or upstream response bodies.
+            match serde_json::to_vec(&*ledger) {
+                Ok(bytes) if bytes.len() <= 16 * 1024 * 1024 => {
+                    if let Err(error) = dir.save_model_catalog("route_metadata.json", &bytes) {
+                        tracing::warn!(%error,"保存入口模型参数失败");
+                    }
+                }
+                _ => tracing::warn!("入口模型参数缓存超限"),
+            }
+        }
+    }
+
+    pub(crate) fn hydrate_route_metadata(&self, dir: &sumpter_core::config_store::ConfigDir) {
+        let config = self.config();
+        if let Ok(bytes) = dir.load_model_catalog("route_metadata.json")
+            && bytes.len() <= 16 * 1024 * 1024
+            && let Ok(cached) =
+                serde_json::from_slice::<crate::model_catalog::EndpointCapabilities>(&bytes)
+        {
+            let mut ledger = self.inner.endpoint_capabilities.write().unwrap();
+            for (id, (fp, mut models)) in cached {
+                for route in models.values_mut() {
+                    route.clear_live_claims();
+                }
+                if config.endpoint(&id).is_some_and(|ep| {
+                    ep.enabled && crate::model_catalog::endpoint_fingerprint(ep) == fp
+                }) {
+                    ledger.entry(id).or_insert((fp, models));
+                }
+            }
+        }
     }
 
     /// session affinity 的后台防抖任务。SQLite 自己的专用 worker 已按

@@ -1481,6 +1481,10 @@ mod model_catalog_tests {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelMapping {
+    #[serde(rename = "metadataModel", default, skip_serializing_if = "is_none")]
+    pub metadata_model: Option<String>,
+    #[serde(rename = "metadataOverrides", default, skip_serializing_if = "is_none")]
+    pub metadata_overrides: Option<ModelParameters>,
     #[serde(rename = "clientPattern")]
     pub client_pattern: String,
     #[serde(default)]
@@ -1504,6 +1508,74 @@ pub struct ModelMapping {
     /// Mapping-level capabilities. Empty means infer from `clientPattern`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<ModelCapability>,
+}
+
+/// Only descriptive fields may be overridden. Never grant tools or transports.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelParameters {
+    #[serde(skip_serializing_if = "is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub max_context_window: Option<u64>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub reasoning_levels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub default_reasoning_level: Option<String>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub output_modalities: Option<Vec<String>>,
+}
+
+impl ModelParameters {
+    pub fn validate(&self) -> Result<(), String> {
+        if [
+            self.context_window,
+            self.max_context_window,
+            self.max_output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n == 0 || n > i32::MAX as u64)
+            || self
+                .context_window
+                .zip(self.max_context_window)
+                .is_some_and(|(a, b)| a > b)
+        {
+            return Err("模型窗口或输出上限无效".into());
+        }
+        for list in [&self.input_modalities, &self.output_modalities]
+            .into_iter()
+            .flatten()
+        {
+            if list.is_empty()
+                || list.len() > 8
+                || list
+                    .iter()
+                    .any(|s| !matches!(s.as_str(), "text" | "image" | "audio" | "video" | "pdf"))
+            {
+                return Err("模型模态无效".into());
+            }
+        }
+        if self.reasoning_levels.as_ref().is_some_and(|l| {
+            l.is_empty()
+                || l.len() > 10
+                || l.iter()
+                    .any(|s| model_name::ReasoningEffort::parse(s).is_none())
+        }) || self.default_reasoning_level.as_ref().is_some_and(|s| {
+            model_name::ReasoningEffort::parse(s).is_none()
+                || self
+                    .reasoning_levels
+                    .as_ref()
+                    .is_some_and(|l| !l.contains(s))
+        }) {
+            return Err("推理档位或默认档位无效".into());
+        }
+        Ok(())
+    }
 }
 
 impl ModelMapping {

@@ -202,7 +202,7 @@ impl Engine {
         .await?
     }
     pub async fn runtime_sync_official_pricing_async(&self) -> Result<Value, String> {
-        match crate::official_pricing_sync::fetch_official_pricing_catalog().await {
+        match crate::official_pricing_sync::fetch_with_metadata(self.config_dir().as_ref()).await {
             Ok((source, models)) => {
                 if let Some(dir) = self.config_dir() {
                     let _ = crate::official_pricing_sync::save_cached_official_pricing(

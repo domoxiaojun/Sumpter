@@ -115,6 +115,25 @@ Auto/OpenAI/Responses 入口在目录成功后，还会以相同身份和凭据�
 
 Responses 入站仅支持 HTTP/SSE，模型目录始终声明 `prefer_websockets=false`；WS 升级返回 426，不受上游能力或目录缓存影响。同协议的 Responses 请求保留原始正文与 SSE 数据，包括未知字段。跨协议必须通过严格转换检查：`client_metadata`、`compaction_trigger`、非标准 `incremental_tools`、Lite 控制项和外部 `encrypted_content` 等无目标等价物时，返回 HTTP 400 `unsupported_field`，附 `field`、`sourceFormat`、`targetFormat`，不请求上游。拒绝事件只记录字段路径和协议方向。Sumpter 自有 reasoning envelope 仍可按既有校验还原；不把外部密文当作自有推理回放。
 
+### 模型目录与参数校准
+
+在入口的模型映射中展开「目录参数」。例如请求别名为 `qwen4`，已确认部署的是 `qwen4-35b-a3b`，并且实例实际只开放 64K 窗口、纯文本输入，可在该条映射中填写：
+
+```json
+{
+  "clientPattern": "qwen4",
+  "upstreamModel": "qwen4",
+  "metadataModel": "qwen4-35b-a3b",
+  "metadataOverrides": { "contextWindow": 65536, "inputModalities": ["text"] }
+}
+```
+
+`metadataModel` 只用于查参数，不改转发名。`metadataOverrides` 可单独指定 `contextWindow`、`maxContextWindow`、`maxOutputTokens`、`reasoningLevels`、`defaultReasoningLevel`、`inputModalities` 和 `outputModalities`。只覆盖窗口而不指定最大值时，两者相同。删除覆盖字段恢复自动匹配；覆盖不会修改实际部署、开通工具或新增授权模型。上游未列出不等于不可调用，不自动删除映射。
+
+同一入口按字段优先使用手动值、上游声明（包括 CPA 扩展目录）、Codex 模板、公共模型目录，最后用 models.dev 和 LiteLLM 补齐长度限制。公共源的推理布尔值和视觉规格只作参考，不据此编造档位或开通图片输入。多入口取共同能力和较小窗口。Codex 必填字段缺失时仍使用兼容默认值，管理界面会标明来源；普通 OpenAI 目录不把这些默认值当作已确认参数返回。
+
+`modelCatalog.refreshIntervalMinutes` 默认 180 分钟。自动刷新开启时，入口连接信息变化会触发该入口重新发现。公共目录与模板成功后至少间隔 3 小时，公共规格和定价共用下载，成功后至少间隔 12 小时，在下一个到期轮次更新。手动刷新可跳过间隔和入口自动刷新开关，但仍遵守 `remoteMetadataEnabled`。刷新失败时保留同一入口的历史参数，搜索和服务档位需重新确认；连接或凭据变化后不复用原入口缓存。
+
 ## modelGroups
 
 模型组把模型范围与入口绑定分开管理。组 `priority` 决定组顺序，绑定 `priority` 决定组内入口顺序。绑定的 `models` 省略或为 null 表示承接入口已添加的全部组内模型，空数组表示不承接，填写数组则进一步收紧范围。

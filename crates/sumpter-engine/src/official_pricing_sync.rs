@@ -62,6 +62,12 @@ pub fn save_cached_official_pricing(
 
 pub async fn fetch_official_pricing_catalog()
 -> Result<(String, Vec<OfficialModelPriceInput>), String> {
+    fetch_with_metadata(None).await
+}
+
+pub(crate) async fn fetch_with_metadata(
+    dir: Option<&ConfigDir>,
+) -> Result<(String, Vec<OfficialModelPriceInput>), String> {
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .http1_only()
@@ -79,6 +85,13 @@ pub async fn fetch_official_pricing_catalog()
         ),
     );
 
+    for (dev, result) in [(true, &models_dev_res), (false, &litellm_res)] {
+        if let Ok((payload, _)) = result
+            && let Err(error) = crate::catalog_reference::publish(dir, dev, payload)
+        {
+            tracing::warn!(%error,"模型参数同步失败");
+        }
+    }
     let mut errors = Vec::new();
     let models_dev_list = match models_dev_res {
         Ok((payload, _)) => match parse_models_dev_catalog(&payload) {
@@ -138,7 +151,9 @@ pub async fn fetch_official_pricing_catalog()
 async fn fetch_json(client: &reqwest::Client, urls: &[&str]) -> Result<(Value, String), String> {
     let mut errors = Vec::new();
     for url in urls {
-        match client.get(*url).send().await {
+        match crate::model_catalog::send_catalog_request(client, client.get(*url), "public-pricing")
+            .await
+        {
             Ok(response) if response.status() == StatusCode::OK => {
                 match read_bounded_bytes(response, MAX_PRICING_SOURCE_BYTES).await {
                     Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -549,7 +564,11 @@ pub fn parse_litellm_prices(value: &Value) -> Result<Vec<OfficialModelPriceInput
     normalize_official_prices(&entries.into_values().collect::<Vec<_>>())
 }
 
-fn is_first_party_litellm_provider(provider: &str) -> bool {
+pub(crate) fn is_first_party_models_dev(provider: &str) -> bool {
+    classify_models_dev_provider(provider) == ProviderPriority::FirstParty
+}
+
+pub(crate) fn is_first_party_litellm_provider(provider: &str) -> bool {
     matches!(
         provider,
         "openai"

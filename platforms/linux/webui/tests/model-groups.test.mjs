@@ -265,3 +265,13 @@ test('all and stale bindings cannot restore removed endpoint mappings', () => {
     assert.deepEqual(groupRoutePreview(c, c.modelGroups, 'gpt-5.5').map((e) => e.endpointID), ['b']);
   }
 });
+
+test('metadata overrides survive a provider save without replacing its upstream alias', () => {
+  const c = config();
+  const mapping = c.endpoints[0].mappings[0];
+  Object.assign(mapping, { upstreamModel: 'alias', metadataModel: 'canonical', metadataOverrides: { contextWindow: 960000, reasoningLevels: ['high'], inputModalities: ['text', 'image'] } });
+  const saved = toWireConfig(fromWireConfig({ config: c }).config).endpoints[0].mappings[0];
+  assert.equal(saved.metadataModel, 'canonical');
+  assert.equal(saved.upstreamModel, 'alias');
+  assert.deepEqual(saved.metadataOverrides, mapping.metadataOverrides);
+});
