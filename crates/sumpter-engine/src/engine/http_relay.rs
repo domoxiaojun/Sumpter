@@ -622,7 +622,7 @@ impl Engine {
                         bridge_stream,
                     )))
                 }
-                // Gemini 上游:在流中把 generateContent 的结果桥回 Anthropic SSE。
+                // Gemini 上游:在流中把 Interactions 或 generateContent 的结果桥回 Anthropic SSE。
                 // 该桥同时记录真实的 assistant parts(含 thoughtSignature),供本轮
                 // 结束时写入会话回放状态。
                 ProviderProtocol::Gemini => Some(Box::new(bridge_gemini::GeminiStreamBridge::new(
@@ -652,6 +652,17 @@ impl Engine {
                                 message_id,
                                 endpoint.upstream_model.clone(),
                                 client.stream,
+                            ))
+                        }
+                        ClientDialect::Gemini
+                            if super::protocol::is_interactions_path(
+                                super::protocol::path_without_query(path_and_query),
+                            ) =>
+                        {
+                            Box::new(bridge_gemini::GeminiClientBridge::interactions(
+                                endpoint.upstream_model.clone(),
+                                client.stream,
+                                message_id,
                             ))
                         }
                         ClientDialect::Gemini => Box::new(bridge_gemini::GeminiClientBridge::new(

@@ -178,7 +178,8 @@ async fn run_direction(client: Wire, upstream: Wire) {
         Wire::Anthropic => outbound["system"].to_string(),
         Wire::Chat => outbound["messages"].to_string(),
         Wire::Responses => format!("{} {}", outbound["instructions"], outbound["input"]),
-        Wire::Gemini => outbound["systemInstruction"].to_string(),
+        Wire::Gemini if client == Wire::Gemini => outbound["systemInstruction"].to_string(),
+        Wire::Gemini => outbound["system_instruction"].to_string(),
     };
     for marker in ["instruction-system", "instruction-developer"] {
         assert!(
@@ -210,6 +211,7 @@ async fn run_direction(client: Wire, upstream: Wire) {
         Wire::Anthropic => "/v1/messages",
         Wire::Chat => "/v1/chat/completions",
         Wire::Responses => "/v1/responses",
+        Wire::Gemini if client != Wire::Gemini => "/v1beta/interactions",
         Wire::Gemini => "/v1beta/models/gemini-upstream:streamGenerateContent?alt=sse",
     };
     assert_eq!(
@@ -279,12 +281,15 @@ async fn gateway_model_names_survive_native_and_translated_directions() {
                 Wire::Anthropic => "/gateway/v1/messages".into(),
                 Wire::Chat => "/gateway/v1/chat/completions".into(),
                 Wire::Responses => "/gateway/v1/responses".into(),
+                Wire::Gemini if client != Wire::Gemini => {
+                    "/gateway/models/route/v1beta/interactions".into()
+                }
                 Wire::Gemini => format!(
                     "/gateway/models/route/v1beta/models/{upstream_model}:streamGenerateContent?alt=sse"
                 ),
             };
             assert_eq!(sent[0].path, expected_path, "{client:?} -> {upstream:?}");
-            if upstream == Wire::Gemini {
+            if upstream == Wire::Gemini && client == Wire::Gemini {
                 assert!(body.get("model").is_none());
                 if client == Wire::Gemini {
                     assert_eq!(sent[0].body, raw);
@@ -478,7 +483,7 @@ async fn codex_discovers_and_calls_configured_gemini_models() {
         let expected = match upstream {
             Wire::Chat => "/v1/chat/completions",
             Wire::Responses => "/v1/responses",
-            Wire::Gemini => "/v1beta/models/gemini-dynamic-review:streamGenerateContent?alt=sse",
+            Wire::Gemini => "/v1beta/interactions",
             Wire::Anthropic => unreachable!(),
         };
         assert_eq!(fake.requests()[0].path, expected);
@@ -1049,4 +1054,147 @@ async fn live_telemetry_snapshot_tracks_active_stream_and_clears_after_completio
     let cleared = engine.live_telemetry_snapshot();
     assert_eq!(cleared.active_streams, 0);
     assert!(cleared.streams.is_empty());
+}
+
+#[tokio::test]
+async fn interactions_stateless_clients_receive_steps_in_the_requested_format() {
+    for upstream in [Wire::Anthropic, Wire::Chat, Wire::Responses] {
+        for stream in [true, false] {
+            let fake = FakeTransport::new();
+            fake.push("a.example.com", sse_ok(&[&upstream.upstream_stream()]));
+            let engine = engine_with(single_wire_config(upstream), fake.clone());
+            let body = json!({"model":"claude-opus-5","store":false,"stream":stream,"input":"hi","system_instruction":"be brief","generation_config":{"max_output_tokens":50}});
+            let (status, bytes) = call(
+                &engine,
+                loopback(),
+                "/v1beta/interactions",
+                vec![],
+                Bytes::from(body.to_string()),
+            )
+            .await;
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, 200, "{upstream:?}: {text}");
+            assert!(String::from_utf8_lossy(&fake.requests()[0].body).contains("be brief"));
+            if stream {
+                assert!(
+                    text.contains("event: step.delta")
+                        && text.contains("event: interaction.completed"),
+                    "{text}"
+                );
+            } else {
+                let response: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(response["steps"][0]["content"][0]["text"], "ok", "{text}");
+                assert_eq!(response["status"], "completed");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_interactions_default_and_unsupported_operation_fallback() {
+    for status in [200, 404, 405, 501, 400] {
+        let fake = FakeTransport::new();
+        if status == 200 {
+            fake.push("a.example.com",sse_ok(&[
+                "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",\"usage\":{\"total_input_tokens\":20,\"total_cached_tokens\":5,\"total_output_tokens\":3,\"total_thought_tokens\":2}}}\n\n",
+            ]));
+        } else {
+            fake.push(
+                "a.example.com",
+                Outcome::Status {
+                    status,
+                    headers: vec![],
+                    chunks: vec![],
+                },
+            );
+            fake.push("a.example.com", sse_ok(&[&Wire::Gemini.upstream_stream()]));
+        }
+        let engine = engine_with(single_wire_config(Wire::Gemini), fake.clone());
+        let mut request = Wire::Anthropic.body();
+        request["stream"] = json!(false);
+        let (code, bytes) = call(
+            &engine,
+            loopback(),
+            "/v1/messages",
+            vec![],
+            Bytes::from(request.to_string()),
+        )
+        .await;
+        let sent = fake.requests();
+        assert_eq!(sent[0].path, "/v1beta/interactions");
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["model"], "gemini-upstream");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][0]["type"], "user_input");
+        if status == 400 {
+            assert_eq!(sent.len(), 1);
+            assert_eq!(code, 400);
+            continue;
+        }
+        assert_eq!(code, 200, "{status}: {}", String::from_utf8_lossy(&bytes));
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["content"][0]["text"], "ok", "{reply}");
+        if status == 200 {
+            assert_eq!(reply["usage"]["cache_read_input_tokens"], 5);
+            assert_eq!(reply["usage"]["output_tokens"], 5);
+        } else {
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                sent[1].path,
+                "/v1beta/models/gemini-upstream:streamGenerateContent?alt=sse"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn auto_gemini_uses_interactions_and_agy_identity_for_each_client() {
+    for client in [Wire::Chat, Wire::Responses, Wire::Anthropic] {
+        let mut config = single_wire_config(Wire::Gemini);
+        let ep = &mut config.endpoints[0];
+        ep.protocol = EndpointProtocolMode::Auto;
+        ep.mappings[0].upstream_model = "gateway/Gemini-4-hydrogen".into();
+        let mut same_wire = ep.clone();
+        same_wire.id = "compat".into();
+        same_wire.protocol = client.mode();
+        same_wire.base_url = "https://compat.invalid".into();
+        config.endpoints.push(same_wire);
+        let fake = FakeTransport::new();
+        fake.push("a.example.com", sse_ok(&[
+            "data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+        ]));
+        let engine = engine_with(config, fake.clone());
+        let (status, bytes) = call(
+            &engine,
+            loopback(),
+            &client.inbound_path("claude-opus-5"),
+            vec![("user-agent".into(), "codex_cli_rs/1".into())],
+            Bytes::from(client.body().to_string()),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, 200, "{client:?}: {text}");
+        assert!(text.contains(client.client_marker()), "{text}");
+        let sent = fake.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/v1beta/interactions");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent[0].body).unwrap()["model"],
+            "gateway/Gemini-4-hydrogen"
+        );
+        let ua: Vec<_> = sent[0]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            ua,
+            [
+                "google-genai-sdk/1.82.0 gl-go/go1.28-20261207-RC00 cl/1038649476 +747bcf6f41 X:fieldtrack,boringcrypto,nogolistexportnewformat,noruntimecgopurego"
+            ]
+        );
+    }
 }

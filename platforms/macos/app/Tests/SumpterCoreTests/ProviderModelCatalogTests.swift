@@ -9,6 +9,9 @@ final class ProviderModelCatalogTests: XCTestCase {
             XCTAssertEqual(identities.count, 1)
             XCTAssertNotEqual(identities[0].protocolMode, .anthropic)
             XCTAssertFalse(identities[0].userAgent.hasPrefix("claude-cli"))
+            if mode == .gemini {
+                XCTAssertTrue(identities[0].userAgent.hasPrefix("google-genai-sdk/1.82.0 "))
+            }
         }
     }
 

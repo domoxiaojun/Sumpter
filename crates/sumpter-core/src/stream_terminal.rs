@@ -812,12 +812,15 @@ fn observe_output_delta_value(
                 .get("event_type")
                 .or_else(|| value.get("type"))
                 .and_then(Value::as_str);
-            if event_kind == Some("content.delta") {
+            if matches!(event_kind, Some("content.delta" | "step.delta")) {
                 let delta = value.get("delta").unwrap_or(value);
-                let is_thought = delta.get("type").and_then(Value::as_str) == Some("thought")
-                    || nonempty_str(delta.get("thought")).is_some();
+                let is_thought = matches!(
+                    delta.get("type").and_then(Value::as_str),
+                    Some("thought" | "thought_summary")
+                ) || nonempty_str(delta.get("thought")).is_some();
                 if is_thought {
                     if let Some(text) = nonempty_str(delta.get("thought"))
+                        .or_else(|| nonempty_str(delta.pointer("/content/text")))
                         .or_else(|| nonempty_str(delta.get("text")))
                         .or_else(|| nonempty_str(delta.get("content")))
                     {
@@ -1057,6 +1060,8 @@ fn observe_response_summary_value(
             .and_then(Value::as_str),
         SseDialect::Gemini => value
             .pointer("/candidates/0/finishReason")
+            .or_else(|| value.pointer("/interaction/status"))
+            .or_else(|| value.get("status").filter(|_| value.get("id").is_some()))
             .and_then(Value::as_str),
         SseDialect::OpenAiImages => None,
     };
@@ -1288,6 +1293,33 @@ fn observe_tool_call_value(
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
+            .chain(
+                value
+                    .get("step")
+                    .into_iter()
+                    .chain(
+                        value
+                            .get("content")
+                            .filter(|_| value["event_type"] == "content.start"),
+                    )
+                    .chain(
+                        value
+                            .get("steps")
+                            .or_else(|| value.get("outputs"))
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .chain(
+                        value
+                            .pointer("/interaction/steps")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .filter(|item| item["type"] == "function_call")
+                    .filter_map(|item| item["name"].as_str().map(str::to_owned)),
+            )
             .collect(),
     };
     for name in candidates {
@@ -1566,14 +1598,29 @@ fn classify_gemini(value: &Value) -> Option<SseTerminal> {
             detail: "gemini interaction error".into(),
         });
     }
+    if matches!(
+        value["event_type"].as_str(),
+        Some("interaction.failed" | "interaction.cancelled" | "interaction.incomplete")
+    ) {
+        return Some(SseTerminal::Failed {
+            detail: "gemini interaction failed or incomplete".into(),
+        });
+    }
     if interaction.get("object").and_then(Value::as_str) == Some("interaction")
+        || (interaction["id"].is_string()
+            && (interaction.get("steps").is_some()
+                || interaction.get("outputs").is_some()
+                || interaction.get("model").is_some()
+                || interaction.get("agent").is_some()))
         || value
             .get("event_type")
             .and_then(Value::as_str)
             .is_some_and(|event| event.starts_with("interaction."))
     {
         return match interaction.get("status").and_then(Value::as_str) {
-            Some("completed" | "requires_action") => Some(SseTerminal::Completed),
+            Some("completed" | "requires_action" | "requires_continuation") => {
+                Some(SseTerminal::Completed)
+            }
             Some("failed") => Some(SseTerminal::Failed {
                 detail: "gemini interaction failed".into(),
             }),

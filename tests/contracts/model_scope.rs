@@ -2,6 +2,44 @@
 use super::*;
 
 #[tokio::test]
+async fn codex_catalog_places_gpt_63_astra_before_gpt_62_when_template_is_missing() {
+    let config: AppConfig = serde_json::from_value(json!({
+        "schemaVersion": 7,
+        "endpoints": [{
+            "id": "cpa",
+            "baseURL": "https://cpa.invalid",
+            "protocol": "openai-responses",
+            "enabled": true,
+            "mappings": [
+                {"clientPattern": "gpt-6.2-sol"},
+                {"clientPattern": "gpt-6.2-astra"},
+                {"clientPattern": "gpt-6.3-astra"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let engine = engine_with(config, FakeTransport::new());
+    let (status, body) = call_get(
+        &engine,
+        loopback(),
+        "/v1/models?client_version=0.177.1",
+        vec![],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let models = payload["models"].as_array().unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0]["slug"], "gpt-6.3-astra");
+    assert_eq!(models[0]["priority"], 1);
+    assert!(models[1..].iter().all(|model| {
+        model["slug"]
+            .as_str()
+            .is_some_and(|slug| slug.starts_with("gpt-6.2-"))
+    }));
+}
+
+#[tokio::test]
 async fn model_scope_reload_revokes_sticky_and_failover_candidates() {
     for selection in [json!(null), json!(["gpt-6-astra"])] {
         let dir = temp_config_dir("model-scope");

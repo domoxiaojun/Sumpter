@@ -110,6 +110,13 @@ pub fn is_grok(model: &str) -> bool {
         .starts_with("grok-")
 }
 
+/// 仅检查映射后模型的最后一段，不把供应商名或别名中的 Gemini 当作模型家族。
+pub fn is_gemini(model: &str) -> bool {
+    let name = clean(model);
+    let id = name.rsplit('/').next().unwrap_or_default();
+    id.eq_ignore_ascii_case("gemini") || id.to_ascii_lowercase().starts_with("gemini-")
+}
+
 /// 客户端模型匹配:精确名或 `claude-opus-*` 前缀通配;双方先 clean。
 /// 空 pattern 恒不命中。对齐 Swift `ModelPattern.matches`。
 pub fn pattern_matches(pattern: &str, model: &str) -> bool {

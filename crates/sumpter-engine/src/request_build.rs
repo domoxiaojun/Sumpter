@@ -19,7 +19,8 @@ use crate::outbound::OutboundRequest;
 pub const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.220 (external, cli)";
 /// Codex-compatible identity required by several Responses upstream gateways.
 pub const CODEX_USER_AGENT: &str = "codex_cli_rs/0.5.0";
-pub const GEMINI_USER_AGENT: &str = "sumpter/gemini";
+/// Antigravity CLI 1.5.29, Gemini API key 模式实际发送的 SDK UA。
+pub const GEMINI_USER_AGENT: &str = "google-genai-sdk/1.82.0 gl-go/go1.28-20261207-RC00 cl/1038649476 +747bcf6f41 X:fieldtrack,boringcrypto,nogolistexportnewformat,noruntimecgopurego";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Codex Desktop's private Live/Quicksilver bootstrap model.  It is distinct
 /// from the ordinary text model selected by the same client session.
@@ -419,6 +420,7 @@ pub(crate) fn build_outbound_with_json(
         purpose,
         passthrough,
         gemini_replay.map(std::slice::from_ref).unwrap_or(&[]),
+        false,
         parsed_json,
     )
 }
@@ -434,6 +436,7 @@ pub(crate) fn build_outbound_with_history_and_json(
     purpose: RequestPurpose,
     passthrough: Option<PassthroughRequest<'_>>,
     gemini_replay: &[bridge_gemini::GeminiReplay],
+    legacy_gemini: bool,
     parsed_json: Option<&Value>,
 ) -> OutboundBuild {
     let raw_passthrough = passthrough.as_ref().is_some_and(|request| {
@@ -573,13 +576,18 @@ pub(crate) fn build_outbound_with_history_and_json(
             } else {
                 passthrough.body.clone()
             };
+        let interaction = passthrough.kind == PassthroughKind::GeminiSession
+            && inbound_path_and_query
+                .split('?')
+                .next()
+                .is_some_and(|p| p.ends_with("/interactions"));
         let path_and_query = if passthrough.kind == PassthroughKind::Realtime {
             rewrite_realtime_model_query(
                 &realtime_resource_path(&base_path, inbound_path_and_query),
                 &request.model,
                 &endpoint.upstream_model,
             )
-        } else if passthrough.kind == PassthroughKind::GeminiResource {
+        } else if interaction || passthrough.kind == PassthroughKind::GeminiResource {
             gemini_resource_path(&base_path, inbound_path_and_query)
         } else if matches!(
             passthrough.kind,
@@ -620,10 +628,11 @@ pub(crate) fn build_outbound_with_history_and_json(
                 // JSON bodies can safely follow feature-rule model rewrites. Multipart
                 // uploads stay byte-for-byte intact so boundaries and binary images are
                 // never reconstructed by the proxy.
-                body: if matches!(
-                    passthrough.kind,
-                    PassthroughKind::GeminiResource | PassthroughKind::GeminiGenerate
-                ) {
+                body: if interaction
+                    || matches!(
+                        passthrough.kind,
+                        PassthroughKind::GeminiResource | PassthroughKind::GeminiGenerate
+                    ) {
                     rewrite_gemini_body_models(
                         &passthrough_body,
                         &request.model,
@@ -710,24 +719,36 @@ pub(crate) fn build_outbound_with_history_and_json(
             )
         }
         ProviderProtocol::Gemini => {
-            // 会话转换面:模型走 URL(`/v1beta/models/{model}:{action}`),所以 body
-            // 里不带 model。恒用流式 + alt=sse,与 Chat/Responses 目标一致 ——
-            // 客户端要非流式时由客户端桥在最外层聚合。
+            // 仅转换面选择 API。原生请求在上面按客户端指定的路径转发。
             set_header(&mut headers, "accept", "text/event-stream");
             let model = endpoint
                 .upstream_model
                 .strip_prefix("models/")
                 .unwrap_or(&endpoint.upstream_model);
-            let path = gemini_resource_path(
-                &base_path,
-                &format!("/v1beta/models/{model}:streamGenerateContent?alt=sse"),
-            );
+            let level = effort.or_else(|| bridge::output_config_effort(request));
             let body =
-                bridge_gemini::try_make_gemini_body_with_history(request, effort, gemini_replay)
-                    .map(|body| Bytes::from(crate::ingress::to_vec(&body).unwrap_or_default()))
-                    // checker 已用同一份映射校验过这条请求,构建失败在正常路径上不可达。
+                bridge_gemini::try_make_gemini_body_with_history(request, level, gemini_replay)
                     .unwrap_or_default();
-            (path, body)
+            let (path, body) = if !legacy_gemini
+                && let Some(interaction) = bridge_gemini::make_interaction(&body, model, level)
+            {
+                (
+                    gemini_resource_path(&base_path, "/v1beta/interactions"),
+                    interaction,
+                )
+            } else {
+                (
+                    gemini_resource_path(
+                        &base_path,
+                        &format!("/v1beta/models/{model}:streamGenerateContent?alt=sse"),
+                    ),
+                    body,
+                )
+            };
+            (
+                path,
+                Bytes::from(crate::ingress::to_vec(&body).unwrap_or_default()),
+            )
         }
     };
 
@@ -758,7 +779,10 @@ pub fn apply_user_agent(
     let has_ua = headers
         .iter()
         .any(|(name, value)| name.eq_ignore_ascii_case("user-agent") && !value.trim().is_empty());
-    if rule.mode == UserAgentMode::Override {
+    // Gemini 默认使用目标客户端身份，不把入站 Codex / Claude 的 UA 带到 Google。
+    if rule.mode == UserAgentMode::Override
+        || (protocol == ProviderProtocol::Gemini && rule.is_empty())
+    {
         let fallback = default_user_agent(protocol);
         set_header(
             headers,
@@ -2803,6 +2827,7 @@ mod tests {
             "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
         assert_eq!(built.request.body.as_ref(), body);
+        assert_eq!(header(&built, "user-agent"), vec![GEMINI_USER_AGENT]);
         assert!(
             built
                 .request

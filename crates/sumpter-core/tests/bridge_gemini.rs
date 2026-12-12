@@ -710,3 +710,47 @@ fn gemini_client_bridge_reads_message_start_usage_preserves_id_and_emits_error_o
     let err_text = String::from_utf8(err_bytes).unwrap();
     assert!(err_text.contains("\"error\""), "{err_text}");
 }
+
+#[test]
+fn interaction_steps_merge_fragmented_arguments_and_keep_real_signature() {
+    let events = [
+        json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"thinking"}}}),
+        json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-test"}}),
+        json!({"event_type":"step.start","index":1,"step":{"type":"function_call","name":"weather","id":"call_1","arguments":{}}}),
+        json!({"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"city\":"}}),
+        json!({"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"\"广州\"}"}}),
+        json!({"event_type":"step.stop","index":1}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{"total_input_tokens":10,"total_tool_use_tokens":2,"total_cached_tokens":3,"total_output_tokens":4,"total_thought_tokens":2}}}),
+    ];
+    let wire: String = events.iter().map(|v| format!("data: {v}\n\n")).collect();
+    let mut bridge = GeminiStreamBridge::new("m".into(), "gemini".into(), false);
+    for chunk in wire.as_bytes().chunks(7) {
+        assert!(bridge.feed(chunk).is_empty());
+    }
+    let reply: Value = serde_json::from_slice(&bridge.finish()).unwrap();
+    assert_eq!(reply["stop_reason"], "tool_use");
+    assert_eq!(reply["content"][1]["id"], "call_1");
+    assert_eq!(reply["content"][1]["input"]["city"], "广州");
+    assert_eq!(reply["usage"]["input_tokens"], 9);
+    assert_eq!(reply["usage"]["output_tokens"], 6);
+    assert_eq!(bridge.replay_parts()[0]["thoughtSignature"], "sig-test");
+}
+
+#[test]
+fn interaction_incomplete_or_truncated_is_not_success() {
+    for tail in [
+        "",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"incomplete\"}}\n\n",
+        "data: {\"event_type\":\"error\",\"error\":{\"message\":\"failed\"}}\n\n",
+    ] {
+        let mut bridge = GeminiStreamBridge::new("m".into(), "gemini".into(), true);
+        let mut bytes=bridge.feed(b"data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"partial\"}}\n\n");
+        bytes.extend(bridge.feed(tail.as_bytes()));
+        bytes.extend(bridge.finish());
+        let wire = String::from_utf8(bytes).unwrap();
+        assert!(
+            wire.contains("event: error") && !wire.contains("event: message_stop"),
+            "{wire}"
+        );
+    }
+}

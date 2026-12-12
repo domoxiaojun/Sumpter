@@ -20,6 +20,8 @@ public enum ProviderModelCatalogError: Error, LocalizedError, Sendable {
 
 public enum ProviderModelCatalog {
     /// 未配置自定义值时的兼容默认 UA；实际探测优先使用入口配置。
+    // Antigravity CLI 1.5.29, Gemini API key 模式；与 Rust 出站保持一致。
+    static let geminiUserAgent = "google-genai-sdk/1.82.0 gl-go/go1.28-20261207-RC00 cl/1038649476 +747bcf6f41 X:fieldtrack,boringcrypto,nogolistexportnewformat,noruntimecgopurego"
     public static let userAgent = "claude-cli/2.1.220 (external, cli)"
     public static let candidatePaths = ["/v1/models", "/models", "/v1/model/list", "/api/v1/models"]
     public static let maxResponseBytes = 2 * 1024 * 1024
@@ -183,7 +185,7 @@ public enum ProviderModelCatalog {
             }
             let configured = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
             return ProbeIdentity(protocolMode: proto, userAgent: configured.isEmpty
-                ? (proto == .anthropic ? userAgent : proto == .gemini ? "sumpter/gemini" : "codex_cli_rs/0.5.0") : configured)
+                ? (proto == .anthropic ? userAgent : proto == .gemini ? geminiUserAgent : "codex_cli_rs/0.5.0") : configured)
         }
     }
 

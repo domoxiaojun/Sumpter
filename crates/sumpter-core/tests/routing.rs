@@ -1631,3 +1631,34 @@ fn endpoint_live_capability_routes_without_a_model_mapping() {
         assert_eq!(plan.endpoints[0].upstream_model, model);
     }
 }
+
+#[test]
+fn auto_gemini_follows_mapped_family_not_provider_prefix_or_client_alias() {
+    let mut config = base_config();
+    config.endpoints.truncate(1);
+    config.endpoints[0].protocol = EndpointProtocolMode::Auto;
+    config.endpoints[0].mappings = vec![mapping("*", "")];
+    for (client, target, expected) in [
+        ("gemini-4-hydrogen(high)", "", ProviderProtocol::Gemini),
+        ("google/gemini-3.8-flash", "", ProviderProtocol::Gemini),
+        (
+            "gemini-provider/gpt-5",
+            "",
+            ProviderProtocol::OpenAIResponses,
+        ),
+        (
+            "gemini-test",
+            "vendor/claude-opus-5",
+            ProviderProtocol::OpenAIResponses,
+        ),
+    ] {
+        config.endpoints[0].mappings[0].upstream_model = target.into();
+        let plan = RoutePlanner::plan_for_source(
+            &plain_request(client),
+            &config,
+            ProviderProtocol::OpenAIResponses,
+        )
+        .unwrap();
+        assert_eq!(plan.endpoints[0].protocol, expected, "{client}");
+    }
+}

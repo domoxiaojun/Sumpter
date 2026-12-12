@@ -1538,17 +1538,22 @@ impl RoutePlanner {
                 }
                 let failover_timeout = mapping.as_ref().and_then(|m| m.failover_timeout_seconds);
                 let configured_protocol = endpoint.protocol;
-                let protocol = if passthrough {
-                    configured_protocol
-                        .fixed_protocol()
-                        .unwrap_or(source_format)
-                } else {
-                    configured_protocol.resolve(source_format, protocol_override)?
-                };
                 let upstream_model = mapping
                     .as_ref()
                     .map(|m| m.upstream_model_for(effective_model))
                     .unwrap_or_else(|| effective_model.to_string());
+                let protocol = if passthrough {
+                    configured_protocol
+                        .fixed_protocol()
+                        .unwrap_or(source_format)
+                } else if configured_protocol.fixed_protocol().is_none()
+                    && protocol_override.is_none()
+                    && model_name::is_gemini(&upstream_model)
+                {
+                    ProviderProtocol::Gemini
+                } else {
+                    configured_protocol.resolve(source_format, protocol_override)?
+                };
                 Some(PlannedEndpoint {
                     endpoint_id: endpoint.id.clone(),
                     endpoint_name: endpoint.name.clone(),
@@ -1604,6 +1609,20 @@ impl RoutePlanner {
             })
             .collect();
 
+        // 在原生优先筛选前确定 Gemini 家族的目标协议，避免同名 Chat/Responses
+        // 入口因为与客户端同协议而挤掉 Gemini。固定协议独占的模型保持显式配置。
+        let mut candidates = candidates;
+        if !passthrough
+            && protocol_override.is_none()
+            && candidates.iter().any(|ep| {
+                ep.protocol == ProviderProtocol::Gemini && model_name::is_gemini(&ep.upstream_model)
+            })
+        {
+            candidates.retain(|ep| {
+                ep.protocol == ProviderProtocol::Gemini
+                    || !model_name::is_gemini(&ep.upstream_model)
+            });
+        }
         let native: Vec<PlannedEndpoint> = candidates
             .iter()
             .filter(|endpoint| endpoint.route_mode == RouteMode::Native)

@@ -880,7 +880,12 @@ impl Engine {
                 let result = capability_cache.entry(key).or_insert_with(|| {
                     source_check
                         .get_or_insert_with(|| {
-                            check_source_translation(source_format, &request, translation_body)
+                            check_source_translation(
+                                source_format,
+                                path_without_query(path_and_query),
+                                &request,
+                                translation_body,
+                            )
                         })
                         .clone()?;
                     bridge::check_anthropic_translation(
@@ -1518,6 +1523,7 @@ impl Engine {
         let mut consecutive_500_endpoint: Option<String> = None;
         let mut consecutive_500_retries = 0_i64;
         let mut total_attempts = 0_u32;
+        let mut legacy_gemini = HashSet::new();
         let mut policy_rejection: Option<&'static str> = None;
         // These budgets span the entire request, including sticky/deferred
         // passes caused by unrelated HTTP failures on another endpoint.
@@ -1766,6 +1772,7 @@ impl Engine {
                             guard.meta.purpose,
                             passthrough,
                             &gemini_replay,
+                            legacy_gemini.contains(&endpoint.endpoint_id),
                             parsed_json,
                         )
                     },
@@ -1962,6 +1969,9 @@ impl Engine {
                     &build.request,
                     attempt_started,
                 );
+                let translated_interaction = endpoint.protocol == ProviderProtocol::Gemini
+                    && endpoint.route_mode == RouteMode::Translated
+                    && build.request.path_and_query.ends_with("/interactions");
                 let mut result = send_streaming_with_deadline(
                     &self.inner.transport,
                     build.request,
@@ -2056,6 +2066,47 @@ impl Engine {
                     Some(attempt_started.elapsed()),
                 );
                 self.capture_attempt_result(&request_id, &capture_attempt_id, &result);
+                // Only retry an unsupported operation before committing any client bytes.
+                // Re-enter normal dispatch for admission, quotas, capture and retry budgets.
+                if translated_interaction
+                    && let Ok(response) = &result
+                    && matches!(response.status, 404 | 405 | 501)
+                    && (config.request_policy.max_total_attempts == 0
+                        || total_attempts < config.request_policy.max_total_attempts)
+                    && retry_fits_budget(
+                        forward_started,
+                        retry.max_retry_duration_seconds,
+                        Duration::ZERO,
+                    )
+                    && legacy_gemini.insert(endpoint.endpoint_id.clone())
+                {
+                    self.unregister_live_telemetry(&request_id);
+                    let mut event = self.upstream_event(
+                        endpoint,
+                        response.status as i64,
+                        attempt_started.elapsed().as_millis() as i64,
+                        is_failover,
+                        None,
+                        guard.meta.purpose,
+                        guard.meta.client_kind,
+                        &request_id,
+                    );
+                    FailureInfo::upstream_http(
+                        response.status,
+                        upstream_request_id(&response.headers),
+                    )
+                    .apply_to(&mut event);
+                    event.ttfb_ms = Some(attempt_ttfb_ms);
+                    self.complete_upstream(event);
+                    guard.trace(
+                        "retry",
+                        Some(&endpoint.endpoint_id),
+                        "gemini_generate_fallback",
+                        None,
+                    );
+                    endpoint_index -= 1;
+                    continue;
+                }
                 let mut prefetched = None;
                 let mut stream_failure = None;
                 if stream_retry_enabled

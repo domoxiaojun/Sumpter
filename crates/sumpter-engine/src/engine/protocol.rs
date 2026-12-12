@@ -93,6 +93,7 @@ pub(super) fn required_native_protocol(kind: PassthroughKind) -> Option<Provider
 /// cached separately by protocol and server-retrieval mode in dispatch.
 pub(super) fn check_source_translation(
     source_format: ProviderProtocol,
+    path: &str,
     request: &RoutingRequest,
     inbound_json: Option<&Value>,
 ) -> Result<(), bridge::TranslationError> {
@@ -105,6 +106,9 @@ pub(super) fn check_source_translation(
         ProviderProtocol::Anthropic => Ok(()),
         ProviderProtocol::OpenAI => bridge_in::check_chat_to_anthropic(body),
         ProviderProtocol::OpenAIResponses => bridge_in::check_responses_to_anthropic(body),
+        ProviderProtocol::Gemini if is_interactions_path(path) => {
+            bridge_gemini::interaction_to_anthropic(body, &request.model).map(|_| ())
+        }
         ProviderProtocol::Gemini => bridge_gemini::check_gemini_to_anthropic(body, &request.model),
     }
 }
@@ -120,6 +124,9 @@ pub(super) fn route_intent_for_path(
     client_kind: ClientKind,
 ) -> &'static str {
     let path = path_without_query(path_and_query);
+    if is_interactions_path(path) && method.eq_ignore_ascii_case("POST") {
+        return "gemini_interactions";
+    }
     if is_gemini_resource_path(path) {
         return "gemini_resource";
     }
@@ -368,8 +375,14 @@ pub(super) fn is_gemini_generate_path(path: &str) -> bool {
     gemini_model_from_path(path).is_some()
 }
 
-/// 只有 `generateContent` / `streamGenerateContent` 是会话操作,进入转换面;
-/// `countTokens` / `embedContent` 没有会话语义,继续原生透传。
+/// 只匹配创建入口；按 ID 查询、取消和删除始终属于项目资源。
+pub(super) fn is_interactions_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1beta/interactions" | "/v1/interactions" | "/v1alpha/interactions"
+    )
+}
+
 pub(super) fn is_gemini_session_path(path: &str) -> bool {
     // 必须与 `gemini_model_from_path` 用同一套前缀判定:只看操作名会把
     // `/v1/projects/.../models/gemini-x:generateContent`(Vertex 形状)也抢进会话

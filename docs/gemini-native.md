@@ -6,6 +6,18 @@
 
 兼容网关的模型名可以包含供应商前缀，例如 `google-vertex-al-ultra/gemini-4-argon`。客户端路径必须保留 `/models/`：`/v1beta/models/google-vertex-al-ultra/gemini-4-argon:streamGenerateContent?alt=sse`。入站模型名中的斜杠也可编码为 `%2F`；映射的上游模型填写未编码的完整名称，或使用 `models/<完整名称>`。代理保留前缀，只按映射改写模型，不把它当成 Vertex AI 的 project/location 路径。每个路径段只允许字母、数字、`-`、`_`、`.`，拒绝空段、单独的 `.`、包含 `..` 的段及 URL 控制字符；去掉可选 `models/` 后最长 256 字节。此规则是网关兼容扩展，上游是否提供该模型仍由入口决定。
 
+## 自动识别与 UA
+
+`auto` 入口按映射后的上游模型名最后一段识别 `gemini` 和 `gemini-*`，不区分大小写，保留供应商前缀。存在可用的 Gemini 协议候选时，同一 Gemini 模型不会因为入站是 Chat、Responses 或 Messages 就优先走同名兼容接口。显式分流协议和仅提供固定协议的入口仍按配置处理。资源请求不按名称推断协议。
+
+Gemini 默认出站 UA 使用 Antigravity CLI 1.5.29 在 Gemini API Key 模式下发送的 `google-genai-sdk/1.82.0` 完整标识，覆盖入站 UA；模型目录探测使用同一默认值。需要指定其他身份时设置 `userAgent.gemini.mode` 为 `override` 并填写 `value`。
+
+## Interactions 优先策略
+
+Anthropic Messages、OpenAI Chat 和 Responses 转到 Gemini 时，默认发 `POST /v1beta/interactions`，使用 `stream:true` 和 `store:false`，按客户端要求返回 SSE 或聚合 JSON。显式配置的入口版本仍优先。上游返回 404、405 或 501 时，在剩余尝试次数和时间预算内，当前请求对该入口改用 `streamGenerateContent?alt=sse`。关闭思考或历史工具调用缺少 ID 时直接走旧接口。不会为鉴权错误、限流或已开始的流切换 API。
+
+客户端明确调用 `generateContent` 或 `streamGenerateContent` 时保留原生契约。直接调用 `POST /v1beta/interactions` 时，使用 `store:false` 的无状态模型请求可跨协议转换，支持文本、内嵌图片、函数调用与结果、系统指令、采样和 JSON Schema。转换产生的 ID 不可用于后续查询。省略 `store`、启用存储、指定项目入口、使用 Agent、后台执行、续传令牌或上一轮 ID 时，仅使用原生 Gemini 项目路由。原生请求保留 Google 专有字段，跨协议不能表达的控制项会在发送前拒绝。
+
 ## 原生能力范围
 
 原生请求在 Gemini 入口间使用原始协议。字段是否被上游模型接受，由 Google 的模型能力、API 版本和账户权限决定。跨协议转换只支持现有桥能准确表达的字段，不能把本表理解为所有字段都能转换到 Anthropic / OpenAI。

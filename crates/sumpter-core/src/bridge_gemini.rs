@@ -1,4 +1,4 @@
-//! Gemini Developer API(`generateContent` / `streamGenerateContent`)与会话协议的
+//! Gemini Developer API(`interactions` / `generateContent` / `streamGenerateContent`)与会话协议的
 //! 互转。
 //!
 //! 方向:
@@ -14,6 +14,9 @@
 //! **thoughtSignature** 是 Gemini 侧的原生字段,必须在多轮工具调用里原样回传。本模块
 //! 不伪造签名:入站转换把签名留在原始 part 里交由调用方(engine 的回放状态)决定是否
 //! 复用,出站转换只在拿得到真实签名时才写入。
+
+mod interactions;
+pub use interactions::{interaction_to_anthropic, make_interaction};
 
 use serde_json::{Map, Value, json};
 
@@ -1023,6 +1026,7 @@ pub fn check_anthropic_to_gemini(request: &RoutingRequest) -> Result<(), Transla
 ///
 /// Gemini 的文本 part 按增量追加；网络分片只影响 SSE 分帧，不改变正文语义。
 pub struct GeminiStreamBridge {
+    interactions: interactions::Decoder,
     message_id: String,
     model: String,
     stream: bool,
@@ -1064,6 +1068,7 @@ struct ToolBlock {
 impl GeminiStreamBridge {
     pub fn new(message_id: String, model: String, stream: bool) -> Self {
         Self {
+            interactions: Default::default(),
             message_id,
             model,
             stream,
@@ -1369,6 +1374,10 @@ impl GeminiStreamBridge {
             // 畸形 JSON 不能假装成功:上游的流契约已经破了。
             return self.fail("upstream emitted malformed JSON");
         };
+        let chunk = match self.interactions.decode(chunk) {
+            Ok(chunk) => chunk,
+            Err(reason) => return self.fail(reason),
+        };
         if let Some(feedback) = chunk.get("promptFeedback")
             && let Some(reason) = feedback
                 .get("blockReason")
@@ -1657,6 +1666,7 @@ impl SseBridge for GeminiStreamBridge {
 
 /// Anthropic SSE → 客户端 Gemini SSE / 非流式 JSON。
 pub struct GeminiClientBridge {
+    interactions: Option<interactions::Encoder>,
     buffer: SseBlockBuffer,
     tool_stream: crate::bridge_tools::AnthropicToolStream,
     stream: bool,
@@ -1676,9 +1686,16 @@ pub struct GeminiClientBridge {
 }
 
 impl GeminiClientBridge {
+    pub fn interactions(model: String, stream: bool, id: String) -> Self {
+        let mut bridge = Self::new(model, stream);
+        bridge.interactions = Some(interactions::Encoder::new(id));
+        bridge
+    }
+
     pub fn new(model: String, stream: bool) -> Self {
         Self {
             buffer: SseBlockBuffer::new(),
+            interactions: None,
             tool_stream: Default::default(),
             stream,
             finished: false,
@@ -1725,7 +1742,10 @@ impl GeminiClientBridge {
         Value::Object(out)
     }
 
-    fn frame(&self, value: &Value) -> Vec<u8> {
+    fn frame(&mut self, value: &Value) -> Vec<u8> {
+        if let Some(encoder) = &mut self.interactions {
+            return encoder.render(value, self.stream);
+        }
         format!("data: {}\n\n", crate::bridge::canonical_json(value)).into_bytes()
     }
 
@@ -1751,12 +1771,12 @@ impl GeminiClientBridge {
             );
             parts.push(json!({"functionCall": Value::Object(call)}));
         }
-        if parts.is_empty() {
+        if parts.is_empty() && (self.interactions.is_none() || !self.stream) {
             // Gemini 要求 candidate.content.parts 非空。
             parts.push(json!({"text": ""}));
         }
         let value = self.event_json(parts, Some(self.stop_reason));
-        if self.stream {
+        if self.stream || self.interactions.is_some() {
             self.frame(&value)
         } else {
             self.json_emitted = true;

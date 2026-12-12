@@ -246,6 +246,14 @@ fn build_codex_models_with_templates(
         if let Some(object) = entry.as_object_mut() {
             object.insert("slug".into(), json!(model.id));
             object.remove("cpa_capabilities");
+            if !from_template {
+                if model.metadata.canonical_id == "gpt-6.3-astra" {
+                    // Match the CPA template's priority while our template feed lacks this model.
+                    object.insert("priority".into(), json!(1));
+                } else {
+                    extra_indexes.push(result.len());
+                }
+            }
             if client_version == "cpa" {
                 object.insert(
                     "cpa_capabilities".into(),
@@ -259,9 +267,6 @@ fn build_codex_models_with_templates(
             object.insert("visibility".into(), json!("hide"));
         }
         sanitize_reasoning_levels(&mut entry, client_version);
-        if !from_template {
-            extra_indexes.push(result.len());
-        }
         result.push(entry);
     }
 

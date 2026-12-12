@@ -503,13 +503,15 @@ async fn translated_gemini_replays_thought_signature_across_turns() {
     let recorded = fake.requests();
     assert_eq!(recorded.len(), 2);
     let sent: Value = serde_json::from_slice(&recorded[1].body).unwrap();
-    let parts = sent["contents"][1]["parts"].as_array().unwrap();
+    let parts = sent["input"].as_array().unwrap();
     assert_eq!(
-        parts[0]["thoughtSignature"], "sig-xyz",
+        parts[1]["signature"], "sig-xyz",
         "第二轮必须带回第一轮的签名: {sent}"
     );
     // 签名之外，历史轮次仍按真实 parts 回放。
-    assert_eq!(parts[0]["functionCall"]["name"], "read_file");
+    assert_eq!(parts[2]["name"], "read_file");
+    assert_eq!(parts[3]["call_id"], parts[2]["id"]);
+    assert_eq!(parts[3]["result"], "neirong");
 }
 
 /// Vertex 形状的路径(`.../publishers/google/models/<id>:generateContent`)不带
@@ -812,4 +814,47 @@ async fn gemini_interactions_stream_keeps_native_state_and_accounts_usage() {
     assert_eq!(usage.output_tokens, Some(9));
     assert_eq!(usage.reasoning_tokens, Some(2));
     assert_eq!(usage.cache_read_input_tokens, Some(5));
+}
+
+#[tokio::test]
+async fn gemini_interactions_native_creation_preserves_provider_fields_and_agent_scope() {
+    for mut body in [
+        json!({"model":"gemini-test","store":false,"input":"hi","tools":[{"type":"google_search"}],"response_format":{"type":"image"}}),
+        json!({"agent":"deep-research","background":true,"input":"hi"}),
+    ] {
+        let fake = FakeTransport::new();
+        let reply = if body.get("agent").is_some() {
+            json!({"object":"interaction","id":"task","status":"in_progress"})
+        } else {
+            json!({"id":"native","status":"completed","steps":[{"type":"model_output","content":[{"type":"image","data":"AA=="}]}]})
+        };
+        fake.push(
+            "a.example.com",
+            Outcome::Status {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                chunks: vec![reply.to_string().into_bytes()],
+            },
+        );
+        let engine = engine_with(config(), fake.clone());
+        let (status, bytes) = call(
+            &engine,
+            loopback(),
+            "/v1beta/interactions?trace=a%2Fb",
+            headers(),
+            Bytes::from(body.to_string()),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(bytes.as_slice(), reply.to_string().as_bytes());
+        let sent = fake.requests();
+        assert_eq!(sent[0].path, "/v1beta/interactions?trace=a%2Fb");
+        if body.get("model").is_some() {
+            body["model"] = json!("gemini-upstream");
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent[0].body).unwrap(),
+            body
+        );
+    }
 }

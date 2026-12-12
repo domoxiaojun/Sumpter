@@ -541,7 +541,10 @@ impl Engine {
         // Authentication precedes decompression; opaque resource bodies stay raw.
         let mut headers = headers;
         let mut body = body;
-        if (is_gemini_session_path(path)
+        let interaction =
+            super::protocol::is_interactions_path(path) && method.eq_ignore_ascii_case("POST");
+        if (interaction
+            || is_gemini_session_path(path)
             || matches!(
                 path,
                 "/v1/messages"
@@ -584,7 +587,9 @@ impl Engine {
                         detect_client_kind(&headers, path_and_query),
                         CodexMetadata::from_request(&headers, None),
                         ClientDeclaredMetadata::from_headers(&headers),
-                        Some(if path == "/v1/messages" {
+                        Some(if interaction || is_gemini_session_path(path) {
+                            ProviderProtocol::Gemini
+                        } else if path == "/v1/messages" {
                             ProviderProtocol::Anthropic
                         } else if path.ends_with("/chat/completions") {
                             ProviderProtocol::OpenAI
@@ -598,12 +603,13 @@ impl Engine {
         }
 
         match path {
-            _ if is_gemini_session_path(path)
-                && (!gemini_stream_path(path)
-                    || query
-                        .and_then(|query| decoded_query_value(query, "alt"))
-                        .as_deref()
-                        == Some("sse")) =>
+            _ if interaction
+                || is_gemini_session_path(path)
+                    && (!gemini_stream_path(path)
+                        || query
+                            .and_then(|query| decoded_query_value(query, "alt"))
+                            .as_deref()
+                            == Some("sse")) =>
             {
                 // 与会话/辅助操作共用同一份入站约束,避免两条路径的校验漂移。
                 if let Some((status, message)) = gemini_request_error(method, path_and_query) {
@@ -621,6 +627,20 @@ impl Engine {
                         StatusCode::from_u16(status as u16).unwrap_or(StatusCode::BAD_REQUEST),
                         &[("error", "invalid_gemini_request"), ("message", message)],
                     );
+                }
+                if interaction {
+                    return self
+                        .handle_openai_inbound(
+                            &config,
+                            ClientDialect::Gemini,
+                            false,
+                            None,
+                            method,
+                            path_and_query,
+                            headers,
+                            body,
+                        )
+                        .await;
                 }
                 // 会话操作走转换面:模型与流式意图都只在 URL 上,请求体没有 model,
                 // 所以这里直接从路径取,不读 body。
@@ -1139,7 +1159,15 @@ impl Engine {
                 sumpter_core::client_attribution::uses_openai_client_fallback(path_and_query),
             );
         }
-        // Gemini 的流式意图在 URL 上(`:streamGenerateContent`),请求体里没有。
+        let interaction = super::protocol::is_interactions_path(path_without_query(path_and_query));
+        // Resources bound to a Google project must not be scheduled across providers.
+        let project_bound = interaction
+            && (parsed["store"] != false
+                || parsed.get("agent").is_some()
+                || parsed.get("continuation_token").is_some()
+                || parsed.get("previous_interaction_id").is_some()
+                || parsed["background"] == true
+                || header_value(&headers, "x-sumpter-endpoint-id").is_some());
         let client_stream = !compact
             && match &gemini {
                 Some(inbound) => inbound.stream,
@@ -1180,6 +1208,20 @@ impl Engine {
                             .unwrap_or_else(
                                 |_| json!({"model": inbound.model, "stream": inbound.stream}),
                             ))
+                    }
+                    None if interaction => {
+                        let model = parsed["model"].as_str().unwrap_or_default();
+                        let model = model.strip_prefix("models/").unwrap_or(model);
+                        if model.is_empty() && parsed["agent"].is_string() {
+                            Ok(
+                                json!({"model":sumpter_core::routing::RESOURCE_ROUTING_MODEL,"stream":client_stream}),
+                            )
+                        } else if !crate::request_build::valid_gemini_model(model) {
+                            Err("Interactions requires a valid model or agent".into())
+                        } else {
+                            Ok(bridge_gemini::interaction_to_anthropic(&parsed, model)
+                                .unwrap_or_else(|_| json!({"model":model,"stream":client_stream})))
+                        }
                     }
                     None => Err("Gemini model is required in the request path".into()),
                 },
@@ -1236,8 +1278,9 @@ impl Engine {
             method,
             path_and_query,
             Some(ClientOut {
-                dialect: Some(dialect),
+                dialect: (!project_bound).then_some(dialect),
                 passthrough_kind: match (dialect, compact) {
+                    (ClientDialect::Gemini, _) if project_bound => PassthroughKind::GeminiResource,
                     (ClientDialect::Chat, _) => PassthroughKind::Chat,
                     (ClientDialect::Responses, true) => PassthroughKind::ResponsesCompact,
                     (ClientDialect::Responses, false) => PassthroughKind::Responses,
@@ -1532,11 +1575,14 @@ impl Engine {
                     sumpter_core::routing::RESOURCE_ROUTING_MODEL.into()
                 },
                 stream: kind == PassthroughKind::GeminiResource
-                    && metadata_body_before_normalization
+                    && (path_and_query.split_once('?').is_some_and(|(path, q)| {
+                        path.contains("/interactions/")
+                            && decoded_query_value(q, "stream").as_deref() == Some("true")
+                    }) || metadata_body_before_normalization
                         .as_ref()
                         .and_then(|body| body.get("stream"))
                         .and_then(Value::as_bool)
-                        == Some(true),
+                        == Some(true)),
             }
         } else if kind == PassthroughKind::Raw {
             // Raw requests are relayed byte-for-byte.  We only perform a
