@@ -4,6 +4,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.98] - 2026-12-12
+
+### 新增特性
+
+- 接入 Gemini `/v1beta/interactions`，支持原生请求、无状态跨协议转换、流式事件、工具调用、思考签名回放和缓存用量统计。需要存储、续接或后台执行的请求保留原生路径。
+- 自动路由按映射后的 Gemini 模型优先选择 Gemini 协议。跨协议生成优先使用 Interactions，遇到 404、405 或 501 时可在重试预算内回退到 `streamGenerateContent`。显式原生生成请求保持原路径。
+- Gemini 默认 User-Agent 同步至 AGY CLI 1.5.29 的 Gemini 直连值，保留自定义配置。
+
+### 问题修复
+
+- 修复 Codex 模型目录缺少对应模板时，`gpt-6.3-astra` 排在 `gpt-6.2` 系列之后的问题。
+
 ## [0.4.97] - 2026-12-11
 
 ### 新增特性
