@@ -4,6 +4,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.103] - 2026-12-14
+
+### 运行时存储与进程稳定性
+
+- 修复旧 `sumpterd` 关停时手工删除 SQLite `-wal`/`-shm` 文件以及连接池并发关闭竞态，避免重开过渡期破坏活跃进程的 WAL 映射并引发持久 `runtime_storage_backpressure`。
+- 为 Linux 与 macOS `sumpterd` 新增配置目录进程级排他锁（`sumpterd.lock`），同步放宽 macOS Sidecar 停机宽限与孤儿退出等待，避免双实例重叠读写同一数据目录。
+- 保留触发存储背压时的底层 SQLite 错误原因并节流记录日志；双端前端对背压期间的 `seq == 0` 重同步通知增加 1.5 秒合并节流。
+
+### 持久化与路由状态
+
+- 修复 `resource_bindings.json` v1 校验遗漏 `compaction:` 前缀与空模型字段的问题，消除 Codex compaction seal 持久化与关停落盘告警。
+
 ## [0.4.102] - 2026-12-13
 
 ### 模型目录规格来源
