@@ -1009,6 +1009,7 @@ struct StoreState {
     latest_event: Option<RuntimeEvent>,
     last_commit_at: Option<f64>,
     last_error: Option<String>,
+    last_write_error: Option<String>,
     storage: CachedStorageMetrics,
     storage_refreshed_at: std::time::Instant,
 }

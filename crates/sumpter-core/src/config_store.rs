@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,18 +88,25 @@ fn is_affinity_id(value: &str) -> bool {
 const RESOURCE_BINDING_ID_MAX_BYTES: usize = 128;
 const RESOURCE_BINDING_FIELD_MAX_BYTES: usize = 256;
 const RESOURCE_BINDINGS_PER_KIND_MAX: usize = 256;
-const RESOURCE_BINDINGS_MAX: usize = RESOURCE_BINDINGS_PER_KIND_MAX * 2;
+const RESOURCE_BINDINGS_COMPACTION_MAX: usize = 1024;
+const RESOURCE_BINDINGS_MAX: usize =
+    RESOURCE_BINDINGS_PER_KIND_MAX * 2 + RESOURCE_BINDINGS_COMPACTION_MAX;
 
 fn is_resource_binding_key(value: &str) -> bool {
     let Some((kind, id)) = value.split_once(':') else {
         return false;
     };
-    matches!(kind, "live" | "video")
-        && !id.is_empty()
-        && id.len() <= RESOURCE_BINDING_ID_MAX_BYTES
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    match kind {
+        "live" | "video" => {
+            !id.is_empty()
+                && id.len() <= RESOURCE_BINDING_ID_MAX_BYTES
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }
+        "compaction" => is_affinity_id(id),
+        _ => false,
+    }
 }
 
 fn valid_resource_binding_text(value: &str) -> bool {
@@ -111,12 +118,17 @@ fn valid_resource_binding_text(value: &str) -> bool {
 }
 
 fn valid_resource_binding(key: &str, binding: &ResourceBinding) -> bool {
+    let model_valid = if key.starts_with("compaction:") {
+        binding.model.is_empty() || valid_resource_binding_text(&binding.model)
+    } else {
+        valid_resource_binding_text(&binding.model)
+    };
     key.len() <= 512
         && !key.is_empty()
         && !key.chars().any(char::is_control)
         && is_resource_binding_key(key)
         && valid_resource_binding_text(&binding.endpoint_id)
-        && valid_resource_binding_text(&binding.model)
+        && model_valid
         // Expired entries are intentionally accepted here so Engine can load
         // and prune them atomically on startup. Zero/negative/NaN values are
         // never valid persisted timestamps.
@@ -130,17 +142,21 @@ fn valid_resource_bindings(bindings: &HashMap<String, ResourceBinding>) -> bool 
     }
     let mut live_count = 0usize;
     let mut video_count = 0usize;
+    let mut compaction_count = 0usize;
     for (key, binding) in bindings {
         if !valid_resource_binding(key, binding) {
             return false;
         }
         if key.starts_with("live:") {
             live_count += 1;
-        } else {
+        } else if key.starts_with("video:") {
             video_count += 1;
+        } else {
+            compaction_count += 1;
         }
         if live_count > RESOURCE_BINDINGS_PER_KIND_MAX
             || video_count > RESOURCE_BINDINGS_PER_KIND_MAX
+            || compaction_count > RESOURCE_BINDINGS_COMPACTION_MAX
         {
             return false;
         }
@@ -161,6 +177,66 @@ pub fn default_config_dir() -> Option<PathBuf> {
 pub struct ConfigDir {
     pub root: PathBuf,
     writes: Arc<Mutex<()>>,
+}
+
+/// Process-wide exclusive advisory lock for a `ConfigDir` (`sumpterd.lock`).
+///
+/// Intentionally does not unlink the lock file on drop so concurrent openers
+/// always contend on the same inode; closing the descriptor releases the OS
+/// lock automatically.
+#[derive(Debug)]
+pub struct ConfigDirLock {
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl ConfigDirLock {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+mod daemon_lock {
+    use std::ffi::c_int;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    // LOCK_EX (2) 与 LOCK_NB (4) 在 macOS (Darwin)、Linux glibc 与 Linux musl 上值一致。
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    unsafe extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+
+    pub(super) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+        loop {
+            // SAFETY: `file.as_raw_fd()` 为有效的已打开文件描述符，
+            // `LOCK_EX | LOCK_NB` 仅请求进程级非阻塞建议性排他锁。
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(false),
+                _ => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod daemon_lock {
+    use std::fs::File;
+    use std::io;
+
+    pub(super) fn try_lock_exclusive(_file: &File) -> io::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// 原子写的提交结果。`Err(io::Error)` 只可能发生在 rename 提交点之前；
@@ -220,6 +296,10 @@ impl ConfigDir {
         self.root.join("sumpterd.pid")
     }
 
+    pub fn lock_path(&self) -> PathBuf {
+        self.root.join("sumpterd.lock")
+    }
+
     pub fn model_catalog_dir(&self) -> PathBuf {
         self.root.join("model-catalog")
     }
@@ -270,6 +350,57 @@ impl ConfigDir {
             std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(())
+    }
+
+    /// 尝试获取配置目录的进程级排他锁；已有实例持有时返回 `Ok(None)`。
+    pub fn try_acquire_daemon_lock(&self) -> io::Result<Option<ConfigDirLock>> {
+        self.ensure_exists()?;
+        let lock_path = self.lock_path();
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&lock_path)?;
+        if !daemon_lock::try_lock_exclusive(&file)? {
+            return Ok(None);
+        }
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(&file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(Some(ConfigDirLock {
+            _file: file,
+            path: lock_path,
+        }))
+    }
+
+    /// 在超时时间内轮询等待并获取配置目录的进程级排他锁。
+    pub fn acquire_daemon_lock_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> io::Result<ConfigDirLock> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(lock) = self.try_acquire_daemon_lock()? {
+                return Ok(lock);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "配置目录 {} 仍被另一个 sumpterd 实例占用（锁文件 {}），请等待其退出后再启动",
+                        self.root.display(),
+                        self.lock_path().display()
+                    ),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(std::time::Duration::from_millis(50).min(remaining));
+        }
     }
 
     /// 加载当前 schema 配置；schema v3/v4/v5/v6 会先备份原始文件并原子迁移到 v7。
@@ -2013,5 +2144,83 @@ mod tests {
             assert!(dir.save_model_catalog(invalid, payload).is_err());
             assert!(dir.load_model_catalog(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn daemon_lock_is_exclusive_and_released_on_drop() {
+        let dir = temp_dir("daemon-lock");
+        let lock = dir
+            .try_acquire_daemon_lock()
+            .unwrap()
+            .expect("first lock should succeed");
+        let lock_path = lock.path().to_path_buf();
+        assert!(lock_path.exists());
+
+        assert!(
+            dir.try_acquire_daemon_lock().unwrap().is_none(),
+            "second lock attempt while held must fail cleanly"
+        );
+        let err = dir
+            .acquire_daemon_lock_with_timeout(std::time::Duration::from_millis(120))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        drop(lock);
+        assert!(
+            lock_path.exists(),
+            "lock file must stay on disk across drop to avoid unlink races"
+        );
+        let relocked = dir
+            .try_acquire_daemon_lock()
+            .unwrap()
+            .expect("lock should be available after drop");
+        drop(relocked);
+    }
+
+    #[test]
+    fn resource_bindings_support_compaction_seals_and_enforce_bounds() {
+        let dir = temp_dir("resource-bindings-compaction");
+        let valid_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let compaction_binding = ResourceBinding {
+            endpoint_id: "cpa".into(),
+            model: String::new(),
+            expires_at: 1234.0,
+        };
+
+        let mut valid = HashMap::new();
+        valid.insert(
+            format!("compaction:{valid_digest}"),
+            compaction_binding.clone(),
+        );
+        let _ = dir.save_resource_bindings(&valid).unwrap();
+        assert_eq!(dir.load_resource_bindings().unwrap(), valid);
+
+        for invalid_key in [
+            "compaction:not-hex",
+            "compaction:0123456789abcdef",
+            "compaction:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde/",
+            "compaction:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            let mut bad = HashMap::new();
+            bad.insert(invalid_key.into(), compaction_binding.clone());
+            assert!(dir.save_resource_bindings(&bad).is_err(), "{invalid_key}");
+        }
+
+        let mut live_empty_model = HashMap::new();
+        live_empty_model.insert("live:rtc_1".into(), compaction_binding.clone());
+        assert!(dir.save_resource_bindings(&live_empty_model).is_err());
+
+        let mut video_empty_model = HashMap::new();
+        video_empty_model.insert("video:vid_1".into(), compaction_binding.clone());
+        assert!(dir.save_resource_bindings(&video_empty_model).is_err());
+
+        let mut too_many_compaction = HashMap::new();
+        for index in 0..=RESOURCE_BINDINGS_COMPACTION_MAX {
+            too_many_compaction.insert(
+                format!("compaction:{index:064x}"),
+                compaction_binding.clone(),
+            );
+        }
+        assert!(dir.save_resource_bindings(&too_many_compaction).is_err());
     }
 }

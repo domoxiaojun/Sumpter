@@ -108,6 +108,9 @@ extension AppModel {
         eventsTask = nil
         countersRefreshTask?.cancel()
         countersRefreshTask = nil
+        runtimeResyncTask?.cancel()
+        runtimeResyncTask = nil
+        lastRuntimeResyncAt = nil
         runHistoryAutoRefreshTask?.cancel()
         runHistoryAutoRefreshTask = nil
         diagnosticCaptureTask?.cancel()
@@ -294,6 +297,26 @@ extension AppModel {
         }
     }
 
+    func scheduleRuntimeResync() {
+        guard runtimeDataVisible, runtimeResyncTask == nil else { return }
+        let elapsed = lastRuntimeResyncAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        let remaining = max(0, 1.5 - elapsed)
+        if remaining == 0 {
+            lastRuntimeResyncAt = Date()
+        }
+        runtimeResyncTask = Task { [weak self] in
+            if remaining > 0 {
+                do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
+            }
+            guard let self, !Task.isCancelled, self.runtimeDataVisible else { return }
+            self.lastRuntimeResyncAt = Date()
+            await self.refreshStatus(loadLatestEvents: true)
+            guard !Task.isCancelled else { return }
+            self.lastRuntimeResyncAt = Date()
+            self.runtimeResyncTask = nil
+        }
+    }
+
     func handleAdminEvent(_ event: AdminWire.Event) async {
         switch event {
         case .liveTelemetry(let frame):
@@ -418,7 +441,7 @@ extension AppModel {
             }
             guard autoRefreshEnabled, runtimeDataVisible else { return }
             guard change.seq > 0, change.changeSeq > 0 else {
-                await refreshStatus(loadLatestEvents: true)
+                scheduleRuntimeResync()
                 return
             }
             applyRuntimeListItem(AdminWire.RuntimeEventListItem(change: change))

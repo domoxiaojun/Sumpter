@@ -199,6 +199,22 @@ impl Engine {
                 });
             }
             Err(error) => {
+                static LAST_ENQUEUE_ERR_LOG_SECS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_secs = now_unix().max(0.0) as u64;
+                let prev = LAST_ENQUEUE_ERR_LOG_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_secs.saturating_sub(prev) >= 30
+                    && LAST_ENQUEUE_ERR_LOG_SECS
+                        .compare_exchange(
+                            prev,
+                            now_secs,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    tracing::warn!("runtime 事件入队失败: {error}");
+                }
                 self.set_last_error(Some(error));
                 // The in-memory/SSE path remains live even while persistence is
                 // degraded. Sequence zero explicitly tells clients to resync.

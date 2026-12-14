@@ -136,7 +136,7 @@ public final class SidecarController {
         try? stdinPipe?.fileHandleForWriting.close()
         stdinPipe = nil
         if child.isRunning { child.terminate() }
-        for _ in 0..<30 where child.isRunning {
+        for _ in 0..<50 where child.isRunning {
             // 即使调用者已取消，也等待进程回收，不能让取消把宽限期变成忙循环。
             await Task.detached { try? await Task.sleep(nanoseconds: 100_000_000) }.value
         }
@@ -183,8 +183,15 @@ public final class SidecarController {
               info.pbi_start_tvsec == recorded.startedSeconds,
               info.pbi_start_tvusec == recorded.startedMicroseconds else { return }
         if kill(pid, SIGTERM) == 0 {
-            try? FileManager.default.removeItem(at: pidFile)
-            try? FileManager.default.removeItem(at: identityURL)
+            for _ in 0..<40 {
+                if Self.processIdentity(pid: pid, configDir: directory) != recorded {
+                    try? FileManager.default.removeItem(at: pidFile)
+                    try? FileManager.default.removeItem(at: identityURL)
+                    return
+                }
+                usleep(50_000)
+            }
+            // 若旧实例仍在优雅排空（最长约 10s），保留 pid/identity 并交给新 sumpterd 内的 ConfigDirLock 排队等待。
         }
     }
 

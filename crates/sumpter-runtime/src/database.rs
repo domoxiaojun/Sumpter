@@ -279,15 +279,34 @@ struct ReadPool {
     next_seq: u64,
     path_epochs: HashMap<PathBuf, u64>,
     buckets: HashMap<PathBuf, ReadPoolBucket>,
+    closing_by_path: HashMap<PathBuf, usize>,
 }
 
-fn read_pool() -> &'static Mutex<ReadPool> {
-    static POOL: OnceLock<Mutex<ReadPool>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(ReadPool::default()))
+fn read_pool() -> &'static (Mutex<ReadPool>, std::sync::Condvar) {
+    static POOL: OnceLock<(Mutex<ReadPool>, std::sync::Condvar)> = OnceLock::new();
+    POOL.get_or_init(|| (Mutex::new(ReadPool::default()), std::sync::Condvar::new()))
 }
 
 fn canonical_pool_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn close_database_connection(db: DatabaseConnection) -> std::result::Result<(), DbErr> {
+    let pool = db.get_sqlite_connection_pool().clone();
+    let result = db.close().await;
+    // `sqlx::Pool::close()` (`1..=max_connections`, with `max_connections = 1`)
+    // can exit after `semaphore.acquire(1)` if an in-flight `PoolConnection::drop()`
+    // task finishes `ping()` and returns its connection into `idle_conns` after
+    // `mark_closed()`. Keeping a clone of `pool` prevents premature async drop and
+    // lets the next `pool.close().await` pop and await `SqliteConnection::close()`
+    // until `sqlite3_close()` completes (`pool.size() == 0`).
+    for _ in 0..8 {
+        if pool.size() == 0 {
+            break;
+        }
+        pool.close().await;
+    }
+    result
 }
 
 fn close_idle_conns(conns: Vec<IdleReadConn>) {
@@ -297,26 +316,84 @@ fn close_idle_conns(conns: Vec<IdleReadConn>) {
     let _ = crate::query_executor::without_cancellation(|| {
         run(async move {
             for conn in conns {
-                let _ = conn.db.close().await;
+                let _ = close_database_connection(conn.db).await;
             }
             Ok(())
         })
     });
 }
 
+fn push_close_batch(
+    closing_by_path: &mut HashMap<PathBuf, usize>,
+    batches: &mut Vec<(PathBuf, Vec<IdleReadConn>)>,
+    key: PathBuf,
+    conns: Vec<IdleReadConn>,
+) {
+    if conns.is_empty() {
+        return;
+    }
+    *closing_by_path.entry(key.clone()).or_insert(0) += conns.len();
+    batches.push((key, conns));
+}
+
+struct TrackedCloseGuard {
+    counts: Vec<(PathBuf, usize)>,
+}
+
+impl Drop for TrackedCloseGuard {
+    fn drop(&mut self) {
+        if self.counts.is_empty() {
+            return;
+        }
+        let (lock, cvar) = read_pool();
+        let mut pool = lock.lock().unwrap();
+        for (key, count) in self.counts.drain(..) {
+            if let Some(remaining) = pool.closing_by_path.get_mut(&key) {
+                *remaining = remaining.saturating_sub(count);
+                if *remaining == 0 {
+                    pool.closing_by_path.remove(&key);
+                }
+            }
+        }
+        cvar.notify_all();
+    }
+}
+
+fn close_tracked_conns(batches: Vec<(PathBuf, Vec<IdleReadConn>)>) {
+    if batches.is_empty() {
+        return;
+    }
+    let _guard = TrackedCloseGuard {
+        counts: batches
+            .iter()
+            .map(|(key, conns)| (key.clone(), conns.len()))
+            .collect(),
+    };
+    for (_, conns) in batches {
+        close_idle_conns(conns);
+    }
+}
+
 fn take_pooled_read_conn(path: &Path) -> Option<(IdleReadConn, PathBuf, FileIdentity, u64)> {
     let key = canonical_pool_path(path);
     let identity = file_identity(&key)?;
-    let (evicted, hit, epoch) = {
-        let mut pool = read_pool().lock().unwrap();
+    let mut evicted = Vec::new();
+    let (hit, epoch) = {
+        let (lock, _) = read_pool();
+        let mut guard = lock.lock().unwrap();
+        let pool = &mut *guard;
         let epoch = *pool.path_epochs.get(&key).unwrap_or(&0);
         pool.next_seq = pool.next_seq.wrapping_add(1);
         let seq = pool.next_seq;
-        let mut evicted = Vec::new();
         let hit = if let Some(bucket) = pool.buckets.get_mut(&key) {
             if bucket.identity != identity {
                 if let Some(old) = pool.buckets.remove(&key) {
-                    evicted = old.conns;
+                    push_close_batch(
+                        &mut pool.closing_by_path,
+                        &mut evicted,
+                        key.clone(),
+                        old.conns,
+                    );
                 }
                 None
             } else {
@@ -330,36 +407,45 @@ fn take_pooled_read_conn(path: &Path) -> Option<(IdleReadConn, PathBuf, FileIden
         } else {
             None
         };
-        (evicted, hit, epoch)
+        (hit, epoch)
     };
-    close_idle_conns(evicted);
+    close_tracked_conns(evicted);
     hit.map(|conn| (conn, key, identity, epoch))
 }
 
 fn return_pooled_read_conn(key: PathBuf, identity: FileIdentity, epoch: u64, conn: IdleReadConn) {
     if file_identity(&key).is_none_or(|current| current != identity) {
-        close_idle_conns(vec![conn]);
+        let mut to_close = Vec::new();
+        {
+            let (lock, _) = read_pool();
+            let mut pool = lock.lock().unwrap();
+            push_close_batch(&mut pool.closing_by_path, &mut to_close, key, vec![conn]);
+        }
+        close_tracked_conns(to_close);
         return;
     }
     let mut to_close = Vec::new();
     {
-        let mut pool = read_pool().lock().unwrap();
+        let (lock, _) = read_pool();
+        let mut guard = lock.lock().unwrap();
+        let pool = &mut *guard;
         let current_epoch = *pool.path_epochs.get(&key).unwrap_or(&0);
         if current_epoch != epoch {
-            to_close.push(conn);
+            push_close_batch(&mut pool.closing_by_path, &mut to_close, key, vec![conn]);
         } else {
             pool.next_seq = pool.next_seq.wrapping_add(1);
             let seq = pool.next_seq;
             if let Some(bucket) = pool.buckets.get_mut(&key) {
                 if bucket.identity != identity {
-                    to_close.extend(std::mem::take(&mut bucket.conns));
+                    let stale = std::mem::take(&mut bucket.conns);
+                    push_close_batch(&mut pool.closing_by_path, &mut to_close, key.clone(), stale);
                     bucket.identity = identity;
                 }
                 bucket.last_used_seq = seq;
                 if bucket.conns.len() < MAX_READ_POOL_CONNS_PER_PATH {
                     bucket.conns.push(conn);
                 } else {
-                    to_close.push(conn);
+                    push_close_batch(&mut pool.closing_by_path, &mut to_close, key, vec![conn]);
                 }
             } else {
                 while pool.buckets.len() >= MAX_READ_POOL_PATHS {
@@ -372,7 +458,12 @@ fn return_pooled_read_conn(key: PathBuf, identity: FileIdentity, epoch: u64, con
                         break;
                     };
                     if let Some(removed) = pool.buckets.remove(&oldest_key) {
-                        to_close.extend(removed.conns);
+                        push_close_batch(
+                            &mut pool.closing_by_path,
+                            &mut to_close,
+                            oldest_key,
+                            removed.conns,
+                        );
                     }
                 }
                 pool.buckets.insert(
@@ -386,14 +477,17 @@ fn return_pooled_read_conn(key: PathBuf, identity: FileIdentity, epoch: u64, con
             }
         }
     }
-    close_idle_conns(to_close);
+    close_tracked_conns(to_close);
 }
 
 pub(crate) fn invalidate_read_pool(path: &Path) {
     let canonical = canonical_pool_path(path);
     let raw = path.to_path_buf();
-    let evicted = {
-        let mut pool = read_pool().lock().unwrap();
+    let mut evicted = Vec::new();
+    {
+        let (lock, _) = read_pool();
+        let mut guard = lock.lock().unwrap();
+        let pool = &mut *guard;
         let next_epoch_canonical = pool.path_epochs.get(&canonical).copied().unwrap_or(0) + 1;
         pool.path_epochs
             .insert(canonical.clone(), next_epoch_canonical);
@@ -401,18 +495,34 @@ pub(crate) fn invalidate_read_pool(path: &Path) {
             let next_epoch_raw = pool.path_epochs.get(&raw).copied().unwrap_or(0) + 1;
             pool.path_epochs.insert(raw.clone(), next_epoch_raw);
         }
-        let mut out = Vec::new();
         if let Some(bucket) = pool.buckets.remove(&canonical) {
-            out.extend(bucket.conns);
+            push_close_batch(
+                &mut pool.closing_by_path,
+                &mut evicted,
+                canonical.clone(),
+                bucket.conns,
+            );
         }
         if raw != canonical
             && let Some(bucket) = pool.buckets.remove(&raw)
         {
-            out.extend(bucket.conns);
+            push_close_batch(
+                &mut pool.closing_by_path,
+                &mut evicted,
+                raw.clone(),
+                bucket.conns,
+            );
         }
-        out
-    };
-    close_idle_conns(evicted);
+    }
+    close_tracked_conns(evicted);
+    let (lock, cvar) = read_pool();
+    let pool = lock.lock().unwrap();
+    let _pool = cvar
+        .wait_while(pool, |pool| {
+            pool.closing_by_path.get(&canonical).copied().unwrap_or(0) > 0
+                || (raw != canonical && pool.closing_by_path.get(&raw).copied().unwrap_or(0) > 0)
+        })
+        .unwrap();
 }
 
 struct ReadPoolMeta {
@@ -468,7 +578,8 @@ impl Connection {
             let identity = file_identity(&key);
             identity.map(|identity| {
                 let epoch = {
-                    let pool = read_pool().lock().unwrap();
+                    let (lock, _) = read_pool();
+                    let pool = lock.lock().unwrap();
                     *pool.path_epochs.get(&key).unwrap_or(&0)
                 };
                 ReadPoolMeta {
@@ -642,12 +753,18 @@ impl Drop for Connection {
             let pool_meta = self.read_pool_meta.take();
             match session {
                 Session::Connection(db) => {
-                    if let (Some(slot), Some(meta)) = (cancel_slot, pool_meta) {
-                        // Never recycle a pooled read connection if cancellation was signalled
-                        // (even when Tokio aborted the task before SQLite's progress handler ran).
-                        let dirty = slot.was_cancelled();
-                        slot.clear();
-                        if !dirty {
+                    if let Some(meta) = pool_meta {
+                        let mut return_slot = None;
+                        if let Some(slot) = cancel_slot {
+                            // Never recycle a pooled read connection if cancellation was signalled
+                            // (even when Tokio aborted the task before SQLite's progress handler ran).
+                            let dirty = slot.was_cancelled();
+                            slot.clear();
+                            if !dirty {
+                                return_slot = Some(slot);
+                            }
+                        }
+                        if let Some(slot) = return_slot {
                             return_pooled_read_conn(
                                 meta.key,
                                 meta.identity,
@@ -659,9 +776,22 @@ impl Drop for Connection {
                             );
                             return;
                         }
+                        let key = meta.key;
+                        {
+                            let (lock, _) = read_pool();
+                            let mut pool = lock.lock().unwrap();
+                            *pool.closing_by_path.entry(key.clone()).or_insert(0) += 1;
+                        }
+                        let _guard = TrackedCloseGuard {
+                            counts: vec![(key, 1)],
+                        };
+                        let _ = crate::query_executor::without_cancellation(|| {
+                            run(async move { close_database_connection(db).await })
+                        });
+                        return;
                     }
                     let _ = crate::query_executor::without_cancellation(|| {
-                        run(async move { db.close().await })
+                        run(async move { close_database_connection(db).await })
                     });
                 }
                 Session::Transaction(tx) => {

@@ -226,6 +226,14 @@ async fn run(options: Options) -> ExitCode {
         eprintln!("创建配置目录失败: {error}");
         return ExitCode::FAILURE;
     }
+    let daemon_lock =
+        match config_dir.acquire_daemon_lock_with_timeout(std::time::Duration::from_secs(15)) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("获取配置目录实例锁失败: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
     let loaded = match config_dir.load_or_initialize_config_with_notice() {
         Ok(result) => result,
         Err(error) => {
@@ -420,7 +428,11 @@ async fn run(options: Options) -> ExitCode {
         .stop_graceful(std::time::Duration::from_secs(10))
         .await;
     engine.shutdown().await;
-    let _ = std::fs::remove_file(config_dir.pid_path());
+    let pid_path = config_dir.pid_path();
+    if std::fs::read_to_string(&pid_path).is_ok_and(|value| value.trim() == pid.to_string()) {
+        let _ = std::fs::remove_file(pid_path);
+    }
+    drop(daemon_lock);
     ExitCode::SUCCESS
 }
 

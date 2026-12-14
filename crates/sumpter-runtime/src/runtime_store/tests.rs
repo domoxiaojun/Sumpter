@@ -3739,6 +3739,7 @@ fn pending_batch_resets_local_byte_accounting_after_take() {
             latest_event: None,
             last_commit_at: None,
             last_error: None,
+            last_write_error: None,
             storage: CachedStorageMetrics::default(),
             storage_refreshed_at: std::time::Instant::now(),
         }),
@@ -4564,6 +4565,140 @@ fn runtime_store_shutdown_commits_pending_and_is_idempotent() {
         .unwrap();
     assert_eq!(count, 1);
     drop(connection);
+    drop(store);
+    remove_test_dir(&dir);
+}
+
+#[test]
+fn closing_one_store_never_unlinks_wal_or_shm_while_another_connection_is_open() {
+    let dir = test_dir("no-manual-unlink-sidecars");
+    let path = dir.join("runtime.sqlite3");
+    let shm_path = PathBuf::from(format!("{}-shm", path.display()));
+    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+
+    let (store, _) = RuntimeStore::new(&path).unwrap();
+    let initial = event(
+        "sidecar-initial-1",
+        KIND_CLIENT,
+        200,
+        RuntimeEventPhase::Completed,
+        Some(RuntimeEventOutcome::Succeeded),
+        event_now(),
+    );
+    store.enqueue(initial, RuntimeCounters::default()).unwrap();
+    store.flush().unwrap();
+
+    // 模拟重开过渡窗口内的另一个并发进程连接（空闲状态会让 wal_checkpoint 返回 busy=0）。
+    let other = Connection::open(&path).unwrap();
+    let count: i64 = other
+        .query_row("SELECT COUNT(*) FROM runtime_events", params![], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(shm_path.exists());
+
+    drop(store);
+
+    assert!(
+        shm_path.exists(),
+        "closing one store must not unlink -shm while another connection is open"
+    );
+    other
+        .execute(
+            "INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?1, ?2)",
+            params!["sidecar_guard_check", "ok"],
+        )
+        .unwrap();
+
+    let (store2, _) = RuntimeStore::new(&path).unwrap();
+    let followup = event(
+        "sidecar-followup-2",
+        KIND_CLIENT,
+        200,
+        RuntimeEventPhase::Completed,
+        Some(RuntimeEventOutcome::Succeeded),
+        event_now(),
+    );
+    store2
+        .enqueue(followup, RuntimeCounters::default())
+        .unwrap();
+    store2.flush().unwrap();
+    assert!(store2.event("sidecar-followup-2").unwrap().is_some());
+
+    drop(other);
+    drop(store2);
+
+    assert!(
+        !wal_path.exists(),
+        "SQLite should remove -wal when the last connection closes"
+    );
+    assert!(
+        !shm_path.exists(),
+        "SQLite should remove -shm when the last connection closes"
+    );
+    remove_test_dir(&dir);
+}
+
+#[test]
+fn hard_backpressure_preserves_underlying_write_error_and_clears_on_recovery() {
+    let dir = test_dir("backpressure-preserves-error");
+    let path = dir.join("runtime.sqlite3");
+    let (store, _) = RuntimeStore::new(&path).unwrap();
+    store.set_test_write_failure(true);
+
+    store
+        .enqueue(
+            event(
+                "seed-write-failure",
+                KIND_CLIENT,
+                200,
+                RuntimeEventPhase::Completed,
+                Some(RuntimeEventOutcome::Succeeded),
+                event_now(),
+            ),
+            RuntimeCounters::default(),
+        )
+        .unwrap();
+    assert!(store.flush().is_err());
+
+    let mut rejected_error = None;
+    for index in 0..(PENDING_EVENTS_LIMIT + 128) {
+        let result = store.enqueue(
+            event(
+                &format!("backpressure-cause-{index}"),
+                KIND_CLIENT,
+                200,
+                RuntimeEventPhase::Completed,
+                Some(RuntimeEventOutcome::Succeeded),
+                event_now(),
+            ),
+            RuntimeCounters::default(),
+        );
+        if let Err(error) = result {
+            rejected_error = Some(error);
+            break;
+        }
+    }
+    let error = rejected_error.expect("pending hard limit must reject new events");
+    assert!(error.contains("runtime_storage_backpressure"));
+    assert!(
+        error.contains("invalid query"),
+        "backpressure error must preserve underlying write failure, got: {error}"
+    );
+    let summary = store.summary();
+    assert_eq!(summary.storage.state, "backpressure");
+    let stored_error = summary.storage.last_error.as_deref().unwrap_or("");
+    assert!(stored_error.contains("runtime_storage_backpressure"));
+    assert!(stored_error.contains("invalid query"));
+
+    store.set_test_write_failure(false);
+    store.flush().unwrap();
+    let recovered = store.summary();
+    assert_eq!(recovered.storage.state, "ready");
+    assert!(recovered.storage.last_error.is_none());
+    assert!(!store.is_backpressured());
+
     drop(store);
     remove_test_dir(&dir);
 }

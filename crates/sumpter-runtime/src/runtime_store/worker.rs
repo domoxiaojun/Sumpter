@@ -315,6 +315,7 @@ pub(super) fn load_state(connection: &Connection) -> crate::database::Result<Sto
         latest_event,
         last_commit_at: None,
         last_error: None,
+        last_write_error: None,
         storage: load_cached_storage(connection)?,
         storage_refreshed_at: std::time::Instant::now(),
     })

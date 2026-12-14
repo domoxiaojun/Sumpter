@@ -193,3 +193,35 @@ fn compaction_seals_register_lookup_evict_and_ignore_local_envelopes() {
         crate::engine::sessions::MAX_COMPACTION_SEALS
     );
 }
+
+#[test]
+fn compaction_seals_survive_engine_restart_via_resource_bindings() {
+    let root = std::env::temp_dir().join(format!(
+        "sumpter-engine-compaction-bindings-{}",
+        new_event_id()
+    ));
+    let dir = ConfigDir::new(root.clone());
+
+    let first = Engine::new(
+        AppConfig::bootstrap(),
+        Some(dir.clone()),
+        Arc::new(crate::outbound::ReqwestTransport::new()),
+    );
+    first.register_compaction_seal("gAAAA-restart-seal", "ep_a");
+    first.flush_resource_bindings().unwrap();
+    drop(first);
+
+    let second = Engine::new(
+        AppConfig::bootstrap(),
+        Some(dir.clone()),
+        Arc::new(crate::outbound::ReqwestTransport::new()),
+    );
+    assert_eq!(
+        second
+            .compaction_seal_endpoint("gAAAA-restart-seal")
+            .as_deref(),
+        Some("ep_a")
+    );
+    drop(second);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -35,6 +35,9 @@ extension AppModel {
                 self.liveTelemetry = .empty
                 self.countersRefreshTask?.cancel()
                 self.countersRefreshTask = nil
+                self.runtimeResyncTask?.cancel()
+                self.runtimeResyncTask = nil
+                self.lastRuntimeResyncAt = nil
                 self.admin = nil
                 self.sidecarState = .crashed(code)
                 self.isProxyRunning = false

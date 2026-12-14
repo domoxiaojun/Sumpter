@@ -111,4 +111,44 @@ final class SidecarLifecycleTests: XCTestCase {
         SidecarController.reapOrphan(pidFile: pidFile, binary: child.executableURL)
         XCTAssertTrue(child.isRunning)
     }
+
+    func testMatchingNonOrphanKeepsRunningAndPreservesPIDFiles() throws {
+        let directory = try temporaryDirectory()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["10"]
+        try child.run()
+        defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
+        let pidFile = directory.appendingPathComponent("sumpterd.pid")
+        let identityURL = directory.appendingPathComponent("sumpterd.identity.json")
+        try String(child.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
+        let actual = try XCTUnwrap(SidecarController.processIdentity(pid: child.processIdentifier, configDir: directory))
+        try JSONEncoder().encode(actual).write(to: identityURL)
+        SidecarController.reapOrphan(pidFile: pidFile, binary: child.executableURL)
+        XCTAssertTrue(child.isRunning)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pidFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: identityURL.path))
+    }
+
+    func testStopAllowsThreePointTwoSecondGracefulShutdownWithoutSIGKILL() async throws {
+        let directory = try temporaryDirectory()
+        let marker = directory.appendingPathComponent("graceful-exit.txt")
+        let script = directory.appendingPathComponent("slow-shutdown-sidecar")
+        let contents = """
+        #!/bin/sh
+        trap '' TERM
+        printf '{"event":"ready","pid":%s,"proxyPort":1,"adminPort":1,"generation":"test"}\\n' "$$"
+        while IFS= read -r line; do :; done
+        sleep 3.2
+        printf 'ok' > "\(marker.path)"
+        exit 0
+        """
+        try contents.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let sidecar = SidecarController(binaryURL: script)
+        _ = try await sidecar.start(configDir: directory)
+        await sidecar.stop()
+        XCTAssertFalse(sidecar.isRunning)
+        XCTAssertEqual(try? String(contentsOf: marker, encoding: .utf8), "ok")
+    }
 }

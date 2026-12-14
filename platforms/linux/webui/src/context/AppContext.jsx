@@ -201,6 +201,8 @@ export function AppProvider({ children }) {
   const autoRefreshRef = useRef(true);
   const sseBatchRef = useRef(new Map());
   const sseBatchTimerRef = useRef(null);
+  const runtimeResyncTimerRef = useRef(null);
+  const lastRuntimeResyncAtRef = useRef(0);
 
   configDocRef.current = configDoc;
 
@@ -628,10 +630,32 @@ export function AppProvider({ children }) {
     }, delay);
   }, [refreshRuntimeAggregates]);
 
+  const scheduleRuntimeResync = useCallback(() => {
+    if (!runtimeDataActive() || !autoRefreshRef.current || runtimeResyncTimerRef.current != null) return;
+    const now = Date.now();
+    const elapsed = now - lastRuntimeResyncAtRef.current;
+    if (elapsed >= 1500) {
+      lastRuntimeResyncAtRef.current = now;
+      void refreshCore();
+      return;
+    }
+    const remaining = Math.max(0, 1500 - elapsed);
+    runtimeResyncTimerRef.current = window.setTimeout(() => {
+      runtimeResyncTimerRef.current = null;
+      if (!runtimeDataActive() || !autoRefreshRef.current) return;
+      lastRuntimeResyncAtRef.current = Date.now();
+      void refreshCore();
+    }, remaining);
+  }, [refreshCore]);
+
   useEffect(() => () => {
     if (runtimeRefreshTimerRef.current != null) {
       window.clearTimeout(runtimeRefreshTimerRef.current);
       runtimeRefreshTimerRef.current = null;
+    }
+    if (runtimeResyncTimerRef.current != null) {
+      window.clearTimeout(runtimeResyncTimerRef.current);
+      runtimeResyncTimerRef.current = null;
     }
   }, []);
 
@@ -803,7 +827,7 @@ export function AppProvider({ children }) {
     for (const reference of [coreAbortRef, aggregateAbortRef, analyticsFacetAbortRef, eventDetailAbortRef, reconcileAbortRef]) {
       reference.current?.abort(); reference.current = null;
     }
-    for (const reference of [runtimeRefreshTimerRef, sseBatchTimerRef]) {
+    for (const reference of [runtimeRefreshTimerRef, sseBatchTimerRef, runtimeResyncTimerRef]) {
       if (reference.current != null) window.clearTimeout(reference.current);
       reference.current = null;
     }
@@ -860,6 +884,11 @@ export function AppProvider({ children }) {
     if (authLoading || !auth.authenticated) {
       streamRef.current?.close();
       streamRef.current = null;
+      if (runtimeResyncTimerRef.current != null) {
+        window.clearTimeout(runtimeResyncTimerRef.current);
+        runtimeResyncTimerRef.current = null;
+      }
+      lastRuntimeResyncAtRef.current = 0;
       statusRequestRef.current?.controller.abort();
       statusRequestRef.current = null;
       setStreamConnected(false);
@@ -872,7 +901,7 @@ export function AppProvider({ children }) {
     streamRef.current = openEventStream({
       onRuntimeChange: (change) => {
         if (!autoRefreshRef.current || !runtimeDataActive()) return;
-        if (!change?.seq || !change?.changeSeq) { refreshCore(); return; }
+        if (!change?.seq || !change?.changeSeq) { scheduleRuntimeResync(); return; }
         if (currentRouteRef.current !== 'run') { scheduleRuntimeAggregatesRefresh(); return; }
         lastChangeSeqRef.current = Math.max(lastChangeSeqRef.current, Number(change.changeSeq));
         const previous = sseBatchRef.current.get(change.event.id);
@@ -952,6 +981,10 @@ export function AppProvider({ children }) {
     return () => {
       streamRef.current?.close();
       streamRef.current = null;
+      if (runtimeResyncTimerRef.current != null) {
+        window.clearTimeout(runtimeResyncTimerRef.current);
+        runtimeResyncTimerRef.current = null;
+      }
       setLiveTelemetry(EMPTY_LIVE_TELEMETRY);
       statusRequestRef.current?.controller.abort();
       statusRequestRef.current = null;
@@ -962,7 +995,7 @@ export function AppProvider({ children }) {
       analyticsFacetAbortRef.current?.abort();
       analyticsFacetAbortRef.current = null;
     };
-  }, [auth.authenticated, authLoading, reconcileRuntimeChanges, refreshCore, scheduleRuntimeAggregatesRefresh, showMigrationNotice]);
+  }, [auth.authenticated, authLoading, reconcileRuntimeChanges, refreshCore, scheduleRuntimeAggregatesRefresh, scheduleRuntimeResync, showMigrationNotice]);
 
   useEffect(() => {
     if (!autoRefresh || !auth.authenticated || authLoading) return;

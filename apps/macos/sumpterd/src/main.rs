@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sumpter_core::config::AppConfig;
-use sumpter_core::config_store::{ConfigDir, ConfigLoadError, default_config_dir};
+use sumpter_core::config_store::{ConfigDir, ConfigDirLock, ConfigLoadError, default_config_dir};
 use sumpter_macos_adapter::engine::Engine;
 use sumpter_macos_adapter::outbound::ReqwestTransport;
 use sumpter_macos_adapter::server;
@@ -49,6 +49,14 @@ fn main() -> ExitCode {
         eprintln!("创建配置目录失败: {e}");
         return ExitCode::from(2);
     }
+    let daemon_lock = match dir.acquire_daemon_lock_with_timeout(std::time::Duration::from_secs(15))
+    {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("获取配置目录实例锁失败: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // 配置缺失 = 全新安装,用 bootstrap 空壳起服务(Swift 壳稍后写入并 reload);
     // 配置损坏 = 报错退出,绝不覆盖原文件。
@@ -100,7 +108,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(dir, config, migration_notice, foreground))
+    runtime.block_on(run(dir, config, migration_notice, foreground, daemon_lock))
 }
 
 async fn run(
@@ -108,6 +116,7 @@ async fn run(
     config: AppConfig,
     migration_notice: Option<sumpter_core::config_store::MigrationNotice>,
     foreground: bool,
+    daemon_lock: ConfigDirLock,
 ) -> ExitCode {
     // 日志走 stderr(stdout 只发握手行);RUST_LOG 可调级别。
     let _ = tracing_subscriber::fmt()
@@ -245,6 +254,7 @@ async fn run(
     if std::fs::read_to_string(&pid_path).is_ok_and(|value| value.trim() == pid.to_string()) {
         let _ = std::fs::remove_file(pid_path);
     }
+    drop(daemon_lock);
     ExitCode::SUCCESS
 }
 

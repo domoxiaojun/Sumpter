@@ -577,6 +577,9 @@ final class AppModel: ObservableObject {
     var adminConnectionGeneration = 0
     /// SSE 事件到达后的计数刷新防抖(事件本身即时上屏,计数合并成 1 秒 1 次)。
     var countersRefreshTask: Task<Void, Never>?
+    /// 背压期间 seq == 0 的通知会频繁到达，节流合并为至少间隔 1.5 秒一次重同步。
+    var runtimeResyncTask: Task<Void, Never>?
+    var lastRuntimeResyncAt: Date?
     /// 运行页第一页的稳定快照自动跟随已完成事件；短暂防抖可把一批
     /// 同时完成的请求合并成一次分页读取，避免流式事件逐条重载。
     var runHistoryAutoRefreshTask: Task<Void, Never>?

@@ -65,6 +65,8 @@ extension AppModel {
         statusRefreshWantsReconcile = false
         countersRefreshTask?.cancel()
         countersRefreshTask = nil
+        runtimeResyncTask?.cancel()
+        runtimeResyncTask = nil
         runHistoryAutoRefreshTask?.cancel()
         runHistoryAutoRefreshTask = nil
         runHistoryTask?.cancel()

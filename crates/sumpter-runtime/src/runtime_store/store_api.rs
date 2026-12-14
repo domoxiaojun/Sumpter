@@ -27,28 +27,60 @@ fn sleep_or_shutdown(worker_inner: &Arc<Inner>, delay: Duration) -> bool {
     *guard
 }
 
-/// Checkpoint WAL, close the writer, then remove sidecar files left behind.
+/// Checkpoint WAL and close the writer without manually unlinking `-wal` or
+/// `-shm` sidecar files; SQLite removes them once the last connection closes.
 fn release_sqlite_sidecars(connection: Connection, path: &Path) {
     crate::database::invalidate_read_pool(path);
-    let mut idle = false;
     for _ in 0..8 {
         match connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", params![], |row| {
-            row.get(0)
+            row.get::<_, i64>(0)
         }) {
-            Ok(0) => {
-                idle = true;
-                break;
-            }
+            Ok(0) => break,
             _ => thread::sleep(Duration::from_millis(50)),
         }
     }
     drop(connection);
-    if !idle {
-        return;
+}
+
+fn log_throttled_worker_error(
+    worker_inner: &Arc<Inner>,
+    last_logged: &mut Option<(String, std::time::Instant)>,
+    context: &str,
+    error_text: &str,
+) {
+    let now = std::time::Instant::now();
+    let should_log = match last_logged {
+        None => true,
+        Some((previous_error, logged_at)) => {
+            previous_error != error_text
+                || now.duration_since(*logged_at) >= Duration::from_secs(30)
+        }
+    };
+    if should_log {
+        *last_logged = Some((error_text.to_owned(), now));
+        eprintln!(
+            "sumpter-runtime {context}: {error_text} (pending_events={}, pending_bytes={})",
+            worker_inner.pending_events.load(Ordering::Acquire),
+            worker_inner.pending_bytes.load(Ordering::Acquire),
+        );
     }
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-        let _ = std::fs::remove_file(sidecar);
+}
+
+fn record_write_error(
+    worker_inner: &Arc<Inner>,
+    last_logged: &mut Option<(String, std::time::Instant)>,
+    context: &str,
+    error_text: String,
+) {
+    log_throttled_worker_error(worker_inner, last_logged, context, &error_text);
+    let mut state = worker_inner.state.lock().unwrap();
+    state.last_write_error = Some(error_text.clone());
+    state.last_error = Some(error_text);
+}
+
+fn clear_logged_write_recovery(last_logged: &mut Option<(String, std::time::Instant)>) {
+    if last_logged.take().is_some() {
+        eprintln!("sumpter-runtime sqlite commit recovered");
     }
 }
 
@@ -114,6 +146,8 @@ impl RuntimeStore {
                 let mut rollup_debounce_until: Option<std::time::Instant> = None;
                 let mut pending = PendingBatch::default();
                 let mut retry_delay = RETRY_INITIAL;
+                let mut last_logged_write_error: Option<(String, std::time::Instant)> = None;
+                let mut last_logged_maintenance_error: Option<(String, std::time::Instant)> = None;
                 loop {
                     let command = if pending.is_empty() {
                         if projection_maintenance {
@@ -153,10 +187,17 @@ impl RuntimeStore {
                                                 "hourly_rollup_failed",
                                                 failed,
                                             );
+                                            let error_text = format!(
+                                                "runtime projection maintenance failed: {error}"
+                                            );
+                                            log_throttled_worker_error(
+                                                &worker_inner,
+                                                &mut last_logged_maintenance_error,
+                                                "projection maintenance",
+                                                &error_text,
+                                            );
                                             worker_inner.state.lock().unwrap().last_error =
-                                                Some(format!(
-                                                    "runtime projection maintenance failed: {error}"
-                                                ));
+                                                Some(error_text);
                                         }
                                     }
                                     continue;
@@ -175,10 +216,17 @@ impl RuntimeStore {
                                         Ok(true) => projection_maintenance = true,
                                         Ok(false) => {}
                                         Err(error) => {
+                                            let error_text = format!(
+                                                "runtime retention maintenance failed: {error}"
+                                            );
+                                            log_throttled_worker_error(
+                                                &worker_inner,
+                                                &mut last_logged_maintenance_error,
+                                                "retention maintenance",
+                                                &error_text,
+                                            );
                                             worker_inner.state.lock().unwrap().last_error =
-                                                Some(format!(
-                                                    "runtime retention maintenance failed: {error}"
-                                                ));
+                                                Some(error_text);
                                         }
                                     }
                                     continue;
@@ -195,6 +243,7 @@ impl RuntimeStore {
                                 };
                                 match commit_pending(&worker_inner, &mut connection, &mut pending) {
                                     Ok(()) => {
+                                        clear_logged_write_recovery(&mut last_logged_write_error);
                                         retry_delay = RETRY_INITIAL;
                                         projection_maintenance = true;
                                         rollup_debounce_until = Some(
@@ -202,8 +251,12 @@ impl RuntimeStore {
                                         );
                                     }
                                     Err(error) => {
-                                        worker_inner.state.lock().unwrap().last_error =
-                                            Some(error.to_string());
+                                        record_write_error(
+                                            &worker_inner,
+                                            &mut last_logged_write_error,
+                                            "commit pending (timeout)",
+                                            error.to_string(),
+                                        );
                                         if sleep_or_shutdown(&worker_inner, retry_delay) {
                                             let _ = commit_pending(
                                                 &worker_inner,
@@ -236,6 +289,7 @@ impl RuntimeStore {
                             if pending.len() >= BATCH_EVENTS || pending.bytes >= BATCH_BYTES {
                                 match commit_pending(&worker_inner, &mut connection, &mut pending) {
                                     Ok(()) => {
+                                        clear_logged_write_recovery(&mut last_logged_write_error);
                                         retry_delay = RETRY_INITIAL;
                                         projection_maintenance = true;
                                         rollup_debounce_until = Some(
@@ -243,8 +297,12 @@ impl RuntimeStore {
                                         );
                                     }
                                     Err(error) => {
-                                        worker_inner.state.lock().unwrap().last_error =
-                                            Some(error.to_string());
+                                        record_write_error(
+                                            &worker_inner,
+                                            &mut last_logged_write_error,
+                                            "commit pending (batch)",
+                                            error.to_string(),
+                                        );
                                         if sleep_or_shutdown(&worker_inner, retry_delay) {
                                             let _ = commit_pending(
                                                 &worker_inner,
@@ -267,11 +325,17 @@ impl RuntimeStore {
                                 commit_pending(&worker_inner, &mut connection, &mut pending)
                                     .map_err(|error| error.to_string());
                             if result.is_ok() {
+                                clear_logged_write_recovery(&mut last_logged_write_error);
                                 retry_delay = RETRY_INITIAL;
                                 projection_maintenance = true;
                                 rollup_debounce_until = None;
                             } else if let Err(error) = &result {
-                                worker_inner.state.lock().unwrap().last_error = Some(error.clone());
+                                record_write_error(
+                                    &worker_inner,
+                                    &mut last_logged_write_error,
+                                    "flush",
+                                    error.clone(),
+                                );
                             }
                             let _ = reply.send(result);
                         }
@@ -435,9 +499,8 @@ impl RuntimeStore {
                 if let Some(worker_inner) = worker_ref.upgrade() {
                     let _ = commit_pending(&worker_inner, &mut connection, &mut pending);
                 }
-                // 最后一个 writer 必须在线程退出前把 WAL 折进主库并关掉连接。
-                // checkpoint 成功后若仍留下 -wal/-shm，关闭连接池时的并发收尾
-                // 可能没能删掉它们；下一个只读打开就会看到残留日志。
+                // 线程退出前尽力把 WAL 折进主库并关掉连接；绝不可手工删除 `-wal`/`-shm`，
+                // SQLite 会在全系统最后一个连接关闭时自动清理它们，避免破坏并发连接。
                 release_sqlite_sidecars(connection, &worker_path);
             })
             .map_err(|error| error.to_string())?;
@@ -509,8 +572,14 @@ impl RuntimeStore {
         {
             self.inner.backpressure.store(true, Ordering::Release);
             self.inner.hard_backpressure.store(true, Ordering::Release);
-            state.last_error = Some("runtime_storage_backpressure".into());
-            return Err("runtime_storage_backpressure".into());
+            let message = match state.last_write_error.as_deref() {
+                Some(cause) if !cause.is_empty() => {
+                    format!("runtime_storage_backpressure ({cause})")
+                }
+                _ => "runtime_storage_backpressure".into(),
+            };
+            state.last_error = Some(message.clone());
+            return Err(message);
         }
         let seq = if let Some(seq) = state.active_sequences.get(&event.id).copied().or_else(|| {
             state

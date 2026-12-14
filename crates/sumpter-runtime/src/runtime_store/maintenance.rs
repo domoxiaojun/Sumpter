@@ -128,6 +128,7 @@ pub(super) fn commit_pending(
     let mut state = inner.state.lock().unwrap();
     state.last_commit_at = Some(now());
     state.last_error = None;
+    state.last_write_error = None;
     inner.backpressure.store(false, Ordering::Release);
     inner.hard_backpressure.store(false, Ordering::Release);
     Ok(())
