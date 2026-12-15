@@ -4,6 +4,31 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.104] - 2026-12-16
+
+### 协议桥接与兼容性
+
+- 修复跨协议消息修复未覆盖末尾待配对工具结果、并行工具结果拆条时误注入孤立错误块以及校验先于修复的问题。
+- 修复 Gemini Interactions 在未显式设置推理强度时丢失思考配置、Usage 缓存 token 重复计数或漏计、`structured_output` 能力声明未覆盖 Anthropic `/output_config/format` 与 Gemini Interactions 的问题。
+- 修复 SSE 并行工具调用下推理内容不再输出及未先关闭打开块的问题，补齐 Gemini 默认 User-Agent/Content-Type、`count_tokens` 版本与 1M beta、`/messages` 别名路由及透传请求头隔离。
+
+### 引擎与网关安全
+
+- 修复 429 远期冷却阈值因提前截断而不可达、流式 `prelude_error` 重试预算跨轮泄漏、故障转移漏切后续候选以及请求体热路径重复 JSON 反序列化的问题。
+- 阻止客户端伪造 `ek_*` 覆盖上游 API Key 并拒绝 `CodexLive`，解析入站 `Sec-WebSocket-Protocol` 凭据，按实际限流作用域应用 admission 默认队列与超时上限。
+- 诊断导出在无 `confirmRaw` 时不再返回未脱敏原始头，扩展 `openai-insecure-api-key.*`、`ek_` 与驼峰鉴权字段脱敏并容忍 Base64 块，合并目录同步的重复大包解析。
+
+### 运行时存储与进程生命周期
+
+- 修复 SQLite 满队列下关停信号发送失败导致的线程 join 死锁，失败路径排空任务队列，修复替换活跃 worker 时的 `next_seq` 泄漏与 `is_in_flight` 孤儿记录。
+- 修复小时 rollup 在单次 `SQLITE_BUSY` 后永久失败的问题，恢复完整 token 语义与质量字符串，并优化 rollup 脏桶扫描、计数器重算与只读连接池缓存大小。
+- 修复非 `NotFound` 的配置读取 I/O 错误启动空配置覆盖入站鉴权与访问控制的问题，监听配置热重载不再错误重启 sidecar，管理端重启请求不再虚报运行状态。
+
+### 双端管理界面
+
+- Linux WebUI 修复 `RoutingPage` 缺少 `CardDescription` 导入导致的白屏、自定义分流规则默认注入 `websearch` 且无法创建空匹配规则的问题，补齐 Gemini 目标协议与同步 macOS 的禁止自定义头列表。
+- macOS SwiftUI `ModelCatalog` 保留 `attemptedAt` 并避免失败拉取覆盖成功更新时间，格式化目录 Unix 秒时间戳；修复 `OtlpExportConfig` 队列容量默认值与 `isDefault` 判定对齐 Rust，并以绑定目标变化决定是否重启 sidecar。
+
 ## [0.4.103] - 2026-12-14
 
 ### 运行时存储与进程稳定性
