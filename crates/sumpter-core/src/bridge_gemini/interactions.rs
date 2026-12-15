@@ -316,7 +316,7 @@ pub fn interaction_to_anthropic(body: &Value, model: &str) -> Result<Value, Tran
                     out[key] = v.clone();
                 }
                 "max_output_tokens" => {
-                    if !v.as_i64().is_some_and(|n| n > 0) {
+                    if v.as_i64().is_none_or(|n| n <= 0) {
                         return Err(unsupported(key));
                     }
                     out["max_tokens"] = v.clone();
