@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 pub const REASONING_ENVELOPE_PREFIX: &str = "sumpter.v1.";
 pub const GEMINI_THOUGHT_SIGNATURE_PREFIX: &str = "sumpter.gemini.v1.";
+pub const SYNTHETIC_REASONING_ID_PREFIX: &str = "rs_resp_";
 pub const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 pub fn is_valid_anthropic_signature(sig: Option<&str>) -> bool {
@@ -67,7 +68,7 @@ pub fn sanitize_responses_input_for_native_upstream(body: &mut Value) -> bool {
         let has_synthetic_id = obj
             .get("id")
             .and_then(Value::as_str)
-            .is_some_and(|id| id.starts_with("rs_resp_"));
+            .is_some_and(|id| id.starts_with(SYNTHETIC_REASONING_ID_PREFIX));
         if has_sumpter_envelope || has_synthetic_id {
             changed = true;
             return false;

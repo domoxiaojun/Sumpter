@@ -2031,7 +2031,7 @@ async fn openai_endpoint_bridged_to_anthropic_sse() {
     assert!(text.contains("\"text\":\"Hi\""));
     assert!(text.contains("message_stop"));
 
-    // 出站请求:路径 /v1/chat/completions、模型改写、CC UA。
+    // 出站请求:路径 /v1/chat/completions、模型改写、OpenAI 默认回落 UA。
     let recorded = fake.requests();
     assert_eq!(recorded[0].path, "/v1/chat/completions");
     let sent: Value = serde_json::from_slice(&recorded[0].body).unwrap();
@@ -2042,7 +2042,7 @@ async fn openai_endpoint_bridged_to_anthropic_sse() {
         .find(|(n, _)| n == "user-agent")
         .map(|(_, v)| v.clone())
         .unwrap();
-    assert_eq!(ua, "claude-cli/2.1.220 (external, cli)");
+    assert_eq!(ua, "codex_cli_rs/0.5.0");
 }
 
 #[tokio::test]

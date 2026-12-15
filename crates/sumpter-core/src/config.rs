@@ -1041,28 +1041,32 @@ pub struct Endpoint {
 }
 
 pub fn is_forbidden_custom_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "host"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "keep-alive"
-            | "te"
-            | "trailer"
-            | "upgrade"
-            | "proxy-connection"
-            | "proxy-authorization"
-            | "authorization"
-            | "x-api-key"
-            | "x-goog-api-key"
-            | "content-type"
-            | "accept-encoding"
-            | "expect"
-            | "x-forwarded-for"
-            | "x-forwarded-host"
-            | "x-forwarded-proto"
-    )
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("sec-websocket-")
+        || lower.starts_with("x-sumpter-")
+        || matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+                | "content-type"
+                | "accept-encoding"
+                | "expect"
+                | "x-forwarded-for"
+                | "x-forwarded-host"
+                | "x-forwarded-proto"
+        )
 }
 
 pub fn is_valid_http_header_name(name: &str) -> bool {

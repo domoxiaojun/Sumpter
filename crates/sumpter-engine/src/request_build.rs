@@ -32,12 +32,10 @@ pub const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime";
 const IDENTITY_ACCEPT_ENCODING: &str = "identity";
 
 pub fn default_user_agent(protocol: ProviderProtocol) -> &'static str {
-    if protocol == ProviderProtocol::Gemini {
-        GEMINI_USER_AGENT
-    } else if protocol == ProviderProtocol::OpenAIResponses {
-        CODEX_USER_AGENT
-    } else {
-        CLAUDE_CODE_USER_AGENT
+    match protocol {
+        ProviderProtocol::Gemini => GEMINI_USER_AGENT,
+        ProviderProtocol::OpenAI | ProviderProtocol::OpenAIResponses => CODEX_USER_AGENT,
+        ProviderProtocol::Anthropic => CLAUDE_CODE_USER_AGENT,
     }
 }
 
@@ -266,12 +264,26 @@ pub(crate) fn auth_headers_for_target(
         let key = api_key.trim();
         if key.is_empty() {
             Vec::new()
-        } else if let Some(token) = key.strip_prefix("Bearer ") {
-            vec![("authorization", format!("Bearer {}", token.trim()))]
+        } else if key
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
+        {
+            let token = key[7..].trim();
+            if token.is_empty() {
+                Vec::new()
+            } else {
+                vec![("authorization", format!("Bearer {token}"))]
+            }
         } else {
             vec![("x-goog-api-key", key.into())]
         }
-    } else if kind == Some(PassthroughKind::Realtime) {
+    } else if kind == Some(PassthroughKind::Realtime)
+        || matches!(
+            protocol,
+            ProviderProtocol::OpenAI | ProviderProtocol::OpenAIResponses
+        )
+    {
         let key = api_key.trim();
         if key.is_empty() {
             Vec::new()
@@ -474,6 +486,8 @@ pub(crate) fn build_outbound_with_history_and_json(
             let lower = name.to_ascii_lowercase();
             if connection_fields.contains(&lower)
                 || is_private_inbound_header(&lower)
+                || crate::http_headers::is_hop_by_hop(&lower)
+                || crate::http_headers::is_proxy_or_browser_privacy_header(&lower)
                 || (HEADER_BLOCKLIST.contains(&lower.as_str())
                     && !matches!(lower.as_str(), "content-type" | "accept-encoding"))
             {
@@ -485,15 +499,31 @@ pub(crate) fn build_outbound_with_history_and_json(
             headers.push((name.to_string(), value));
         }
     } else {
+        let inbound_path_only = inbound_path_and_query
+            .split_once('?')
+            .map_or(inbound_path_and_query, |(path, _)| path);
+        let is_bridged = passthrough.is_none()
+            && (protocol != ProviderProtocol::Anthropic
+                || !matches!(inbound_path_only, "/v1/messages" | "/messages"));
         for (name, value) in inbound_headers {
-            let lower = name.to_lowercase();
+            let lower = name.to_ascii_lowercase();
             if connection_fields.contains(&lower)
                 || is_private_inbound_header(&lower)
+                || crate::http_headers::is_hop_by_hop(&lower)
+                || crate::http_headers::is_proxy_or_browser_privacy_header(&lower)
                 || HEADER_BLOCKLIST.contains(&lower.as_str())
+                || (passthrough.is_none()
+                    && crate::http_headers::is_foreign_protocol_header(
+                        &lower, protocol, is_bridged,
+                    ))
             {
                 continue;
             }
-            set_header(&mut headers, &lower, value);
+            if lower == "anthropic-beta" {
+                merge_comma_header(&mut headers, &lower, value);
+            } else {
+                set_header(&mut headers, &lower, value);
+            }
         }
 
         // 2. 强制写入(先删同名再写,严防双份 —— DashScope 对重复 MIME 直接 500)。
@@ -556,6 +586,24 @@ pub(crate) fn build_outbound_with_history_and_json(
                     "application/json"
                 },
             );
+        }
+        if passthrough.kind == PassthroughKind::ClaudeCountTokens
+            && let Some(client_beta) = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+                .map(|(_, value)| value.clone())
+        {
+            let mut filtered = Vec::new();
+            for token in client_beta.split(',') {
+                if !is_oauth_beta(token) {
+                    push_beta(&mut filtered, token);
+                }
+            }
+            if filtered.is_empty() {
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("anthropic-beta"));
+            } else {
+                set_header(&mut headers, "anthropic-beta", &filtered.join(","));
+            }
         }
         if !raw_passthrough && (!passthrough.body.is_empty() || passthrough.content_type.is_some())
         {
@@ -681,11 +729,12 @@ pub(crate) fn build_outbound_with_history_and_json(
                 .iter()
                 .find(|(name, _)| name == "anthropic-beta")
                 .map(|(_, value)| value.clone());
-            set_header(
-                &mut headers,
-                "anthropic-beta",
-                &beta_header(client_beta.as_deref(), endpoint.context, effort),
-            );
+            let beta = beta_header(client_beta.as_deref(), endpoint.context, effort);
+            if beta.is_empty() {
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("anthropic-beta"));
+            } else {
+                set_header(&mut headers, "anthropic-beta", &beta);
+            }
             let messages_path = anthropic_messages_path(inbound_path_and_query);
             let messages_path = messages_path.to_string();
             let body = rewrite_anthropic_body(
@@ -822,10 +871,8 @@ pub fn apply_user_agent(
     let has_ua = headers
         .iter()
         .any(|(name, value)| name.eq_ignore_ascii_case("user-agent") && !value.trim().is_empty());
-    // Gemini 默认使用目标客户端身份，不把入站 Codex / Claude 的 UA 带到 Google。
-    if rule.mode == UserAgentMode::Override
-        || (protocol == ProviderProtocol::Gemini && rule.is_empty())
-    {
+    // 所有协议统一默认透传入站 UA；仅显式 override 时强覆盖，客户端未带 UA 时按需回落。
+    if rule.mode == UserAgentMode::Override {
         let fallback = default_user_agent(protocol);
         set_header(
             headers,
@@ -874,12 +921,16 @@ fn rewrite_passthrough_model(
     parsed_json: Option<&Value>,
 ) -> Bytes {
     let envelope_prefix = sumpter_core::thinking_compat::REASONING_ENVELOPE_PREFIX.as_bytes();
+    let synthetic_prefix = sumpter_core::thinking_compat::SYNTHETIC_REASONING_ID_PREFIX.as_bytes();
     let may_sanitize_responses = matches!(
         kind,
         PassthroughKind::Responses | PassthroughKind::ResponsesCompact
-    ) && raw
+    ) && (raw
         .windows(envelope_prefix.len())
-        .any(|window| window == envelope_prefix);
+        .any(|window| window == envelope_prefix)
+        || raw
+            .windows(synthetic_prefix.len())
+            .any(|window| window == synthetic_prefix));
     if upstream_model.is_empty() && !may_sanitize_responses {
         return raw.clone();
     }
@@ -1028,6 +1079,26 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     headers.push((name.to_string(), value.to_string()));
 }
 
+fn merge_comma_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    {
+        if existing.trim().is_empty() {
+            *existing = trimmed.to_string();
+        } else {
+            existing.push(',');
+            existing.push_str(trimmed);
+        }
+    } else {
+        headers.push((name.to_string(), trimmed.to_string()));
+    }
+}
+
 fn apply_endpoint_custom_headers(
     headers: &mut Vec<(String, String)>,
     custom_headers: &std::collections::BTreeMap<String, String>,
@@ -1036,8 +1107,8 @@ fn apply_endpoint_custom_headers(
         let key = name.trim();
         let val = value.trim();
         if key.is_empty()
-            || key.chars().any(char::is_control)
-            || val.chars().any(char::is_control)
+            || !sumpter_core::config::is_valid_http_header_name(key)
+            || !sumpter_core::config::is_valid_http_header_value(val)
             || sumpter_core::config::is_forbidden_custom_header(key)
         {
             continue;
@@ -1424,6 +1495,9 @@ fn beta_header(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     for token in client_beta.unwrap_or_default().split(',') {
+        if is_oauth_beta(token) {
+            continue;
+        }
         if context != ContextMode::Strip || !is_context_1m_beta(token) {
             push_beta(&mut parts, token);
         }
@@ -1438,6 +1512,10 @@ fn beta_header(
         push_beta(&mut parts, ANTHROPIC_BETA_EFFORT);
     }
     parts.join(",")
+}
+
+fn is_oauth_beta(token: &str) -> bool {
+    token.trim().to_ascii_lowercase().starts_with("oauth-")
 }
 
 fn is_context_1m_beta(token: &str) -> bool {
@@ -1555,6 +1633,7 @@ fn rewrite_anthropic_body(
         }
     }
     body.remove("_sumpter_reasoning_summary");
+    body.remove("_sumpter_prompt_cache_key");
     if let Some(output_config) = body.get_mut("output_config").and_then(Value::as_object_mut) {
         output_config.remove("verbosity");
         if output_config.is_empty() {
@@ -2919,7 +2998,7 @@ mod tests {
             "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
         assert_eq!(built.request.body.as_ref(), body);
-        assert_eq!(header(&built, "user-agent"), vec![GEMINI_USER_AGENT]);
+        assert_eq!(header(&built, "user-agent"), vec!["GeminiCLI/0.1"]);
         assert!(
             built
                 .request
@@ -3415,5 +3494,126 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("x-bad"))
         );
+    }
+
+    #[test]
+    fn proxy_privacy_and_foreign_protocol_headers_are_isolated() {
+        let ep = endpoint(
+            ProviderProtocol::OpenAIResponses,
+            ContextMode::Standard,
+            ThinkingMode::Passthrough,
+        );
+        let request = RoutingRequest::from_value(
+            &json!({"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .unwrap();
+        let built = build_outbound(
+            &ep,
+            &request,
+            &[
+                ("user-agent".into(), "claude-cli/2.1".into()),
+                ("anthropic-version".into(), "2023-06-01".into()),
+                ("anthropic-beta".into(), "oauth-2025-04-20,foo".into()),
+                ("x-stainless-lang".into(), "js".into()),
+                ("x-forwarded-for".into(), "1.2.3.4".into()),
+                ("cf-connecting-ip".into(), "1.2.3.4".into()),
+                ("origin".into(), "https://evil.invalid".into()),
+                ("cookie".into(), "biz=1".into()),
+            ],
+            "POST",
+            "/v1/messages",
+            "sk-provider",
+            RequestPurpose::Standard,
+            None,
+            None,
+        )
+        .unwrap();
+        for forbidden in [
+            "anthropic-version",
+            "anthropic-beta",
+            "x-stainless-lang",
+            "x-forwarded-for",
+            "cf-connecting-ip",
+            "origin",
+            "cookie",
+        ] {
+            assert!(
+                header(&built, forbidden).is_empty(),
+                "header {forbidden} should be stripped on bridged OpenAIResponses request"
+            );
+        }
+        assert_eq!(header(&built, "user-agent"), vec!["claude-cli/2.1"]);
+    }
+
+    #[test]
+    fn anthropic_beta_strips_oauth_and_merges_duplicate_headers() {
+        let ep = endpoint(
+            ProviderProtocol::Anthropic,
+            ContextMode::Standard,
+            ThinkingMode::Passthrough,
+        );
+        let request = RoutingRequest::from_value(
+            &json!({"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .unwrap();
+        let built = build_outbound(
+            &ep,
+            &request,
+            &[
+                ("anthropic-beta".into(), "oauth-2025-04-20,beta-one".into()),
+                ("anthropic-beta".into(), "beta-two".into()),
+            ],
+            "POST",
+            "/v1/messages",
+            "sk-provider",
+            RequestPurpose::Standard,
+            None,
+            None,
+        )
+        .unwrap();
+        let beta = header(&built, "anthropic-beta").join(",");
+        assert!(!beta.contains("oauth-2025-04-20"));
+        assert!(beta.contains("beta-one"));
+        assert!(beta.contains("beta-two"));
+    }
+
+    #[test]
+    fn native_responses_passthrough_strips_synthetic_rs_resp_items() {
+        let ep = endpoint(
+            ProviderProtocol::OpenAIResponses,
+            ContextMode::Standard,
+            ThinkingMode::Passthrough,
+        );
+        let raw = serde_json::to_vec(&json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "reasoning", "id": "rs_resp_only_summary", "summary": [{"type": "summary_text", "text": "s"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ]
+        }))
+        .unwrap();
+        let request =
+            RoutingRequest::from_value(&json!({"model": "gpt-5", "messages": []})).unwrap();
+        let built = build_outbound(
+            &ep,
+            &request,
+            &[],
+            "POST",
+            "/v1/responses",
+            "sk-provider",
+            RequestPurpose::Standard,
+            Some(PassthroughRequest {
+                kind: PassthroughKind::Responses,
+                body: Bytes::from(raw),
+                content_type: Some("application/json"),
+                stream: true,
+            }),
+            None,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_slice(&built.request.body).unwrap();
+        let input = out["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "message");
     }
 }

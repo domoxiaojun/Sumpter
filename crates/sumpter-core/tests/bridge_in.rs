@@ -661,8 +661,13 @@ fn chat_bridge_streams_text_and_tool_calls() {
     assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(last["usage"]["prompt_tokens"], 10);
     assert_eq!(last["usage"]["completion_tokens"], 42);
-    // thinking 不外漏。
-    assert!(!out.contains("mull"));
+    // thinking 映射到 reasoning_content，不外漏到正文 content。
+    assert!(!text.contains("mull"));
+    let reasoning: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
+        .collect();
+    assert_eq!(reasoning, "mull");
 }
 
 #[test]
@@ -673,6 +678,7 @@ fn chat_bridge_aggregates_non_stream() {
     assert_eq!(completion["object"], "chat.completion");
     let message = &completion["choices"][0]["message"];
     assert_eq!(message["content"], "I'll run ls.");
+    assert_eq!(message["reasoning_content"], "mull");
     assert_eq!(message["tool_calls"][0]["id"], "toolu_7");
     assert_eq!(
         message["tool_calls"][0]["function"]["arguments"],
@@ -1047,4 +1053,132 @@ fn cache_tokens_restore_totals_and_conserve_across_double_bridge() {
         client_json["usage"]["input_tokens_details"]["cached_tokens"],
         60
     );
+}
+
+#[test]
+fn chat_assistant_null_tool_calls_is_accepted() {
+    let body = json!({
+        "model": "gpt-5",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "tool_calls": null},
+            {"role": "user", "content": "next"}
+        ]
+    });
+    check_chat_to_anthropic(&body).unwrap();
+    let converted = chat_to_anthropic(&body).unwrap();
+    assert_eq!(converted["messages"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn prompt_cache_key_survives_chat_and_responses_bridging() {
+    let chat_req = chat_to_anthropic(&json!({
+        "model": "gpt-5",
+        "prompt_cache_key": "sess-cache-1",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let routing = sumpter_core::routing::RoutingRequest::from_value(&chat_req).unwrap();
+    let responses_body = sumpter_core::bridge::make_responses_body(&routing, "gpt-5", None, false);
+    assert_eq!(responses_body["prompt_cache_key"], "sess-cache-1");
+
+    let resp_req = responses_to_anthropic(&json!({
+        "model": "gpt-5",
+        "prompt_cache_key": "sess-cache-2",
+        "input": "hi"
+    }))
+    .unwrap();
+    let routing2 = sumpter_core::routing::RoutingRequest::from_value(&resp_req).unwrap();
+    let chat_body = sumpter_core::bridge::make_openai_chat_body(&routing2, "gpt-5", None, false);
+    assert_eq!(chat_body["prompt_cache_key"], "sess-cache-2");
+}
+
+#[test]
+fn openai_chat_and_responses_reasoning_deltas_bridge_to_anthropic_thinking() {
+    use sumpter_core::bridge::{OpenAiStreamBridge, ResponsesStreamBridge, SseBridge};
+
+    let mut chat_bridge = OpenAiStreamBridge::new("m1".into(), "deepseek-r1".into(), false, false);
+    let chat_sse = concat!(
+        "data: {\"id\":\"c1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step 1\"}}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let chat_out = String::from_utf8(chat_bridge.feed(chat_sse.as_bytes())).unwrap();
+    assert!(chat_out.contains("\"type\":\"thinking_delta\""));
+    assert!(chat_out.contains("\"thinking\":\"step 1\""));
+    assert!(chat_out.contains("\"text\":\"answer\""));
+
+    let mut resp_bridge = ResponsesStreamBridge::new("m2".into(), "o3".into(), false);
+    let resp_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"o3\"}}\n\n",
+        "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"pondering\"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n\n"
+    );
+    let resp_out = String::from_utf8(resp_bridge.feed(resp_sse.as_bytes())).unwrap();
+    assert!(resp_out.contains("\"type\":\"thinking_delta\""));
+    assert!(resp_out.contains("\"thinking\":\"pondering\""));
+    assert!(resp_out.contains("\"text\":\"done\""));
+}
+
+#[test]
+fn bridged_tool_history_repairs_unanswered_calls_and_orphan_results() {
+    let req = sumpter_core::routing::RoutingRequest::from_value(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "thinking": {"type": "enabled", "budget_tokens": 16000},
+        "messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "orphan_1", "content": "stale"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "ls", "input": {}}]},
+            {"role": "user", "content": "never mind, continue"}
+        ]
+    }))
+    .unwrap();
+    let chat_body = sumpter_core::bridge::make_openai_chat_body(&req, "gpt-5", None, false);
+    assert_eq!(chat_body["reasoning_effort"], "high");
+    let msgs = chat_body["messages"].as_array().unwrap();
+    // Orphan tool_result becomes normal user text, not role="tool".
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[0]["content"], "stale");
+    // Unanswered call_1 gets a synthetic tool message before the next user text.
+    assert!(
+        msgs.iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call_1")
+    );
+}
+
+#[test]
+fn historical_truncated_base64_image_is_replaced_but_latest_turn_is_preserved() {
+    let req = sumpter_core::routing::RoutingRequest::from_value(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+                }]
+            },
+            {"role": "assistant", "content": "ok"},
+            {
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+                }]
+            }
+        ]
+    }))
+    .unwrap();
+    let chat_body = sumpter_core::bridge::make_openai_chat_body(&req, "gpt-5", None, false);
+    let msgs = chat_body["messages"].as_array().unwrap();
+    // Historical truncated PNG replaced with placeholder text.
+    assert_eq!(
+        msgs[0]["content"],
+        "[Image omitted: incomplete or corrupted data]"
+    );
+    // Latest turn image preserved verbatim (never silently stripped on current turn).
+    assert_eq!(msgs[2]["content"][0]["type"], "image_url");
 }

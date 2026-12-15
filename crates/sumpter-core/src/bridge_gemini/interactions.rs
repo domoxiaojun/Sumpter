@@ -199,6 +199,7 @@ pub fn interaction_to_anthropic(body: &Value, model: &str) -> Result<Value, Tran
                         json!({"type":"tool_result","tool_use_id":step["call_id"],"content":blocks(&step["result"])?,"is_error":step["is_error"]==true}),
                     ],
                 ),
+                Some("thought") => continue,
                 _ => return Err(unsupported("input.step")),
             };
             if let Some(last) = messages.last_mut().filter(|m| m["role"] == role) {
@@ -210,11 +211,11 @@ pub fn interaction_to_anthropic(body: &Value, model: &str) -> Result<Value, Tran
     } else {
         messages.push(json!({"role":"user","content":blocks(input)?}));
     }
-    if messages.iter().any(|m| m["content"] == json!([])) {
+    if messages.is_empty() || messages.iter().any(|m| m["content"] == json!([])) {
         return Err(unsupported("input"));
     }
     let mut out =
-        json!({"model":bare_model(model),"messages":messages,"stream":true,"max_tokens":4096});
+        json!({"model":bare_model(model),"messages":messages,"stream":true,"max_tokens":32000});
     if let Some(system) = body.get("system_instruction") {
         out["system"] = system.clone();
     }
@@ -260,6 +261,7 @@ pub fn interaction_to_anthropic(body: &Value, model: &str) -> Result<Value, Tran
                     out["tool_choice"] =
                         json!({"type":"tool","name":v["allowed_tools"]["tools"][0]})
                 }
+                "thinking_summaries" if matches!(v.as_str(), Some("auto" | "none")) => {}
                 _ => return Err(unsupported(key)),
             }
         }

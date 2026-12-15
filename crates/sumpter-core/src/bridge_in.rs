@@ -377,7 +377,9 @@ pub fn check_chat_to_anthropic(body: &Value) -> Result<(), TranslationError> {
                         "messages[{index}].refusal"
                     )));
                 }
-                if let Some(calls) = message.get("tool_calls") {
+                if let Some(calls) = message.get("tool_calls")
+                    && !calls.is_null()
+                {
                     let calls = calls.as_array().ok_or_else(|| {
                         TranslationError::InvalidInput(format!(
                             "messages[{index}].tool_calls must be an array"
@@ -879,6 +881,14 @@ pub fn chat_to_anthropic(body: &Value) -> Result<Value, String> {
     if let Ok(Some(config)) = openai_output_config(object, false) {
         out.insert("output_config".into(), config);
     }
+    if let Some(cache_key) = object
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("_sumpter_prompt_cache_key".into(), json!(cache_key));
+    }
     let tools = chat_tools(object.get("tools"));
     if !tools.is_empty() {
         out.insert("tools".into(), Value::Array(tools));
@@ -1063,6 +1073,14 @@ pub fn responses_to_anthropic(body: &Value) -> Result<Value, String> {
         .filter(|value| matches!(*value, "auto" | "concise" | "detailed"))
     {
         out.insert("_sumpter_reasoning_summary".into(), json!(summary));
+    }
+    if let Some(cache_key) = object
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("_sumpter_prompt_cache_key".into(), json!(cache_key));
     }
     let tools = responses_tools(object.get("tools"));
     if !tools.is_empty() {
@@ -1636,14 +1654,20 @@ impl ChatClientBridge {
                         ));
                     }
                     "thinking" => {
+                        let initial = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if self.stream && !initial.is_empty() {
+                            out.extend(chat_frame(
+                                &self.chunk(json!({"reasoning_content": initial}), Value::Null),
+                            ));
+                        }
                         self.items.push((
                             index,
                             OutItem::Thinking {
-                                text: block
-                                    .get("thinking")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
+                                text: initial,
                                 signature: block
                                     .get("signature")
                                     .and_then(Value::as_str)
@@ -1718,8 +1742,16 @@ impl ChatClientBridge {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
+                        if piece.is_empty() {
+                            return out;
+                        }
                         if let Some(OutItem::Thinking { text, .. }) = self.item_mut(index) {
                             text.push_str(&piece);
+                        }
+                        if self.stream {
+                            out.extend(chat_frame(
+                                &self.chunk(json!({"reasoning_content": piece}), Value::Null),
+                            ));
                         }
                     }
                     "input_json_delta" => {
@@ -1821,11 +1853,13 @@ impl ChatClientBridge {
             return out;
         }
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut tool_calls: Vec<Value> = Vec::new();
         for (_, item) in &self.items {
             match item {
                 OutItem::Text { text: piece } => text.push_str(piece),
-                OutItem::Thinking { .. } | OutItem::RedactedThinking { .. } => {}
+                OutItem::Thinking { text: piece, .. } => reasoning.push_str(piece),
+                OutItem::RedactedThinking { .. } => {}
                 OutItem::Tool {
                     id,
                     name,
@@ -1849,6 +1883,9 @@ impl ChatClientBridge {
                 json!(text)
             },
         );
+        if !reasoning.is_empty() {
+            message.insert("reasoning_content".into(), json!(reasoning));
+        }
         if !tool_calls.is_empty() {
             message.insert("tool_calls".into(), Value::Array(tool_calls));
         }

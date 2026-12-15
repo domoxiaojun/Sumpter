@@ -33,6 +33,7 @@ pub(super) fn method_not_allowed_response(allow: &str) -> Response {
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn proxy_failure_response(
     status: StatusCode,
     error: &str,
@@ -41,6 +42,7 @@ pub(super) fn proxy_failure_response(
     retry_delay_seconds: Option<f64>,
     pass_through_retry_delay: bool,
     max_client_retry_after_seconds: u32,
+    far_reset_no_retry: bool,
 ) -> Response {
     let mut body = serde_json::Map::new();
     body.insert("error".into(), Value::String(error.into()));
@@ -121,6 +123,13 @@ pub(super) fn proxy_failure_response(
         if let Ok(value) = HeaderValue::from_str(&delay.to_string()) {
             response.headers_mut().insert("retry-after", value);
         }
+    }
+    // 仅当本次请求的全部尝试均处于超长 429 冷却（>5 分钟）时，才提示 SDK 立即失败，
+    // 避免多入口 failover 中存在短冷却候选时被误杀。
+    if status == StatusCode::TOO_MANY_REQUESTS && far_reset_no_retry {
+        response
+            .headers_mut()
+            .insert("x-should-retry", HeaderValue::from_static("false"));
     }
     response
 }

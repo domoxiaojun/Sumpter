@@ -723,6 +723,356 @@ pub(crate) fn uses_max_completion_tokens(upstream_model: &str) -> bool {
     })
 }
 
+/// 从 Anthropic `thinking: {type: "enabled", budget_tokens: N}` 提取正向预算。
+pub fn anthropic_thinking_budget(request: &RoutingRequest) -> Option<i64> {
+    let thinking = request.raw.get("thinking")?.as_object()?;
+    if thinking.get("type").and_then(Value::as_str) != Some("enabled") {
+        return None;
+    }
+    thinking
+        .get("budget_tokens")
+        .and_then(Value::as_i64)
+        .filter(|&budget| budget > 0)
+}
+
+/// 将 Anthropic `thinking.budget_tokens` 映射为 OpenAI / Responses 兼容的 effort 档位。
+/// OpenAI 系列不接受 Anthropic 专有的 `"max"` 档位，上限收敛为 `High`。
+pub fn anthropic_thinking_budget_to_effort(request: &RoutingRequest) -> Option<ReasoningEffort> {
+    let budget = anthropic_thinking_budget(request)?;
+    Some(if budget <= 4096 {
+        ReasoningEffort::Low
+    } else if budget <= 12_000 {
+        ReasoningEffort::Medium
+    } else {
+        ReasoningEffort::High
+    })
+}
+
+fn internal_prompt_cache_key(request: &RoutingRequest) -> Option<&str> {
+    request
+        .raw
+        .get("_sumpter_prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn thinking_block_start_event(index: usize) -> SseEvent {
+    SseEvent {
+        event: "content_block_start".into(),
+        data: json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        }),
+    }
+}
+
+fn thinking_delta_event(text: &str, index: usize) -> SseEvent {
+    SseEvent {
+        event: "content_block_delta".into(),
+        data: json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "thinking_delta", "thinking": text},
+        }),
+    }
+}
+
+/// 仅校验明显截断或损坏的 base64 图片（PNG/JPEG/GIF/WebP 魔数与结束标记），
+/// 不做全像素解码；JPEG 容忍 `FF D9` 后的尾随元数据。
+pub fn is_truncated_base64_image(media_type: &str, data: &str) -> bool {
+    let Some(bytes) = decode_base64_ignore_ws(data) else {
+        return true;
+    };
+    if bytes.len() < 12 {
+        return true;
+    }
+    let mime = media_type.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => {
+            !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.windows(4).any(|w| w == b"IEND")
+        }
+        "image/jpeg" | "image/jpg" => {
+            !bytes.starts_with(&[0xFF, 0xD8]) || !bytes.windows(2).any(|w| w == [0xFF, 0xD9])
+        }
+        "image/gif" => {
+            !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+                || !bytes.contains(&0x3B)
+        }
+        "image/webp" => {
+            if !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+                return true;
+            }
+            let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            bytes.len() < riff_len.saturating_add(8)
+        }
+        _ => false,
+    }
+}
+
+fn decode_base64_ignore_ws(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut saw_pad = false;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// 跨协议出站前的历史消息修复：
+/// 1. 仅对历史轮次（非最后一条消息）中的损坏 base64 图片替换为占位文本，避免永久 400 死循环；
+/// 2. 修复中断/切换导致的未答复 `tool_use`（补合成 `is_error: true` 的 `tool_result`）
+///    以及无对应调用的孤儿 `tool_result`（降级为非空文本块）；跳过服务端工具（`server_tool_use` 等）。
+fn orphan_tool_result_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn sanitize_historical_tool_result_images(block: &Value) -> Value {
+    let Some(obj) = block.as_object() else {
+        return block.clone();
+    };
+    let Some(Value::Array(items)) = obj.get("content") else {
+        return block.clone();
+    };
+    let mut changed = false;
+    let next_items: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            if let Some(item_obj) = item.as_object()
+                && item_obj.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(src) = item_obj.get("source").and_then(Value::as_object)
+                && src.get("type").and_then(Value::as_str) == Some("base64")
+                && let (Some(mime), Some(data)) = (
+                    src.get("media_type").and_then(Value::as_str),
+                    src.get("data").and_then(Value::as_str),
+                )
+                && is_truncated_base64_image(mime, data)
+            {
+                changed = true;
+                json!({
+                    "type": "text",
+                    "text": "[Image omitted: incomplete or corrupted data]"
+                })
+            } else {
+                item.clone()
+            }
+        })
+        .collect();
+    if !changed {
+        return block.clone();
+    }
+    let mut next_obj = obj.clone();
+    next_obj.insert("content".into(), Value::Array(next_items));
+    Value::Object(next_obj)
+}
+
+pub(crate) fn repair_bridged_messages(messages: &[RoutingMessage]) -> Vec<RoutingMessage> {
+    let total = messages.len();
+    let mut repaired: Vec<RoutingMessage> = Vec::with_capacity(total);
+    let mut pending_tool_ids: Vec<String> = Vec::new();
+
+    for (msg_idx, message) in messages.iter().enumerate() {
+        let is_historical = msg_idx + 1 < total;
+        let role = message.role.as_str();
+
+        // 若上一轮 assistant 留有未答复的 tool_use，且当前消息不是 user（无法承载 tool_result），
+        // 先补一条合成 user tool_result 轮次。
+        if !pending_tool_ids.is_empty() && role != "user" {
+            let synthetic: Vec<Value> = pending_tool_ids
+                .drain(..)
+                .map(|id| {
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": "[Tool execution was interrupted before a result was returned.]",
+                        "is_error": true,
+                    })
+                })
+                .collect();
+            repaired.push(RoutingMessage {
+                role: "user".into(),
+                content: Value::Array(synthetic),
+            });
+        }
+
+        let content = match &message.content {
+            Value::Array(blocks) => {
+                let mut next_blocks: Vec<Value> = Vec::with_capacity(blocks.len());
+                if role == "assistant" {
+                    for block in blocks {
+                        if let Some(obj) = block.as_object() {
+                            if obj.get("type").and_then(Value::as_str) == Some("tool_use")
+                                && let Some(id) = obj
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                && !pending_tool_ids.iter().any(|existing| existing == id)
+                            {
+                                pending_tool_ids.push(id.to_string());
+                            }
+                            if is_historical
+                                && obj.get("type").and_then(Value::as_str) == Some("image")
+                                && let Some(src) = obj.get("source").and_then(Value::as_object)
+                                && src.get("type").and_then(Value::as_str) == Some("base64")
+                                && let (Some(mime), Some(data)) = (
+                                    src.get("media_type").and_then(Value::as_str),
+                                    src.get("data").and_then(Value::as_str),
+                                )
+                                && is_truncated_base64_image(mime, data)
+                            {
+                                next_blocks.push(json!({
+                                    "type": "text",
+                                    "text": "[Image omitted: incomplete or corrupted data]"
+                                }));
+                                continue;
+                            }
+                        }
+                        next_blocks.push(block.clone());
+                    }
+                } else if role == "user" {
+                    let mut answered_here: Vec<String> = Vec::new();
+                    for block in blocks {
+                        if let Some(obj) = block.as_object() {
+                            if obj.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                let id = obj
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if let Some(pos) =
+                                    pending_tool_ids.iter().position(|pending| pending == id)
+                                {
+                                    let matched = pending_tool_ids.remove(pos);
+                                    answered_here.push(matched);
+                                    next_blocks.push(if is_historical {
+                                        sanitize_historical_tool_result_images(block)
+                                    } else {
+                                        block.clone()
+                                    });
+                                } else {
+                                    // 孤儿 tool_result：降级为普通文本块，不让上游因未知 tool_call_id 报 400。
+                                    let text = orphan_tool_result_text(obj.get("content"));
+                                    let display = if text.is_empty() {
+                                        format!("[Orphan tool result for {id}]")
+                                    } else {
+                                        text
+                                    };
+                                    next_blocks.push(json!({"type": "text", "text": display}));
+                                }
+                                continue;
+                            }
+                            if is_historical
+                                && obj.get("type").and_then(Value::as_str) == Some("image")
+                                && let Some(src) = obj.get("source").and_then(Value::as_object)
+                                && src.get("type").and_then(Value::as_str) == Some("base64")
+                                && let (Some(mime), Some(data)) = (
+                                    src.get("media_type").and_then(Value::as_str),
+                                    src.get("data").and_then(Value::as_str),
+                                )
+                                && is_truncated_base64_image(mime, data)
+                            {
+                                next_blocks.push(json!({
+                                    "type": "text",
+                                    "text": "[Image omitted: incomplete or corrupted data]"
+                                }));
+                                continue;
+                            }
+                        }
+                        next_blocks.push(block.clone());
+                    }
+                    // 若本条 user 消息未覆盖上一轮全部 pending tool_use，在开头补齐缺失的 tool_result。
+                    if !pending_tool_ids.is_empty() {
+                        let mut synthetic: Vec<Value> = pending_tool_ids
+                            .drain(..)
+                            .map(|id| {
+                                json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": id,
+                                    "content": "[Tool execution was interrupted before a result was returned.]",
+                                    "is_error": true,
+                                })
+                            })
+                            .collect();
+                        synthetic.append(&mut next_blocks);
+                        next_blocks = synthetic;
+                    }
+                    let _ = answered_here;
+                } else {
+                    next_blocks.extend(blocks.iter().cloned());
+                }
+                Value::Array(next_blocks)
+            }
+            other => {
+                // 纯字符串 user 消息紧跟未答复 tool_use：转为块数组，先补 tool_result 再附原文。
+                if role == "user" && !pending_tool_ids.is_empty() {
+                    let mut blocks: Vec<Value> = pending_tool_ids
+                        .drain(..)
+                        .map(|id| {
+                            json!({
+                                "type": "tool_result",
+                                "tool_use_id": id,
+                                "content": "[Tool execution was interrupted before a result was returned.]",
+                                "is_error": true,
+                            })
+                        })
+                        .collect();
+                    if let Some(text) = other.as_str()
+                        && !text.is_empty()
+                    {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    Value::Array(blocks)
+                } else {
+                    other.clone()
+                }
+            }
+        };
+
+        repaired.push(RoutingMessage {
+            role: message.role.clone(),
+            content,
+        });
+    }
+
+    repaired
+}
+
 pub fn make_openai_chat_body(
     request: &RoutingRequest,
     upstream_model: &str,
@@ -734,7 +1084,8 @@ pub fn make_openai_chat_body(
     if !system.is_empty() {
         messages.push(json!({"role": "system", "content": system}));
     }
-    for message in &request.messages {
+    let repaired = repair_bridged_messages(&request.messages);
+    for message in &repaired {
         // Compatibility clients may put instructions inside messages. Keep
         // their role and position instead of dropping or promoting them.
         if matches!(
@@ -779,9 +1130,13 @@ pub fn make_openai_chat_body(
     }
     let effort = reasoning_effort
         .or_else(|| model_name::reasoning_effort(&request.model))
-        .or_else(|| output_config_effort(request));
+        .or_else(|| output_config_effort(request))
+        .or_else(|| anthropic_thinking_budget_to_effort(request));
     if let Some(effort) = effort {
         body.insert("reasoning_effort".into(), json!(effort.as_str()));
+    }
+    if let Some(cache_key) = internal_prompt_cache_key(request) {
+        body.insert("prompt_cache_key".into(), json!(cache_key));
     }
     if let Some(mut format) = openai_output_format(request) {
         format
@@ -822,7 +1177,8 @@ pub fn make_responses_body(
     websearch: bool,
 ) -> Value {
     let mut input: Vec<Value> = Vec::new();
-    for message in &request.messages {
+    let repaired = repair_bridged_messages(&request.messages);
+    for message in &repaired {
         if !matches!(
             message.role.as_str(),
             "user" | "assistant" | "system" | "developer"
@@ -850,7 +1206,8 @@ pub fn make_responses_body(
     }
     let effort = reasoning_effort
         .or_else(|| model_name::reasoning_effort(&request.model))
-        .or_else(|| output_config_effort(request));
+        .or_else(|| output_config_effort(request))
+        .or_else(|| anthropic_thinking_budget_to_effort(request));
     let mut reasoning = Map::new();
     if let Some(effort) = effort {
         reasoning.insert("effort".into(), json!(effort.as_str()));
@@ -860,6 +1217,9 @@ pub fn make_responses_body(
     }
     if !reasoning.is_empty() {
         body.insert("reasoning".into(), Value::Object(reasoning));
+    }
+    if let Some(cache_key) = internal_prompt_cache_key(request) {
+        body.insert("prompt_cache_key".into(), json!(cache_key));
     }
     let mut text = Map::new();
     if let Some(format) = openai_output_format(request) {
@@ -1512,6 +1872,8 @@ pub struct OpenAiStreamBridge {
     json_emitted: bool,
     model: String,
     text: String,
+    thinking: String,
+    thinking_block_index: Option<usize>,
     input_tokens: i64,
     cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
@@ -1561,6 +1923,8 @@ impl OpenAiStreamBridge {
                 upstream_model
             },
             text: String::new(),
+            thinking: String::new(),
+            thinking_block_index: None,
             input_tokens: 0,
             cache_read_input_tokens: None,
             output_tokens: 0,
@@ -1569,8 +1933,8 @@ impl OpenAiStreamBridge {
             websearch,
             citations: Vec::new(),
             tool_calls: Vec::new(),
-            next_block_index: 1,
-            text_block_closed: false,
+            next_block_index: 0,
+            text_block_closed: true,
             text_block_index: 0,
             streamed_len: 0,
         }
@@ -1629,6 +1993,9 @@ impl OpenAiStreamBridge {
     /// 在后 —— 与流式下的块顺序一致。
     fn non_stream_content(&self) -> Value {
         let mut content: Vec<Value> = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(json!({"type": "thinking", "thinking": self.thinking, "signature": ""}));
+        }
         if !self.text.is_empty() {
             content.push(json!({"type": "text", "text": self.text}));
         }
@@ -1749,6 +2116,7 @@ impl OpenAiStreamBridge {
         if !self.stream {
             return;
         }
+        self.close_thinking_block(events);
         self.close_text_block(events);
         events.push(SseEvent {
             event: "content_block_start".into(),
@@ -1786,7 +2154,30 @@ impl OpenAiStreamBridge {
     ///
     /// 直接丢弃工具之后的文字会让流式客户端看不到它们 —— 而这类交错在带旁白
     /// 的并行工具调用里很常见。
+    fn open_thinking_block(&mut self, events: &mut Vec<SseEvent>) -> usize {
+        if let Some(index) = self.thinking_block_index {
+            return index;
+        }
+        self.close_text_block(events);
+        let index = self.next_block_index;
+        self.next_block_index += 1;
+        self.thinking_block_index = Some(index);
+        events.push(thinking_block_start_event(index));
+        index
+    }
+
+    fn close_thinking_block(&mut self, events: &mut Vec<SseEvent>) {
+        let Some(index) = self.thinking_block_index else {
+            return;
+        };
+        self.thinking_block_index = None;
+        if self.stream {
+            events.push(content_block_stop_event(index));
+        }
+    }
+
     fn open_text_block(&mut self, events: &mut Vec<SseEvent>) -> usize {
+        self.close_thinking_block(events);
         if !self.text_block_closed {
             return self.text_block_index;
         }
@@ -1885,7 +2276,7 @@ impl OpenAiStreamBridge {
         }
         let mut events = Vec::new();
         if !self.started {
-            events.extend(start_events(&self.message_id, &self.model));
+            events.push(message_start_event(&self.message_id, &self.model));
             self.started = true;
         }
         if self.websearch && !self.citations.is_empty() {
@@ -1899,10 +2290,14 @@ impl OpenAiStreamBridge {
             }
             self.text.push_str(&lines);
         }
-        // 先关文本块再关工具块,最后才补发尾巴 —— 顺序反了会开出与工具块交错的块。
+        // 先关思考块和文本块再关工具块,最后才补发尾巴 —— 顺序反了会开出与工具块交错的块。
+        self.close_thinking_block(&mut events);
         self.close_text_block(&mut events);
         self.close_tool_blocks(&mut events);
         self.flush_unstreamed_text(&mut events);
+        if self.next_block_index == 0 {
+            self.open_text_block(&mut events);
+        }
         self.close_text_block(&mut events);
         events.extend(message_stop_events_with_cache(
             self.stop_reason,
@@ -1950,7 +2345,7 @@ impl OpenAiStreamBridge {
             if let Some(model) = chunk.get("model").and_then(Value::as_str) {
                 self.model = model.to_string();
             }
-            events.extend(start_events(&self.message_id, &self.model));
+            events.push(message_start_event(&self.message_id, &self.model));
             self.started = true;
         }
         let choice = chunk
@@ -1959,6 +2354,26 @@ impl OpenAiStreamBridge {
             .and_then(|c| c.first());
         if self.websearch {
             self.collect_citations(choice);
+        }
+        if let Some(reasoning) = choice
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| {
+                d.get("reasoning_content")
+                    .or_else(|| d.get("reasoning"))
+                    .or_else(|| d.get("thinking"))
+            })
+            .and_then(Value::as_str)
+            && !reasoning.is_empty()
+        {
+            self.thinking.push_str(reasoning);
+            if self
+                .tool_calls
+                .iter()
+                .all(|call| call.block_index.is_none())
+            {
+                let index = self.open_thinking_block(&mut events);
+                events.push(thinking_delta_event(reasoning, index));
+            }
         }
         if let Some(text) = choice
             .and_then(|c| c.get("delta"))
@@ -2190,6 +2605,8 @@ pub struct ResponsesStreamBridge {
     json_emitted: bool,
     model: String,
     text: String,
+    thinking: String,
+    thinking_block_index: Option<usize>,
     input_tokens: i64,
     cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
@@ -2227,6 +2644,8 @@ impl ResponsesStreamBridge {
                 upstream_model
             },
             text: String::new(),
+            thinking: String::new(),
+            thinking_block_index: None,
             input_tokens: 0,
             cache_read_input_tokens: None,
             output_tokens: 0,
@@ -2301,7 +2720,30 @@ impl ResponsesStreamBridge {
         }
     }
 
+    fn open_thinking_block(&mut self, events: &mut Vec<SseEvent>) -> usize {
+        if let Some(index) = self.thinking_block_index {
+            return index;
+        }
+        self.close_text_block(events);
+        let index = self.next_block_index;
+        self.next_block_index += 1;
+        self.thinking_block_index = Some(index);
+        events.push(thinking_block_start_event(index));
+        index
+    }
+
+    fn close_thinking_block(&mut self, events: &mut Vec<SseEvent>) {
+        let Some(index) = self.thinking_block_index else {
+            return;
+        };
+        self.thinking_block_index = None;
+        if self.stream {
+            events.push(content_block_stop_event(index));
+        }
+    }
+
     fn open_text_block(&mut self, events: &mut Vec<SseEvent>) -> usize {
+        self.close_thinking_block(events);
         if let Some(index) = self.text_block_index {
             return index;
         }
@@ -2431,6 +2873,7 @@ impl ResponsesStreamBridge {
         if finalized {
             crate::bridge_tools::parse_arguments(arguments)?;
         }
+        self.close_thinking_block(events);
         self.close_text_block(events);
         let index = self.next_block_index;
         self.next_block_index += 1;
@@ -2595,6 +3038,9 @@ impl ResponsesStreamBridge {
     /// 非流式 content 数组:文本块(若有)在前,工具块按发出顺序在后。
     fn non_stream_content(&self) -> Value {
         let mut content: Vec<Value> = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(json!({"type": "thinking", "thinking": self.thinking, "signature": ""}));
+        }
         if !self.text.is_empty() {
             content.push(json!({"type": "text", "text": self.text}));
         }
@@ -2616,6 +3062,7 @@ impl ResponsesStreamBridge {
         if self.text_block_index.is_some() {
             return;
         }
+        self.close_thinking_block(events);
         let id = item
             .get("id")
             .and_then(Value::as_str)
@@ -2690,10 +3137,6 @@ impl ResponsesStreamBridge {
                     self.model = model.to_string();
                 }
                 self.ensure_message_started(&mut events);
-                if !self.websearch {
-                    // 非搜索模式维持老行为面:message_start 后立即开文本块(index 0)。
-                    self.open_text_block(&mut events);
-                }
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let item = object.get("item").cloned().unwrap_or(Value::Null);
@@ -2903,14 +3346,14 @@ impl ResponsesStreamBridge {
                     "end_turn"
                 };
                 self.ensure_message_started(&mut events);
-                // 有工具块时不强开一个空文本块;一个块都没有时才补(客户端总要收到
-                // 至少一个 content_block)。
-                if self.tool_calls.is_empty() || self.text_block_index.is_some() {
+                // 一个块都没有时才补一个空文本块(客户端总要收到至少一个 content_block)。
+                if self.next_block_index == 0 {
                     self.open_text_block(&mut events);
                 }
                 if !self.finished {
-                    // 先关文本块再关工具块,最后才补发尾巴 —— 顺序反了会开出与
+                    // 先关思考块和文本块再关工具块,最后才补发尾巴 —— 顺序反了会开出与
                     // 工具块交错的块。
+                    self.close_thinking_block(&mut events);
                     self.close_text_block(&mut events);
                     self.close_tool_blocks(&mut events);
                     self.flush_unstreamed_text(&mut events);
@@ -2923,6 +3366,22 @@ impl ResponsesStreamBridge {
                     ));
                     self.finished = true;
                     self.terminal = BridgeTerminal::Completed;
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(delta) = object.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.ensure_message_started(&mut events);
+                    self.thinking.push_str(delta);
+                    if self
+                        .tool_calls
+                        .iter()
+                        .all(|call| call.block_index.is_none())
+                    {
+                        let index = self.open_thinking_block(&mut events);
+                        events.push(thinking_delta_event(delta, index));
+                    }
                 }
             }
             "response.failed" | "error" => {
@@ -3755,7 +4214,8 @@ mod tests {
 
         chunk(r#"{"type":"response.created","response":{"model":"codex-9"}}"#);
         let text = chunk(r#"{"type":"response.output_text.delta","delta":"先读"}"#);
-        assert_eq!(text[0].1["delta"]["text"], "先读");
+        assert_eq!(text[0].0, "content_block_start");
+        assert_eq!(text[1].1["delta"]["text"], "先读");
         let added = chunk(
             r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_x","name":"Read","arguments":"{}"}}"#,
         );
@@ -3795,9 +4255,10 @@ mod tests {
 
         let created = chunk(r#"{"type":"response.created","response":{"model":"codex-9"}}"#);
         assert_eq!(created[0].0, "message_start");
-        assert_eq!(created[1].0, "content_block_start"); // 文本块 index 0
+        assert_eq!(created.len(), 1);
         let text = chunk(r#"{"type":"response.output_text.delta","delta":"先读"}"#);
-        assert_eq!(text[0].1["delta"]["text"], "先读");
+        assert_eq!(text[0].0, "content_block_start"); // 文本块 index 0（懒开，不抢占 thinking 槽位）
+        assert_eq!(text[1].1["delta"]["text"], "先读");
 
         // function_call 项:先关文本块,再开 tool_use 块,块 id 用 call_id。
         let added = chunk(

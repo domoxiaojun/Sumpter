@@ -1020,11 +1020,31 @@ impl Engine {
             builder = builder
                 .status(StatusCode::OK)
                 .header("content-type", "application/json");
+            for (name, value) in &response.headers {
+                if crate::http_headers::is_bridged_passthrough_response_header(name)
+                    && let (Ok(n), Ok(v)) = (
+                        HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(value),
+                    )
+                {
+                    builder = builder.header(n, v);
+                }
+            }
         } else if bridging || client_streaming {
             builder = builder
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream; charset=utf-8")
                 .header("cache-control", "no-cache");
+            for (name, value) in &response.headers {
+                if crate::http_headers::is_bridged_passthrough_response_header(name)
+                    && let (Ok(n), Ok(v)) = (
+                        HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(value),
+                    )
+                {
+                    builder = builder.header(n, v);
+                }
+            }
         } else {
             builder =
                 builder.status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK));
@@ -1032,6 +1052,7 @@ impl Engine {
             for (name, value) in &response.headers {
                 if connection_fields.contains(&name.to_ascii_lowercase())
                     || is_hop_by_hop(name)
+                    || crate::http_headers::is_forbidden_response_header(name)
                     || name.eq_ignore_ascii_case("content-length")
                     || name.eq_ignore_ascii_case("x-sumpter-request-id")
                     || name.eq_ignore_ascii_case("retry-after")

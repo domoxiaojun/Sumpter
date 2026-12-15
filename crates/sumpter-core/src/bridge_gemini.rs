@@ -18,6 +18,8 @@
 mod interactions;
 pub use interactions::{interaction_to_anthropic, make_interaction};
 
+use std::collections::{HashMap, VecDeque};
+
 use serde_json::{Map, Value, json};
 
 use crate::bridge::{
@@ -61,7 +63,12 @@ fn bare_model(model: &str) -> &str {
 ///
 /// `thought` 为 true 的 part 是模型的思考摘要,没有可回放给 Anthropic 的签名格式,
 /// 转换时跳过(与 bridge.rs 对历史 thinking 块的处理一致:不回放,但不是拒绝面)。
-fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, TranslationError> {
+fn parts_to_blocks(
+    parts: &[Value],
+    path: &str,
+    pending_calls: &mut HashMap<String, VecDeque<String>>,
+    call_seq: &mut usize,
+) -> Result<Vec<Value>, TranslationError> {
     let mut blocks = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let part_path = format!("{path}[{index}]");
@@ -84,6 +91,14 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
                 .ok_or_else(|| {
                     TranslationError::InvalidInput(format!("{part_path}.mimeType is required"))
                 })?;
+            if !matches!(
+                mime.trim().to_ascii_lowercase().as_str(),
+                "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+            ) {
+                return Err(TranslationError::UnsupportedContentBlock(format!(
+                    "inlineData:{mime}"
+                )));
+            }
             let data = inline.get("data").and_then(Value::as_str).ok_or_else(|| {
                 TranslationError::InvalidInput(format!("{part_path}.data is required"))
             })?;
@@ -103,7 +118,15 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("{name}_{index}"));
+                .unwrap_or_else(|| {
+                    let seq = *call_seq;
+                    *call_seq += 1;
+                    format!("{name}_{seq}")
+                });
+            pending_calls
+                .entry(name.to_string())
+                .or_default()
+                .push_back(id.clone());
             blocks.push(json!({
                 "type": "tool_use",
                 "id": id,
@@ -139,14 +162,27 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
                     serde_json::to_string(&other).unwrap_or_else(|_| other.to_string()),
                 ),
             };
+            let explicit_id = response
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let tool_use_id = if let Some(id) = explicit_id {
+                if let Some(queue) = pending_calls.get_mut(name)
+                    && let Some(pos) = queue.iter().position(|queued| queued == &id)
+                {
+                    queue.remove(pos);
+                }
+                id
+            } else if let Some(id) = pending_calls.get_mut(name).and_then(|q| q.pop_front()) {
+                id
+            } else {
+                name.to_string()
+            };
             blocks.push(json!({
                 "type": "tool_result",
-                "tool_use_id": response
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or(name),
+                "tool_use_id": tool_use_id,
                 "content": content,
             }));
             continue;
@@ -172,11 +208,76 @@ fn parts_to_blocks(parts: &[Value], path: &str) -> Result<Vec<Value>, Translatio
 /// `model` 由路径给出;`systemInstruction` → system;`contents` → messages
 /// (assistant→`model` 换算成 Anthropic 的 `assistant`);functionDeclarations →
 /// tools;generationConfig → max_tokens / temperature / top_p / stop_sequences。
+/// 归一化 Gemini proto `snake_case` 字段别名到标准 REST `camelCase`，
+/// 同时保留调用方自有对象（`args` / `response` / `parameters*` / `response*Schema`）原样不动。
+fn normalize_gemini_keys(value: &Value) -> Value {
+    fn map_key(key: &str) -> &str {
+        match key {
+            "system_instruction" => "systemInstruction",
+            "generation_config" => "generationConfig",
+            "inline_data" => "inlineData",
+            "mime_type" => "mimeType",
+            "function_call" => "functionCall",
+            "function_response" => "functionResponse",
+            "file_data" => "fileData",
+            "function_declarations" => "functionDeclarations",
+            "parameters_json_schema" => "parametersJsonSchema",
+            "max_output_tokens" => "maxOutputTokens",
+            "top_p" => "topP",
+            "top_k" => "topK",
+            "stop_sequences" => "stopSequences",
+            "response_mime_type" => "responseMimeType",
+            "response_json_schema" => "responseJsonSchema",
+            "response_schema" => "responseSchema",
+            "thinking_config" => "thinkingConfig",
+            "tool_config" => "toolConfig",
+            "safety_settings" => "safetySettings",
+            "cached_content" => "cachedContent",
+            "thought_signature" => "thoughtSignature",
+            other => other,
+        }
+    }
+    fn is_opaque_map_key(key: &str) -> bool {
+        matches!(
+            key,
+            "args"
+                | "response"
+                | "parameters"
+                | "parametersJsonSchema"
+                | "responseSchema"
+                | "responseJsonSchema"
+        )
+    }
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let mapped = map_key(k);
+                let next_val = if is_opaque_map_key(mapped) {
+                    v.clone()
+                } else {
+                    normalize_gemini_keys(v)
+                };
+                // 若同时出现 camelCase 与 snake_case，以显式 camelCase 优先。
+                if !out.contains_key(mapped) || mapped == k {
+                    out.insert(mapped.to_string(), next_val);
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(normalize_gemini_keys).collect()),
+        other => other.clone(),
+    }
+}
+
 pub fn gemini_to_anthropic(body: &Value, model: &str) -> Result<Value, TranslationError> {
-    let object = body
+    let normalized = normalize_gemini_keys(body);
+    let object = normalized
         .as_object()
         .ok_or_else(|| TranslationError::InvalidInput("body is not an object".into()))?;
     let mut messages: Vec<Value> = Vec::new();
+    let mut pending_calls: HashMap<String, VecDeque<String>> = HashMap::new();
+    let mut call_seq: usize = 0;
     let contents = object
         .get("contents")
         .and_then(Value::as_array)
@@ -196,11 +297,23 @@ pub fn gemini_to_anthropic(body: &Value, model: &str) -> Result<Value, Translati
             .ok_or_else(|| {
                 TranslationError::InvalidInput(format!("contents[{index}].parts is required"))
             })?;
-        let blocks = parts_to_blocks(parts, &format!("contents[{index}].parts"))?;
+        let blocks = parts_to_blocks(
+            parts,
+            &format!("contents[{index}].parts"),
+            &mut pending_calls,
+            &mut call_seq,
+        )?;
         if blocks.is_empty() {
             continue;
         }
-        messages.push(json!({"role": role, "content": blocks}));
+        if let Some(last) = messages.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some(role)
+            && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+        {
+            arr.extend(blocks);
+        } else {
+            messages.push(json!({"role": role, "content": blocks}));
+        }
     }
     if messages.is_empty() {
         return Err(TranslationError::InvalidInput(
@@ -376,8 +489,9 @@ fn normalize_object_schema(schema: &Value) -> Value {
 /// Gemini 会话请求 → Anthropic 的可转换能力检查。与 [`gemini_to_anthropic`] 共用
 /// 同一份映射,所以「检查放行、转换丢字段」不会发生。
 pub fn check_gemini_to_anthropic(body: &Value, model: &str) -> Result<(), TranslationError> {
-    gemini_to_anthropic(body, model).map(|_| ())?;
-    let object = body.as_object().expect("validated as object");
+    let normalized = normalize_gemini_keys(body);
+    gemini_to_anthropic(&normalized, model).map(|_| ())?;
+    let object = normalized.as_object().expect("validated as object");
     // 生成配置里没有等价位置的键(安全设置、缓存、思考预算以外的采样项)显式拒绝,
     // 不静默丢弃 —— 安全过滤被悄悄取消是最不该发生的一类静默降级。
     if let Some(config) = object.get("generationConfig").and_then(Value::as_object) {
@@ -491,13 +605,14 @@ pub fn try_make_gemini_body_with_history(
         request,
         crate::config::ProviderProtocol::Gemini,
     )?;
+    let repaired_messages = crate::bridge::repair_bridged_messages(&request.messages);
     // 从最新一轮带工具调用的 assistant 消息开始往回配对每轮对应的真实 Gemini replay，
     // 确保多轮/并行工具调用都能拿到准确且未过期的签名，同时兼容单条 replay 只回放最后一轮的语义。
-    let mut matched_replays: Vec<Option<&GeminiReplay>> = vec![None; request.messages.len()];
+    let mut matched_replays: Vec<Option<&GeminiReplay>> = vec![None; repaired_messages.len()];
     if !history.is_empty() {
         let mut history_end = history.len();
-        for msg_idx in (0..request.messages.len()).rev() {
-            let message = &request.messages[msg_idx];
+        for msg_idx in (0..repaired_messages.len()).rev() {
+            let message = &repaired_messages[msg_idx];
             if message.role == "assistant"
                 && has_tool_use(&message.content)
                 && let Some(pos) = history[..history_end]
@@ -521,7 +636,7 @@ pub fn try_make_gemini_body_with_history(
         instructions.push(system_text(system)?);
     }
     let mut tool_names: ToolNames = ToolNames::new();
-    for (index, message) in request.messages.iter().enumerate() {
+    for (index, message) in repaired_messages.iter().enumerate() {
         let path = format!("messages[{index}].content");
         if matches!(message.role.as_str(), "system" | "developer") {
             crate::bridge::validate_text_content(Some(&message.content), &path, &["text"], true)?;
@@ -622,6 +737,11 @@ pub fn try_make_gemini_body_with_history(
         config.insert(
             "thinkingConfig".into(),
             json!({"thinkingBudget": thinking_budget(effort)?, "includeThoughts": true}),
+        );
+    } else if let Some(budget) = crate::bridge::anthropic_thinking_budget(request) {
+        config.insert(
+            "thinkingConfig".into(),
+            json!({"thinkingBudget": budget.clamp(128, 32_768), "includeThoughts": true}),
         );
     }
     if !config.is_empty() {

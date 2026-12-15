@@ -10,7 +10,7 @@
 
 `auto` 入口按映射后的上游模型名最后一段识别 `gemini` 和 `gemini-*`，不区分大小写，保留供应商前缀。存在可用的 Gemini 协议候选时，同一 Gemini 模型不会因为入站是 Chat、Responses 或 Messages 就优先走同名兼容接口。显式分流协议和仅提供固定协议的入口仍按配置处理。资源请求不按名称推断协议。
 
-Gemini 默认出站 UA 使用 Antigravity CLI 1.5.29 在 Gemini API Key 模式下发送的 `google-genai-sdk/1.82.0` 完整标识，覆盖入站 UA；模型目录探测使用同一默认值。需要指定其他身份时设置 `userAgent.gemini.mode` 为 `override` 并填写 `value`。
+Gemini 默认透传入站 `User-Agent`；客户端未提供 UA（或模型目录探测）时，回落使用 `google-genai-sdk/1.82.0` 默认标识。需要强制伪装为指定身份时设置 `userAgent.gemini.mode` 为 `override` 并填写 `value`。
 
 ## Interactions 优先策略
 

@@ -159,3 +159,38 @@ fn realtime_websocket_url_preserves_base_path_without_duplicate_v1() {
         Some("wss://ccc.domob.org/v1/realtime?model=gpt-live-1-codex".into())
     );
 }
+
+#[test]
+fn websocket_subprotocol_strips_insecure_api_key_and_hop_by_hop_headers() {
+    let forwarded = websocket_upstream_headers(&[
+        (
+            "sec-websocket-protocol".into(),
+            "realtime, openai-insecure-api-key.sumpter-local-token, openai-beta.realtime-v1".into(),
+        ),
+        ("connection".into(), "Upgrade, X-Custom-Hop".into()),
+        ("x-custom-hop".into(), "drop-me".into()),
+        ("accept-encoding".into(), "gzip".into()),
+        ("x-forwarded-for".into(), "10.0.0.1".into()),
+        ("origin".into(), "https://browser.invalid".into()),
+    ]);
+    assert_eq!(
+        forwarded
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-protocol"))
+            .map(|(_, v)| v.as_str()),
+        Some("realtime, openai-beta.realtime-v1")
+    );
+    for forbidden in [
+        "x-custom-hop",
+        "accept-encoding",
+        "x-forwarded-for",
+        "origin",
+    ] {
+        assert!(
+            !forwarded
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(forbidden)),
+            "WS header {forbidden} should be stripped"
+        );
+    }
+}

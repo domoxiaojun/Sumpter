@@ -66,11 +66,81 @@ pub fn is_hop_by_hop(name: &str) -> bool {
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
+            | "proxy-connection"
             | "te"
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+/// 代理链路拓扑、CDN/隧道身份与浏览器隐私头，不应透传给上游供应商。
+pub fn is_proxy_or_browser_privacy_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x-forwarded-")
+        || lower.starts_with("cf-")
+        || lower.starts_with("tailscale-")
+        || lower.starts_with("sec-fetch-")
+        || lower.starts_with("sec-ch-")
+        || matches!(
+            lower.as_str(),
+            "x-real-ip"
+                | "true-client-ip"
+                | "x-client-ip"
+                | "x-original-forwarded-for"
+                | "forwarded"
+                | "via"
+                | "origin"
+                | "referer"
+                | "expect"
+        )
+}
+
+/// 上游响应中的会话/安全策略头，防止同主机跨端口污染本地 Admin UI。
+pub fn is_forbidden_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "set-cookie"
+            | "set-cookie2"
+            | "alt-svc"
+            | "strict-transport-security"
+            | "clear-site-data"
+            | "proxy-connection"
+    )
+}
+
+/// 跨协议桥接成功响应中允许按白名单透传的上游排障追踪头。
+pub fn is_bridged_passthrough_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "request-id" | "x-request-id" | "x-oneapi-request-id"
+    )
+}
+
+/// 判断入站头是否属于与目标协议无关的异构协议专属头（跨协议桥接时隔离）。
+pub fn is_foreign_protocol_header(
+    name: &str,
+    target: sumpter_core::config::ProviderProtocol,
+    is_bridged: bool,
+) -> bool {
+    use sumpter_core::config::ProviderProtocol;
+    let lower = name.to_ascii_lowercase();
+    let is_anthropic_only =
+        lower.starts_with("anthropic-") || lower.starts_with("x-claude-code-") || lower == "x-app";
+    let is_openai_only = lower.starts_with("openai-")
+        || lower.starts_with("x-codex-")
+        || lower.starts_with("x-openai-")
+        || lower == "originator";
+    let is_gemini_only = lower.starts_with("x-goog-");
+    let is_bridged_client_noise =
+        is_bridged && (lower.starts_with("x-stainless-") || lower == "cookie");
+    match target {
+        ProviderProtocol::Anthropic => is_openai_only || is_gemini_only || is_bridged_client_noise,
+        ProviderProtocol::OpenAI | ProviderProtocol::OpenAIResponses => {
+            is_anthropic_only || is_gemini_only || is_bridged_client_noise
+        }
+        ProviderProtocol::Gemini => is_anthropic_only || is_openai_only || is_bridged_client_noise,
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +194,14 @@ mod tests {
             HashSet::from(["x-private".into(), "x-another".into(), "upgrade".into()])
         );
         assert!(is_hop_by_hop("Transfer-Encoding"));
+        assert!(is_hop_by_hop("Proxy-Connection"));
+        assert!(is_proxy_or_browser_privacy_header("X-Forwarded-For"));
+        assert!(is_proxy_or_browser_privacy_header("CF-Connecting-IP"));
+        assert!(is_proxy_or_browser_privacy_header("Origin"));
+        assert!(is_forbidden_response_header("Set-Cookie"));
+        assert!(is_forbidden_response_header("Strict-Transport-Security"));
+        assert!(is_bridged_passthrough_response_header("X-Request-Id"));
+        assert!(is_bridged_passthrough_response_header("request-id"));
+        assert!(!is_bridged_passthrough_response_header("Set-Cookie"));
     }
 }

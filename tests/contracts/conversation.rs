@@ -1215,12 +1215,7 @@ async fn auto_gemini_uses_interactions_and_agy_identity_for_each_client() {
             .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
             .map(|(_, v)| v.as_str())
             .collect();
-        assert_eq!(
-            ua,
-            [
-                "google-genai-sdk/1.82.0 gl-go/go1.28-20261207-RC00 cl/1038649476 +747bcf6f41 X:fieldtrack,boringcrypto,nogolistexportnewformat,noruntimecgopurego"
-            ]
-        );
+        assert_eq!(ua, ["codex_cli_rs/1"]);
     }
 }
 

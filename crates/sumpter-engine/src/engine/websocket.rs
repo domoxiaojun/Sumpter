@@ -583,24 +583,45 @@ pub fn websocket_prepare_error_response(error: &WebSocketPrepareError) -> Respon
 }
 
 fn websocket_http_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let connection_fields = crate::http_headers::connection_fields(headers);
     headers
         .iter()
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
-            !matches!(
-                lower.as_str(),
-                "connection"
-                    | "upgrade"
-                    | "host"
-                    | "content-length"
-                    | "sec-websocket-key"
-                    | "sec-websocket-version"
-                    | "sec-websocket-extensions"
-                    | "sec-websocket-protocol"
-            )
+            !connection_fields.contains(&lower)
+                && !crate::http_headers::is_hop_by_hop(&lower)
+                && !crate::http_headers::is_proxy_or_browser_privacy_header(&lower)
+                && !matches!(
+                    lower.as_str(),
+                    "host"
+                        | "content-length"
+                        | "accept-encoding"
+                        | "sec-websocket-key"
+                        | "sec-websocket-version"
+                        | "sec-websocket-extensions"
+                        | "sec-websocket-protocol"
+                )
         })
         .cloned()
         .collect()
+}
+
+/// 过滤 `Sec-WebSocket-Protocol` 中的浏览器内嵌凭据子协议（如 `openai-insecure-api-key.<token>`），
+/// 防止客户端发给 Sumpter 的本地令牌随子协议透传给上游（支持 RFC 6455 多行同名头）。
+fn sanitize_websocket_subprotocols(headers: &[(String, String)]) -> Option<String> {
+    let kept: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .filter(|token| {
+            !token.is_empty()
+                && !token
+                    .to_ascii_lowercase()
+                    .starts_with("openai-insecure-api-key.")
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(", "))
 }
 
 /// Headers copied to a native upstream WebSocket.  Downstream listener
@@ -614,8 +635,8 @@ pub(super) fn websocket_upstream_headers(headers: &[(String, String)]) -> Vec<(S
     // Subprotocol is part of the WebSocket handshake contract (Realtime
     // providers may use it for version negotiation), unlike the hop-by-hop
     // transport headers removed above.
-    if let Some(protocol) = header_value(headers, "sec-websocket-protocol") {
-        forwarded.push(("sec-websocket-protocol".into(), protocol.to_string()));
+    if let Some(protocol) = sanitize_websocket_subprotocols(headers) {
+        forwarded.push(("sec-websocket-protocol".into(), protocol));
     }
     forwarded
         .into_iter()
@@ -1486,7 +1507,13 @@ impl Engine {
                 ephemeral
                     .as_deref()
                     .map(|token| vec![("authorization", format!("Bearer {token}"))])
-                    .unwrap_or_else(|| request_build::provider_auth_headers(&api_key))
+                    .unwrap_or_else(|| {
+                        request_build::auth_headers_for_target(
+                            &api_key,
+                            endpoint.protocol,
+                            Some(request_build::PassthroughKind::Realtime),
+                        )
+                    })
             };
             for (name, value) in &custom_headers {
                 let key = name.trim();

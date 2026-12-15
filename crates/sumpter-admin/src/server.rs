@@ -156,22 +156,32 @@ pub fn select_websocket_protocol(
     upgrade: WebSocketUpgrade,
     headers: &[(String, String)],
 ) -> WebSocketUpgrade {
-    let protocols = headers
+    let all_protocols: Vec<String> = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
-        .map(|(_, value)| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
+    if all_protocols.is_empty() {
+        return upgrade;
+    }
+    // 优先选择非凭据类子协议，避免 101 响应头把浏览器传来的 openai-insecure-api-key.<token> 回显回去；
+    // 仅当客户端除凭据子协议外未提供任何其他子协议时才回退保留以兼容握手。
+    let safe_protocols: Vec<String> = all_protocols
+        .iter()
+        .filter(|token| {
+            !token
+                .to_ascii_lowercase()
+                .starts_with("openai-insecure-api-key.")
         })
-        .unwrap_or_default();
-    if protocols.is_empty() {
-        upgrade
+        .cloned()
+        .collect();
+    if safe_protocols.is_empty() {
+        upgrade.protocols(all_protocols)
     } else {
-        upgrade.protocols(protocols)
+        upgrade.protocols(safe_protocols)
     }
 }
 

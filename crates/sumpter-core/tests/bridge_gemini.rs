@@ -222,7 +222,7 @@ fn anthropic_request_maps_to_gemini_body() {
             {"role": "user", "content": [
                 {"type": "text", "text": "look"},
                 {"type": "image",
-                 "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                 "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}},
             ]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "a"}}
@@ -753,4 +753,139 @@ fn interaction_incomplete_or_truncated_is_not_success() {
             "{wire}"
         );
     }
+}
+
+#[test]
+fn gemini_idless_function_call_and_response_pair_fifo() {
+    let body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "check two cities"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"name": "weather", "args": {"city": "tokyo"}}},
+                    {"functionCall": {"name": "weather", "args": {"city": "osaka"}}}
+                ]
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "weather", "response": {"output": "sunny"}}},
+                    {"functionResponse": {"name": "weather", "response": {"output": "rainy"}}}
+                ]
+            }
+        ]
+    });
+    let converted = gemini_to_anthropic(&body, "gemini-2.5-pro").unwrap();
+    let assistant_blocks = converted["messages"][1]["content"].as_array().unwrap();
+    let user_blocks = converted["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks[0]["id"], user_blocks[0]["tool_use_id"]);
+    assert_eq!(assistant_blocks[1]["id"], user_blocks[1]["tool_use_id"]);
+    assert_ne!(assistant_blocks[0]["id"], assistant_blocks[1]["id"]);
+}
+
+#[test]
+fn gemini_inline_data_rejects_non_image_mime() {
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [{"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0x"}}]
+        }]
+    });
+    let err = gemini_to_anthropic(&body, "gemini-2.5-pro").unwrap_err();
+    assert!(err.to_string().contains("inlineData:application/pdf"));
+}
+
+#[test]
+fn gemini_to_anthropic_merges_consecutive_same_role_contents() {
+    let body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "first"}]},
+            {"role": "user", "parts": [{"text": "second"}]},
+            {"role": "model", "parts": [{"text": "reply"}]}
+        ]
+    });
+    let converted = gemini_to_anthropic(&body, "gemini-2.5-pro").unwrap();
+    let messages = converted["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn gemini_snake_case_keys_normalize_without_mutating_caller_args() {
+    let body = json!({
+        "system_instruction": {"parts": [{"text": "be brief"}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "hi"},
+                    {"inline_data": {"mime_type": "image/png", "data": "iVBORw0KGgo="}}
+                ]
+            },
+            {
+                "role": "model",
+                "parts": [{
+                    "function_call": {
+                        "name": "lookup",
+                        "args": {"mime_type": "keep_me", "inline_data": 1}
+                    }
+                }]
+            }
+        ],
+        "generation_config": {
+            "max_output_tokens": 512,
+            "top_p": 0.9,
+            "stop_sequences": ["END"]
+        }
+    });
+    check_gemini_to_anthropic(&body, "gemini-2.5-pro").unwrap();
+    let converted = gemini_to_anthropic(&body, "gemini-2.5-pro").unwrap();
+    assert_eq!(converted["system"], "be brief");
+    assert_eq!(converted["max_tokens"], 512);
+    assert_eq!(converted["top_p"], 0.9);
+    assert_eq!(converted["stop_sequences"], json!(["END"]));
+    assert_eq!(
+        converted["messages"][1]["content"][0]["input"],
+        json!({"mime_type": "keep_me", "inline_data": 1})
+    );
+}
+
+#[test]
+fn interaction_to_anthropic_skips_thought_accepts_summaries_and_defaults_max_tokens() {
+    let body = json!({
+        "model": "gemini-2.5-pro",
+        "store": false,
+        "input": [
+            {"type": "user_input", "content": [{"type": "text", "text": "hello"}]},
+            {"type": "thought", "summary": [{"type": "text", "text": "internal"}]},
+            {"type": "model_output", "content": [{"type": "text", "text": "world"}]}
+        ],
+        "generation_config": {
+            "thinking_level": "medium",
+            "thinking_summaries": "auto"
+        }
+    });
+    let converted =
+        sumpter_core::bridge_gemini::interaction_to_anthropic(&body, "gemini-2.5-pro").unwrap();
+    assert_eq!(converted["max_tokens"], 32000);
+    assert_eq!(converted["output_config"]["effort"], "medium");
+    assert_eq!(converted["messages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn anthropic_thinking_budget_maps_to_gemini_thinking_config() {
+    let request = RoutingRequest::from_value(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 8192,
+        "thinking": {"type": "enabled", "budget_tokens": 6000},
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let body = try_make_gemini_body(&request, None, None).unwrap();
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"],
+        json!({"thinkingBudget": 6000, "includeThoughts": true})
+    );
 }

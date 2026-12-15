@@ -181,10 +181,16 @@ struct RoundState {
     sticky_retryable_failures: u64,
     /// 当前轮上游返回的数字 Retry-After，取最大值并与指数退避共同生效。
     retry_after_seconds: Option<f64>,
+    /// 本轮所有 429 尝试中的最小冷却秒数；用于判断多入口是否全部处于超长冷却。
+    min_429_retry_after_seconds: Option<f64>,
+    /// 本轮是否存在非超长冷却 429 的失败（如短冷却 429、503 或连接错误）。
+    had_non_far_429_failure: bool,
     /// 最后一次真实失败决定最终 API 反馈；不能让较早的 HTTP 502 覆盖随后发生的
     /// DNS/TCP/TLS 失败，也不能把本地传输错误冒充成“上游返回 502”。
     last_failure: Option<FailureInfo>,
 }
+
+const FAR_RESET_RETRY_THRESHOLD_SECS: f64 = 300.0;
 
 impl RoundState {
     fn note_retry_after(&mut self, headers: &[(String, String)]) {
@@ -195,6 +201,21 @@ impl RoundState {
             self.retry_after_seconds
                 .map_or(seconds, |current| current.max(seconds)),
         );
+    }
+
+    fn note_failure(&mut self, status: Option<u16>, retry_after: Option<f64>) {
+        if status == Some(429)
+            && let Some(seconds) = retry_after
+            && seconds.is_finite()
+            && seconds > FAR_RESET_RETRY_THRESHOLD_SECS
+        {
+            self.min_429_retry_after_seconds = Some(
+                self.min_429_retry_after_seconds
+                    .map_or(seconds, |current| current.min(seconds)),
+            );
+        } else {
+            self.had_non_far_429_failure = true;
+        }
     }
 }
 
@@ -1231,6 +1252,7 @@ impl Engine {
                     config.retry.retry_delay_seconds,
                     config.retry.pass_through_retry_delay,
                     config.request_policy.max_client_retry_after_seconds,
+                    false,
                 )
             }
         }
@@ -1601,6 +1623,8 @@ impl Engine {
                 retryable_failures: 0,
                 sticky_retryable_failures: 0,
                 retry_after_seconds: None,
+                min_429_retry_after_seconds: None,
+                had_non_far_429_failure: false,
                 last_failure: None,
             };
 
@@ -1898,6 +1922,7 @@ impl Engine {
                     let mut failure = FailureInfo::endpoints_exhausted();
                     failure.kind = sumpter_core::events::RuntimeFailureKind::ClientRequestRejected;
                     failure.detail = Some(rejection.error_code().into());
+                    round_state.note_failure(None, None);
                     round_state.last_failure = Some(failure);
                     ineligible_endpoints.insert(endpoint.endpoint_id.clone());
                     continue;
@@ -1935,6 +1960,7 @@ impl Engine {
                         failure.kind =
                             sumpter_core::events::RuntimeFailureKind::LocalAdmissionRejected;
                         failure.detail = Some(reason.into());
+                        round_state.note_failure(None, None);
                         round_state.last_failure = Some(failure.clone());
                         if has_remaining_candidate {
                             continue;
@@ -1989,6 +2015,7 @@ impl Engine {
                     };
                     failure.detail = Some(rejection.error_code().into());
                     failure.retry_after_seconds = rejection.retry_after_secs().map(|s| s as f64);
+                    round_state.note_failure(None, None);
                     round_state.last_failure = Some(failure);
                     ineligible_endpoints.insert(endpoint.endpoint_id.clone());
                     drop(permit);
@@ -2254,6 +2281,7 @@ impl Engine {
                             failure.apply_to(&mut event);
                             event.ttfb_ms = Some(attempt_ttfb_ms);
                             self.complete_upstream(event);
+                            round_state.note_failure(None, None);
                             round_state.last_failure = Some(failure.clone());
                             // Cancel/drop the failed body before waiting or
                             // issuing another POST to this endpoint.
@@ -2340,6 +2368,7 @@ impl Engine {
                         event.upstream_status_code = Some(200);
                         event.ttfb_ms = Some(attempt_ttfb_ms);
                         self.complete_upstream(event);
+                        round_state.note_failure(None, None);
                         round_state.last_failure = Some(failure);
                         self.unregister_live_telemetry(&request_id);
                         drop(probed);
@@ -2712,6 +2741,11 @@ impl Engine {
             };
             let request_id = guard.request_id().to_string();
             guard.complete(status.as_u16() as i64, Some(message), failure.clone());
+            let far_reset_no_retry = status == StatusCode::TOO_MANY_REQUESTS
+                && !round_state.had_non_far_429_failure
+                && round_state
+                    .min_429_retry_after_seconds
+                    .is_some_and(|seconds| seconds > FAR_RESET_RETRY_THRESHOLD_SECS);
             return proxy_failure_response(
                 status,
                 error,
@@ -2720,6 +2754,7 @@ impl Engine {
                 retry.retry_delay_seconds,
                 retry.pass_through_retry_delay,
                 config.request_policy.max_client_retry_after_seconds,
+                far_reset_no_retry,
             );
         }
     }
@@ -2758,6 +2793,7 @@ impl Engine {
                     round_state.retryable_failures += 1;
                     round_state.sticky_retryable_failures += 1;
                 }
+                round_state.note_failure(None, None);
                 round_state.last_failure = Some(failure);
                 None
             }
@@ -2789,6 +2825,7 @@ impl Engine {
                         round_state.sticky_retryable_failures += 1;
                     }
                     round_state.note_retry_after(&response.headers);
+                    round_state.note_failure(Some(response.status), retry_after);
                     round_state.last_failure = Some(failure);
                     return None;
                 }
