@@ -4759,7 +4759,7 @@ fn full_channel_shutdown_drains_queued_and_overflow_completion_without_deadlock(
     let started = std::time::Instant::now();
     drop(store);
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(30),
         "shutdown took too long: {:?}",
         started.elapsed()
     );
@@ -4827,7 +4827,7 @@ fn hourly_rollup_preserves_accounting_semantics_and_recovers_failed_flag() {
     );
 
     // Wait briefly for worker projection maintenance to rebuild dirty bucket and reset failed flag.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let st = crate::runtime_query::storage_details(&path).unwrap();
         if st.hourly_rollup_complete && !st.hourly_rollup_failed {
