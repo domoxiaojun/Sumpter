@@ -663,6 +663,9 @@ impl ConfigDir {
         config
             .validate_user_agents()
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        config
+            .validate_endpoint_network_settings()
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         let mut data = config
             .to_json_pretty()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -959,6 +962,25 @@ fn validate_current_wire_secrets(value: &Value, require_secrets: bool) -> Result
             settings
                 .validate()
                 .map_err(|message| format!("endpoints[{endpoint_index}].{message}"))?;
+        }
+        if let Some(resolve_ip) = endpoint.get("resolveIP").and_then(Value::as_str)
+            && !resolve_ip.trim().is_empty()
+            && resolve_ip.trim().parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(format!(
+                "endpoints[{endpoint_index}].resolveIP 不是合法 IP 地址"
+            ));
+        }
+        if let Some(proxy_url) = endpoint.get("proxyURL").and_then(Value::as_str) {
+            crate::config::validate_proxy_url(proxy_url)
+                .map_err(|err| format!("endpoints[{endpoint_index}].{err}"))?;
+        }
+        if let Some(headers_val) = endpoint.get("customHeaders").filter(|v| !v.is_null()) {
+            let headers: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(headers_val.clone())
+                    .map_err(|_| format!("endpoints[{endpoint_index}].customHeaders 格式无效"))?;
+            crate::config::validate_custom_headers(&headers)
+                .map_err(|err| format!("endpoints[{endpoint_index}].{err}"))?;
         }
     }
     if let Some(rules) = root.get("featureRules").and_then(Value::as_array) {

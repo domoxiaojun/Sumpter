@@ -1161,7 +1161,7 @@ pub struct GeminiStreamBridge {
     terminal: BridgeTerminal,
     json_emitted: bool,
     text: String,
-    input_tokens: i64,
+    raw_prompt_tokens: i64,
     cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
     output_includes_reasoning: bool,
@@ -1203,7 +1203,7 @@ impl GeminiStreamBridge {
             terminal: BridgeTerminal::Pending,
             json_emitted: false,
             text: String::new(),
-            input_tokens: 0,
+            raw_prompt_tokens: 0,
             cache_read_input_tokens: None,
             output_tokens: 0,
             output_includes_reasoning: false,
@@ -1458,22 +1458,29 @@ impl GeminiStreamBridge {
             self.stop_reason = "tool_use";
         }
         self.close_all_blocks(&mut events);
-        let total_prompt = self
-            .input_tokens
-            .saturating_add(self.cache_read_input_tokens.unwrap_or(0));
         events.extend(message_stop_events_with_cache(
             self.stop_reason,
-            total_prompt,
+            self.raw_prompt_tokens,
             self.anthropic_output_tokens(),
             self.cache_read_input_tokens,
         ));
         events
     }
 
+    fn fresh_input_tokens(&self) -> i64 {
+        self.raw_prompt_tokens
+            .saturating_sub(self.cache_read_input_tokens.unwrap_or(0))
+            .max(0)
+    }
+
     /// `(input, output, reasoning)` 用量。Gemini 把思考 token 单列,Anthropic 的
     /// usage 里没有对应字段,所以单独暴露给 engine 记账。
     pub fn usage(&self) -> (i64, i64, i64) {
-        (self.input_tokens, self.output_tokens, self.reasoning_tokens)
+        (
+            self.fresh_input_tokens(),
+            self.output_tokens,
+            self.reasoning_tokens,
+        )
     }
 
     fn fail(&mut self, detail: impl Into<String>) -> Vec<SseEvent> {
@@ -1605,7 +1612,16 @@ impl GeminiStreamBridge {
     }
 
     fn capture_usage(&mut self, usage: &Value) {
-        let prompt = usage.get("promptTokenCount").and_then(Value::as_i64);
+        let prompt_base = usage
+            .get("promptTokenCount")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0);
+        let tool_prompt = usage
+            .get("toolUsePromptTokenCount")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0)
+            .unwrap_or(0);
+        let prompt = prompt_base.map(|p| p.saturating_add(tool_prompt));
         if let Some(cached) = usage
             .get("cachedContentTokenCount")
             .and_then(Value::as_i64)
@@ -1613,7 +1629,6 @@ impl GeminiStreamBridge {
         {
             self.cache_read_input_tokens = Some(cached);
         }
-        let cached = self.cache_read_input_tokens.unwrap_or(0);
         let total = usage.get("totalTokenCount").and_then(Value::as_i64);
         if let Some(thoughts) = usage
             .get("thoughtsTokenCount")
@@ -1623,9 +1638,9 @@ impl GeminiStreamBridge {
             self.reasoning_tokens = thoughts;
         }
         if let Some(prompt) = prompt {
-            // Anthropic 的 input_tokens 是「新鲜输入」,Gemini 的 promptTokenCount
-            // 含缓存命中,所以这里减去缓存部分。
-            self.input_tokens = (prompt - cached).max(0);
+            // 保存含缓存的总输入量，统一在收尾/usage 渲染时扣减一次 cachedContentTokenCount，
+            // 避免 promptTokenCount 与 cachedContentTokenCount 分属不同帧时重复累加。
+            self.raw_prompt_tokens = prompt;
         }
         // 输出优先用 candidatesTokenCount(它不含思考 token);缺失时才用
         // total-prompt 兜底(已包含思考 token)。
@@ -1633,7 +1648,7 @@ impl GeminiStreamBridge {
             self.output_tokens = candidates.max(0);
             self.output_includes_reasoning = false;
         } else if let (Some(total), Some(prompt)) = (total, prompt) {
-            self.output_tokens = (total - prompt).max(0);
+            self.output_tokens = total.saturating_sub(prompt).max(0);
             self.output_includes_reasoning = true;
         }
     }
@@ -1674,7 +1689,7 @@ impl GeminiStreamBridge {
                     }));
                 }
                 let mut usage = json!({
-                    "input_tokens": self.input_tokens,
+                    "input_tokens": self.fresh_input_tokens(),
                     "output_tokens": self.anthropic_output_tokens(),
                 });
                 if let Some(cached) = self.cache_read_input_tokens {
@@ -1959,28 +1974,62 @@ impl GeminiClientBridge {
             }
             "content_block_start" => {
                 let block = event.get("content_block").cloned().unwrap_or(Value::Null);
-                // 文本块按 Anthropic 的形状开,正文由 delta 处理 —— 流式逐帧发出,
-                // 非流式累积到 parts(由 append_text 建 part),这里不需要动作。
-                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    self.tools.push((
-                        index,
-                        ToolBlock {
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "tool_use" => {
+                        let index =
+                            event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        self.tools.push((
                             index,
-                            id: block
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            name: block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            args: String::new(),
-                            closed: false,
-                        },
-                    ));
+                            ToolBlock {
+                                index,
+                                id: block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                name: block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                args: String::new(),
+                                closed: false,
+                            },
+                        ));
+                    }
+                    "thinking" => {
+                        if let Some(thinking) = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let value = self
+                                .event_json(vec![json!({"thought": true, "text": thinking})], None);
+                            return if self.stream {
+                                self.frame(&value)
+                            } else {
+                                self.append_thought(thinking);
+                                Vec::new()
+                            };
+                        }
+                    }
+                    "text" => {
+                        if let Some(text) = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.output_tokens = self.output_tokens.saturating_add(1);
+                            let value = self.event_json(vec![json!({"text": text})], None);
+                            return if self.stream {
+                                self.frame(&value)
+                            } else {
+                                self.append_text(text);
+                                Vec::new()
+                            };
+                        }
+                    }
+                    _ => {}
                 }
                 Vec::new()
             }
@@ -1992,7 +2041,10 @@ impl GeminiClientBridge {
                         let Some(text) = delta.get("text").and_then(Value::as_str) else {
                             return Vec::new();
                         };
-                        self.output_tokens += 1;
+                        if text.is_empty() {
+                            return Vec::new();
+                        }
+                        self.output_tokens = self.output_tokens.saturating_add(1);
                         // 文本是增量语义,直接作为 Gemini 的 text part 发出(客户端按
                         // 增量拼接,与官方流一致)。
                         let value = self.event_json(vec![json!({"text": text})], None);
@@ -2064,11 +2116,7 @@ impl GeminiClientBridge {
         {
             self.cache_read_input_tokens = Some(tokens);
         }
-        if let Some(tokens) = usage
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_i64)
-            .filter(|&v| v >= 0)
-        {
+        if let Some(tokens) = crate::bridge_in::extract_cache_creation_tokens(usage) {
             self.cache_creation_input_tokens = Some(tokens);
         }
     }

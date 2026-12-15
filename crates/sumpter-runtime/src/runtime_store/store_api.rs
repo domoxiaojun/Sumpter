@@ -78,6 +78,58 @@ fn record_write_error(
     state.last_error = Some(error_text);
 }
 
+fn drain_overflow_completions(worker_inner: &Arc<Inner>, pending: &mut PendingBatch) {
+    let mut overflow = worker_inner.overflow_completions.lock().unwrap();
+    while let Some(msg) = overflow.pop_front() {
+        pending.upsert(msg, worker_inner);
+    }
+}
+
+fn drain_shutdown_writes(
+    receiver: &mpsc::Receiver<Command>,
+    worker_inner: &Arc<Inner>,
+    connection: &mut Connection,
+    pending: &mut PendingBatch,
+) {
+    drain_overflow_completions(worker_inner, pending);
+    while let Ok(command) = receiver.try_recv() {
+        match command {
+            Command::Write(message) => {
+                pending.upsert(message, worker_inner);
+                if pending.len() >= BATCH_EVENTS || pending.bytes >= BATCH_BYTES {
+                    let _ = commit_pending(worker_inner, connection, pending);
+                }
+            }
+            Command::Flush(reply) => {
+                let res = commit_pending(worker_inner, connection, pending)
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(res);
+            }
+            Command::Reset(reply) | Command::Recreate(reply) => {
+                let _ = reply.send(Err("runtime store shutting down".into()));
+            }
+            Command::CleanupBefore { reply, .. } => {
+                let _ = reply.send(Err("runtime store shutting down".into()));
+            }
+            Command::DeleteSession { reply, .. } => {
+                let _ = reply.send(Err("runtime store shutting down".into()));
+            }
+            Command::SetRetention { reply, .. } => {
+                let _ = reply.send(Err("runtime store shutting down".into()));
+            }
+            Command::ReplacePricing { reply, .. } => {
+                let _ = reply.send(Err("runtime store shutting down".into()));
+            }
+            Command::SyncOfficialPricing { reply, .. } => {
+                let _ = reply.send(Err("runtime store shutting down".into()));
+            }
+            Command::Shutdown => {}
+        }
+    }
+    drain_overflow_completions(worker_inner, pending);
+    let _ = commit_pending(worker_inner, connection, pending);
+}
+
 fn clear_logged_write_recovery(last_logged: &mut Option<(String, std::time::Instant)>) {
     if last_logged.take().is_some() {
         eprintln!("sumpter-runtime sqlite commit recovered");
@@ -121,6 +173,7 @@ impl RuntimeStore {
         let inner = Arc::new(Inner {
             path,
             sender,
+            overflow_completions: Mutex::new(std::collections::VecDeque::new()),
             state: Mutex::new(state),
             pending_events: AtomicUsize::new(0),
             pending_bytes: AtomicUsize::new(0),
@@ -149,6 +202,20 @@ impl RuntimeStore {
                 let mut last_logged_write_error: Option<(String, std::time::Instant)> = None;
                 let mut last_logged_maintenance_error: Option<(String, std::time::Instant)> = None;
                 loop {
+                    if let Some(worker_inner) = worker_ref.upgrade() {
+                        drain_overflow_completions(&worker_inner, &mut pending);
+                        if *worker_inner.shutdown_signal.0.lock().unwrap() {
+                            drain_shutdown_writes(
+                                &receiver,
+                                &worker_inner,
+                                &mut connection,
+                                &mut pending,
+                            );
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                     let command = if pending.is_empty() {
                         if projection_maintenance {
                             let wait = rollup_debounce_until
@@ -169,6 +236,13 @@ impl RuntimeStore {
                                     ) {
                                         Ok(more) => {
                                             projection_maintenance = more;
+                                            if !more {
+                                                let _ = set_meta(
+                                                    &connection,
+                                                    "hourly_rollup_failed",
+                                                    0,
+                                                );
+                                            }
                                             let _ = refresh_cached_storage(
                                                 &worker_inner,
                                                 &connection,
@@ -258,7 +332,8 @@ impl RuntimeStore {
                                             error.to_string(),
                                         );
                                         if sleep_or_shutdown(&worker_inner, retry_delay) {
-                                            let _ = commit_pending(
+                                            drain_shutdown_writes(
+                                                &receiver,
                                                 &worker_inner,
                                                 &mut connection,
                                                 &mut pending,
@@ -276,8 +351,12 @@ impl RuntimeStore {
                     match command {
                         Command::Shutdown => {
                             if let Some(worker_inner) = worker_ref.upgrade() {
-                                let _ =
-                                    commit_pending(&worker_inner, &mut connection, &mut pending);
+                                drain_shutdown_writes(
+                                    &receiver,
+                                    &worker_inner,
+                                    &mut connection,
+                                    &mut pending,
+                                );
                             }
                             break;
                         }
@@ -304,7 +383,8 @@ impl RuntimeStore {
                                             error.to_string(),
                                         );
                                         if sleep_or_shutdown(&worker_inner, retry_delay) {
-                                            let _ = commit_pending(
+                                            drain_shutdown_writes(
+                                                &receiver,
                                                 &worker_inner,
                                                 &mut connection,
                                                 &mut pending,
@@ -560,16 +640,25 @@ impl RuntimeStore {
         let payload_size = payload_json.len();
         let mut state = self.inner.state.lock().unwrap();
         let previous_counters = state.counters;
+        let previous_source_counters = state.source_counters;
+        let previous_next_seq = state.next_seq;
+        let previous_next_change_seq = state.next_change_seq;
         let mut counter_delta = RuntimeCounters::default();
         counter_delta.adjust(state.source_counters, counters);
         state.source_counters = counters;
         let previous_latest_event = state.latest_event.clone();
         let previous_active_sequence = state.active_sequences.get(&event.id).copied();
         let replacing_active = state.active_sequences.contains_key(&event.id);
-        if self.inner.pending_bytes.load(Ordering::Acquire) + payload_size > PENDING_BYTES_LIMIT
+        let bytes_cap = if replacing_active {
+            PENDING_BYTES_LIMIT.saturating_mul(2)
+        } else {
+            PENDING_BYTES_LIMIT
+        };
+        if self.inner.pending_bytes.load(Ordering::Acquire) + payload_size > bytes_cap
             || (!replacing_active
                 && self.inner.pending_events.load(Ordering::Acquire) >= PENDING_EVENTS_LIMIT)
         {
+            state.source_counters = previous_source_counters;
             self.inner.backpressure.store(true, Ordering::Release);
             self.inner.hard_backpressure.store(true, Ordering::Release);
             let message = match state.last_write_error.as_deref() {
@@ -624,26 +713,42 @@ impl RuntimeStore {
             payload_json,
             bytes: payload_size,
         };
-        if let Err(error) = self.inner.sender.try_send(Command::Write(message)) {
-            self.inner.pending_events.fetch_sub(1, Ordering::AcqRel);
-            self.inner
-                .pending_bytes
-                .fetch_sub(payload_size, Ordering::AcqRel);
-            state.counters = previous_counters;
-            state.pending_counter_deltas.remove(&change_seq);
-            state.latest_event = previous_latest_event;
-            match previous_active_sequence {
-                Some(previous) => {
-                    state.active_sequences.insert(event.id.clone(), previous);
-                }
-                None => {
-                    state.active_sequences.remove(&event.id);
-                }
+        match self.inner.sender.try_send(Command::Write(message)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(Command::Write(msg))) if replacing_active => {
+                // 完成已持久化的 in-flight 事件不可因通道满而遗留孤儿 is_in_flight=1 行；
+                // 暂存到旁路队列由 worker 下一轮优先合并提交，并唤醒可能在退避睡眠中的写线程。
+                self.inner
+                    .overflow_completions
+                    .lock()
+                    .unwrap()
+                    .push_back(msg);
+                self.inner.shutdown_signal.1.notify_all();
             }
-            self.inner.backpressure.store(true, Ordering::Release);
-            self.inner.hard_backpressure.store(true, Ordering::Release);
-            state.last_error = Some(error.to_string());
-            return Err(error.to_string());
+            Err(error) => {
+                self.inner.pending_events.fetch_sub(1, Ordering::AcqRel);
+                self.inner
+                    .pending_bytes
+                    .fetch_sub(payload_size, Ordering::AcqRel);
+                state.next_seq = previous_next_seq;
+                state.next_change_seq = previous_next_change_seq;
+                state.source_counters = previous_source_counters;
+                state.counters = previous_counters;
+                state.pending_counter_deltas.remove(&change_seq);
+                state.latest_event = previous_latest_event;
+                match previous_active_sequence {
+                    Some(previous) => {
+                        state.active_sequences.insert(event.id.clone(), previous);
+                    }
+                    None => {
+                        state.active_sequences.remove(&event.id);
+                    }
+                }
+                self.inner.backpressure.store(true, Ordering::Release);
+                self.inner.hard_backpressure.store(true, Ordering::Release);
+                state.last_error = Some(error.to_string());
+                return Err(error.to_string());
+            }
         }
         drop(state);
         let change = RuntimeChange {

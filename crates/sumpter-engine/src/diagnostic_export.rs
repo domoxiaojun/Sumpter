@@ -234,11 +234,15 @@ pub async fn export(engine: Engine, query: DiagnosticCaptureExportQuery) -> Resp
             buffer: Vec::new(),
             cancel: cancel.clone(),
         };
+        let extra_headers = engine.configured_sensitive_header_names();
         let result = (|| -> io::Result<()> {
             if current {
                 let mut value = engine.diagnostic_capture_index();
                 if redacted {
-                    diagnostic_redaction::redact_capture_value(&mut value);
+                    diagnostic_redaction::redact_capture_value_with_extra_headers(
+                        &mut value,
+                        &extra_headers,
+                    );
                 }
                 serde_json::to_writer(&mut writer, &value)?;
                 if format == DiagnosticCaptureFormat::Jsonl {
@@ -254,7 +258,15 @@ pub async fn export(engine: Engine, query: DiagnosticCaptureExportQuery) -> Resp
                         if cancel.is_cancelled() { return Err(io::Error::other("export cancelled")); }
                         if all && format == DiagnosticCaptureFormat::Json && !first { writer.write_all(b",")?; }
                         first = false;
-                        if redacted { diagnostic_redaction::write_capture(&mut writer, record, usize::from(max_parse) * 1024 * 1024, &cancel)?; }
+                        if redacted {
+                            diagnostic_redaction::write_capture_with_extra_headers(
+                                &mut writer,
+                                record,
+                                usize::from(max_parse) * 1024 * 1024,
+                                &extra_headers,
+                                &cancel,
+                            )?;
+                        }
                         else { serde_json::to_writer(&mut writer, record)?; }
                         if format == DiagnosticCaptureFormat::Jsonl { writer.write_all(b"\n")?; }
                         Ok(())

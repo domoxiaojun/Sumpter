@@ -45,8 +45,8 @@ async fn dispatch(
     {
         // 升级回调在 HTTP 服务任务之外运行，必须在返回 101 之前登记；升级失败
         // 或回调完成时 guard 都会释放，shutdown 才能可靠等待归零。
-        let (websocket_guard, websocket_shutdown) =
-            sumpter_admin::server::track_websocket_shutdown(&request);
+        let (websocket_guard, graceful_shutdown, websocket_shutdown) =
+            sumpter_admin::server::track_websocket_shutdown_pair(&request);
         let path_and_query = uri
             .path_and_query()
             .map(|value| value.as_str().to_string())
@@ -76,10 +76,11 @@ async fn dispatch(
         return upgrade.on_upgrade(move |socket| async move {
             let _guard = websocket_guard;
             ws_engine
-                .handle_prepared_websocket_with_shutdown(
+                .handle_prepared_websocket_with_graceful_shutdown(
                     socket,
                     remote_ip,
                     prepared,
+                    graceful_shutdown,
                     websocket_shutdown,
                 )
                 .await;

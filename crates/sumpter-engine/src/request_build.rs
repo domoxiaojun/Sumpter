@@ -451,6 +451,9 @@ pub(crate) fn build_outbound_with_history_and_json(
     legacy_gemini: bool,
     parsed_json: Option<&Value>,
 ) -> Result<OutboundBuild, bridge::TranslationError> {
+    let true_raw_passthrough = passthrough
+        .as_ref()
+        .is_some_and(|request| request.kind == PassthroughKind::Raw);
     let raw_passthrough = passthrough.as_ref().is_some_and(|request| {
         matches!(
             request.kind,
@@ -490,6 +493,8 @@ pub(crate) fn build_outbound_with_history_and_json(
                 || crate::http_headers::is_proxy_or_browser_privacy_header(&lower)
                 || (HEADER_BLOCKLIST.contains(&lower.as_str())
                     && !matches!(lower.as_str(), "content-type" | "accept-encoding"))
+                || (!true_raw_passthrough
+                    && crate::http_headers::is_foreign_protocol_header(&lower, protocol, false))
             {
                 continue;
             }
@@ -512,10 +517,7 @@ pub(crate) fn build_outbound_with_history_and_json(
                 || crate::http_headers::is_hop_by_hop(&lower)
                 || crate::http_headers::is_proxy_or_browser_privacy_header(&lower)
                 || HEADER_BLOCKLIST.contains(&lower.as_str())
-                || (passthrough.is_none()
-                    && crate::http_headers::is_foreign_protocol_header(
-                        &lower, protocol, is_bridged,
-                    ))
+                || crate::http_headers::is_foreign_protocol_header(&lower, protocol, is_bridged)
             {
                 continue;
             }
@@ -539,7 +541,7 @@ pub(crate) fn build_outbound_with_history_and_json(
         &mut headers,
         &endpoint.user_agent,
         protocol,
-        !raw_passthrough,
+        !true_raw_passthrough,
     );
 
     let base_path = base_path_of(&endpoint.base_url);
@@ -587,25 +589,31 @@ pub(crate) fn build_outbound_with_history_and_json(
                 },
             );
         }
-        if passthrough.kind == PassthroughKind::ClaudeCountTokens
-            && let Some(client_beta) = headers
+        if passthrough.kind == PassthroughKind::ClaudeCountTokens {
+            set_default_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
+            let client_beta = headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
-                .map(|(_, value)| value.clone())
-        {
-            let mut filtered = Vec::new();
-            for token in client_beta.split(',') {
-                if !is_oauth_beta(token) {
-                    push_beta(&mut filtered, token);
-                }
-            }
-            if filtered.is_empty() {
+                .map(|(_, value)| value.clone());
+            let beta = beta_header(client_beta.as_deref(), endpoint.context, effort);
+            if beta.is_empty() {
                 headers.retain(|(name, _)| !name.eq_ignore_ascii_case("anthropic-beta"));
             } else {
-                set_header(&mut headers, "anthropic-beta", &filtered.join(","));
+                set_header(&mut headers, "anthropic-beta", &beta);
             }
         }
-        if !raw_passthrough && (!passthrough.body.is_empty() || passthrough.content_type.is_some())
+        if matches!(
+            passthrough.kind,
+            PassthroughKind::GeminiGenerate | PassthroughKind::GeminiSession
+        ) && (!passthrough.body.is_empty() || passthrough.content_type.is_some())
+        {
+            set_default_header(
+                &mut headers,
+                "content-type",
+                passthrough.content_type.unwrap_or("application/json"),
+            );
+        } else if !raw_passthrough
+            && (!passthrough.body.is_empty() || passthrough.content_type.is_some())
         {
             set_header(
                 &mut headers,
@@ -879,7 +887,17 @@ pub fn apply_user_agent(
             "user-agent",
             if value.is_empty() { fallback } else { value },
         );
-    } else if !has_ua {
+    } else if has_ua {
+        // 折叠多行入站 User-Agent 为最后一条非空值，避免出站携带重复 UA 头。
+        if let Some(last_ua) = headers
+            .iter()
+            .rev()
+            .find(|(name, val)| name.eq_ignore_ascii_case("user-agent") && !val.trim().is_empty())
+            .map(|(_, val)| val.clone())
+        {
+            set_header(headers, "user-agent", &last_ua);
+        }
+    } else {
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case("user-agent"));
         if !value.is_empty() {
             set_header(headers, "user-agent", value);
@@ -1197,14 +1215,17 @@ pub(crate) fn realtime_resource_path(base_path: &str, target: &str) -> String {
 /// 参数要跟着走);其余来源是转换面 —— 中间格式恒为 Messages,而入站路径可能是
 /// `/v1/responses`、`/v1beta/models/...:generateContent` 等,直接拼上去会把一个
 /// 非 Messages 的路径发给 Anthropic 上游。
-fn anthropic_messages_path(inbound_path_and_query: &str) -> &str {
-    let path = inbound_path_and_query
+fn anthropic_messages_path(inbound_path_and_query: &str) -> std::borrow::Cow<'_, str> {
+    let (path, query) = inbound_path_and_query
         .split_once('?')
-        .map_or(inbound_path_and_query, |(path, _)| path);
-    if matches!(path, "/v1/messages" | "/messages") {
-        inbound_path_and_query
-    } else {
-        "/v1/messages"
+        .map_or((inbound_path_and_query, None), |(p, q)| (p, Some(q)));
+    match path {
+        "/v1/messages" => std::borrow::Cow::Borrowed(inbound_path_and_query),
+        "/messages" => match query {
+            Some(q) if !q.is_empty() => std::borrow::Cow::Owned(format!("/v1/messages?{q}")),
+            _ => std::borrow::Cow::Borrowed("/v1/messages"),
+        },
+        _ => std::borrow::Cow::Borrowed("/v1/messages"),
     }
 }
 

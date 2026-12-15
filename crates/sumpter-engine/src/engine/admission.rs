@@ -142,14 +142,17 @@ impl Admission {
         let local = endpoint_limits(policy, endpoint);
         let global_limited =
             policy.global.max_concurrent > 0 || policy.global.requests_per_minute > 0;
-        let deadline = Instant::now()
-            + Duration::from_secs(
-                policy
-                    .global
-                    .queue_timeout_seconds
-                    .min(local.queue_timeout_seconds)
-                    .clamp(1, 300) as u64,
-            );
+        let local_limited = local.max_concurrent > 0 || local.requests_per_minute > 0;
+        let timeout_secs = match (global_limited, local_limited) {
+            (true, true) => policy
+                .global
+                .queue_timeout_seconds
+                .min(local.queue_timeout_seconds),
+            (true, false) => policy.global.queue_timeout_seconds,
+            (false, true) => local.queue_timeout_seconds,
+            (false, false) => 30,
+        };
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300) as u64);
         let mut waiting: Option<Waiting> = None;
         loop {
             let changed = self.changed.notified();
@@ -207,8 +210,8 @@ impl Admission {
                 }
                 if waiting.is_none() {
                     let local_queued = state.queue.iter().filter(|(_, id)| id == endpoint).count();
-                    if state.queue.len() >= policy.global.max_queued as usize
-                        || local_queued >= local.max_queued as usize
+                    if (global_limited && state.queue.len() >= policy.global.max_queued as usize)
+                        || (local_limited && local_queued >= local.max_queued as usize)
                     {
                         return Err(AdmissionError::QueueFull);
                     }

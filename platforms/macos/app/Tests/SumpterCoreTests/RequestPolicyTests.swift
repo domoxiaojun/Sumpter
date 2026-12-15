@@ -62,4 +62,41 @@ final class RequestPolicyTests: XCTestCase {
         let roundTrip = try JSONDecoder().decode(RuntimeEvent.self, from: JSONEncoder().encode(event))
         XCTAssertEqual(roundTrip.requestTrace, event.requestTrace)
     }
+
+    func testOtlpDefaultsCatalogAttemptedAtAndForbiddenHeaderParity() throws {
+        let defaultOtlp = OtlpExportConfig()
+        XCTAssertEqual(defaultOtlp.queueCapacity, 1024)
+        XCTAssertTrue(defaultOtlp.isDefault)
+
+        var customDisabledOtlp = OtlpExportConfig()
+        customDisabledOtlp.serviceName = "sumpter-prod"
+        customDisabledOtlp.queueCapacity = 2048
+        XCTAssertFalse(customDisabledOtlp.isDefault)
+        var policy = RequestPolicy()
+        policy.otlp = customDisabledOtlp
+        let roundTripPolicy = try JSONDecoder().decode(RequestPolicy.self, from: JSONEncoder().encode(policy))
+        XCTAssertEqual(roundTripPolicy.otlp.serviceName, "sumpter-prod")
+        XCTAssertEqual(roundTripPolicy.otlp.queueCapacity, 2048)
+
+        let catalogData = Data(#"{"models":["gpt-5"],"source":"api","status":"获取失败","error":"timeout","attemptedAt":"1786237200","updatedAt":"1786233600"}"#.utf8)
+        let catalog = try JSONDecoder().decode(ModelCatalog.self, from: catalogData)
+        XCTAssertEqual(catalog.attemptedAt, "1786237200")
+        XCTAssertEqual(catalog.updatedAt, "1786233600")
+        XCTAssertNotEqual(catalog.displayTimestamp, "1786233600")
+        let roundTripCatalog = try JSONDecoder().decode(ModelCatalog.self, from: JSONEncoder().encode(catalog))
+        XCTAssertEqual(roundTripCatalog.attemptedAt, "1786237200")
+        XCTAssertEqual(roundTripCatalog.updatedAt, "1786233600")
+
+        XCTAssertTrue(Endpoint.isForbiddenCustomHeader("Proxy-Authenticate"))
+        XCTAssertTrue(Endpoint.isForbiddenCustomHeader("Sec-WebSocket-Protocol"))
+        XCTAssertTrue(Endpoint.isForbiddenCustomHeader("X-Sumpter-Client"))
+
+        var l1 = ListenerConfig(host: "127.0.0.1", port: 57878)
+        var l2 = l1
+        l2.authToken = "rotated"
+        l2.allowedCIDRs = ["127.0.0.1/32"]
+        XCTAssertTrue(l1.hasSameBindTarget(as: l2))
+        l2.port = 57879
+        XCTAssertFalse(l1.hasSameBindTarget(as: l2))
+    }
 }

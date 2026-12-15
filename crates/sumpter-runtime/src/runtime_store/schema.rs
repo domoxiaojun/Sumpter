@@ -58,6 +58,7 @@ pub(super) fn setup_connection_with_preflight(
         "CREATE INDEX IF NOT EXISTS runtime_events_request_kind ON runtime_events(request_kind,seq) WHERE request_kind IS NOT NULL;
          CREATE INDEX IF NOT EXISTS runtime_events_inbound_token_id ON runtime_events(inbound_token_id,seq) WHERE inbound_token_id IS NOT NULL;",
     )?;
+    ensure_inbound_token_backfill(connection)?;
     let upstream_timing_backfilled = backfill_upstream_timing(connection)?;
     let previous_version = meta_i64(connection, "schema_version")?.unwrap_or(0);
     if previous_version > SCHEMA_VERSION && !runtime_schema_supported(previous_version) {
@@ -78,9 +79,8 @@ pub(super) fn setup_connection_with_preflight(
     ) = {
         let tx = connection.transaction()?;
         let hourly_rollup_meta_exists = meta_i64(&tx, "hourly_rollup_complete")?.is_some();
-        // Schema stays at 5. Add the nullable observed span in place and rebuild
-        // derived hourly buckets once. Older events have no measured output span.
         let output_generation_ready = meta_i64(&tx, "output_generation_rollup")? == Some(3);
+        let rollup_labels_ready = meta_i64(&tx, "rollup_accounting_labels")? == Some(1);
         let pricing_matcher_ready = meta_i64(&tx, "pricing_matcher_rollup")?
             == Some(crate::pricing_matcher::PRICING_MATCHER_VERSION);
         let unprojected_exists = tx.query_row(
@@ -148,7 +148,7 @@ pub(super) fn setup_connection_with_preflight(
         tx.commit()?;
         (
             hourly_rollup_meta_exists,
-            output_generation_ready,
+            output_generation_ready && rollup_labels_ready,
             pricing_matcher_ready,
             unprojected_exists,
             retained_event_count,
@@ -192,6 +192,7 @@ pub(super) fn setup_connection_with_preflight(
         }
         set_meta(&tx, "schema_version", SCHEMA_VERSION)?;
         set_meta(&tx, "output_generation_rollup", 3)?;
+        set_meta(&tx, "rollup_accounting_labels", 1)?;
         set_meta(
             &tx,
             "pricing_matcher_rollup",
@@ -241,10 +242,42 @@ fn ensure_output_generation_columns(connection: &Connection) -> crate::database:
             "output_generation_requests",
             "ALTER TABLE runtime_hourly_rollups ADD COLUMN output_generation_requests INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "token_accounting_semantics",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN token_accounting_semantics TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "token_accounting_quality",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN token_accounting_quality TEXT NOT NULL DEFAULT ''",
+        ),
     ] {
         if !columns.contains(name) {
             connection.execute_batch(ddl)?;
         }
+    }
+    Ok(())
+}
+
+fn ensure_inbound_token_backfill(connection: &Connection) -> crate::database::Result<()> {
+    let meta_exists = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_meta')",
+        crate::database::params![],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if meta_exists && meta_i64(connection, "inbound_token_backfilled")?.unwrap_or(0) == 1 {
+        return Ok(());
+    }
+    connection.execute(
+        "UPDATE runtime_events
+            SET inbound_token_id = json_extract(payload_json, '$.inboundToken.id'),
+                inbound_token_name = json_extract(payload_json, '$.inboundToken.name')
+          WHERE inbound_token_id IS NULL
+            AND instr(payload_json, '\"inboundToken\"') > 0
+            AND json_valid(payload_json)",
+        crate::database::params![],
+    )?;
+    if meta_exists {
+        set_meta(connection, "inbound_token_backfilled", 1)?;
     }
     Ok(())
 }
@@ -599,7 +632,7 @@ pub(super) fn mark_event_hourly_rollup_dirty(
     connection: &Connection,
     event: &RuntimeEvent,
 ) -> crate::database::Result<()> {
-    if event.kind == KIND_CLIENT && !event.is_in_flight() {
+    if matches!(event.kind.as_str(), KIND_CLIENT | KIND_UPSTREAM) && !event.is_in_flight() {
         mark_hourly_rollup_bucket(connection, hourly_bucket_start(event.timestamp))?;
     }
     Ok(())
@@ -609,13 +642,25 @@ pub(super) fn mark_request_hourly_rollups_dirty(
     connection: &Connection,
     request_id: &str,
 ) -> crate::database::Result<()> {
-    connection.execute(
-        "INSERT OR IGNORE INTO runtime_hourly_rollup_dirty(bucket_start)
-         SELECT DISTINCT (CAST(timestamp AS INTEGER) / 3600) * 3600
-         FROM runtime_events
-         WHERE request_id=?1 AND kind=?2 AND is_in_flight=0",
-        params![request_id, KIND_CLIENT],
+    let mut statement = connection.prepare(
+        "SELECT timestamp FROM runtime_events
+         WHERE request_id=?1 AND kind IN (?2,?3) AND is_in_flight=0",
     )?;
+    let timestamps = statement
+        .query_map(params![request_id, KIND_CLIENT, KIND_UPSTREAM], |row| {
+            row.get::<_, f64>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut buckets = std::collections::BTreeSet::new();
+    for ts in timestamps {
+        buckets.insert(hourly_bucket_start(ts));
+    }
+    for bucket in buckets {
+        connection.execute(
+            "INSERT OR IGNORE INTO runtime_hourly_rollup_dirty(bucket_start) VALUES(?1)",
+            params![bucket],
+        )?;
+    }
     set_meta(connection, "hourly_rollup_complete", 0)
 }
 
@@ -672,6 +717,8 @@ pub(super) struct HourlyRollupAccumulator {
     output_generation_tokens: i64,
     output_generation_ms: i64,
     output_generation_requests: i64,
+    token_accounting_semantics: Option<String>,
+    token_accounting_quality: Option<String>,
 }
 
 #[cfg(test)]
@@ -1036,6 +1083,25 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
             if request_purpose.as_deref() == Some("token_count") || !usage_present {
                 continue;
             }
+            if let Some(sem) = semantics.as_deref().filter(|s| !s.is_empty()) {
+                match accumulator.token_accounting_semantics.as_deref() {
+                    None => accumulator.token_accounting_semantics = Some(sem.to_owned()),
+                    Some(cur) if cur == "unknown" || sem == "unknown" => {
+                        accumulator.token_accounting_semantics = Some("unknown".into());
+                    }
+                    Some(cur) if cur == sem || cur == "mixed" => {}
+                    Some(_) => accumulator.token_accounting_semantics = Some("mixed".into()),
+                }
+            }
+            let row_quality = quality
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            match accumulator.token_accounting_quality.as_deref() {
+                None => accumulator.token_accounting_quality = Some(row_quality.to_owned()),
+                Some(cur) if cur == row_quality || cur == "mixed" => {}
+                Some(_) => accumulator.token_accounting_quality = Some("mixed".into()),
+            }
             accumulator.usage_present_requests =
                 accumulator.usage_present_requests.saturating_add(1);
             add_optional_token(
@@ -1114,7 +1180,7 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
             }
         }
     }
-    if accumulator.client_requests == 0 {
+    if accumulator.client_requests == 0 && accumulator.upstream_attempts == 0 {
         transaction.execute(
             "DELETE FROM runtime_hourly_rollups WHERE bucket_start=?1",
             params![bucket_start],
@@ -1138,12 +1204,12 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
                 cost_accounting_complete_requests,cost_unknown_accounting_requests,
                 cost_numerator,cost_priced_requests,cost_unpriced_requests,cost_unknown_requests,
                 cost_price_revision,output_generation_tokens,output_generation_ms,
-                output_generation_requests,updated_at
+                output_generation_requests,token_accounting_semantics,token_accounting_quality,updated_at
              ) VALUES(
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
                 ?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,
                 ?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,
-                ?48,?49,?50,?51,?52,?53,?54,?55)",
+                ?48,?49,?50,?51,?52,?53,?54,?55,?56,?57)",
             params![
                 bucket_start,
                 bucket_end,
@@ -1201,6 +1267,8 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
                 accumulator.output_generation_tokens,
                 accumulator.output_generation_ms,
                 accumulator.output_generation_requests,
+                accumulator.token_accounting_semantics.unwrap_or_default(),
+                accumulator.token_accounting_quality.unwrap_or_default(),
                 now(),
             ],
         )?;
@@ -1227,6 +1295,7 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
             meta_i64(&transaction, "history_generation")?.unwrap_or(0),
         )?;
         set_meta(&transaction, "hourly_rollup_complete", 1)?;
+        set_meta(&transaction, "hourly_rollup_failed", 0)?;
     }
     transaction.commit()?;
     Ok(dirty_exists)
@@ -1406,21 +1475,35 @@ pub(super) fn run_projection_maintenance_with_prices(
         }
     }
     if meta_i64(connection, "hourly_rollup_rebuild_requested")?.unwrap_or(0) != 0 {
-        let cursor = meta_i64(connection, "hourly_rollup_rebuild_cursor")?.unwrap_or(i64::MIN);
-        let next_bucket = connection.query_row(
-            "SELECT MIN((CAST(timestamp AS INTEGER) / 3600) * 3600)
+        let mut cursor = meta_i64(connection, "hourly_rollup_rebuild_cursor")?.unwrap_or(i64::MIN);
+        let mut reached_end = false;
+        for _ in 0..64 {
+            let min_ts_bound = if cursor == i64::MIN {
+                f64::NEG_INFINITY
+            } else {
+                (cursor.saturating_add(3_600)) as f64
+            };
+            let next_ts = connection.query_row(
+                "SELECT MIN(timestamp)
                  FROM runtime_events
                  WHERE is_in_flight=0 AND kind IN ('client','upstream')
-                   AND ((CAST(timestamp AS INTEGER) / 3600) * 3600) > ?1",
-            crate::database::params![cursor],
-            |row| row.get::<_, Option<i64>>(0),
-        )?;
-        if let Some(bucket_start) = next_bucket {
+                   AND timestamp >= ?1",
+                crate::database::params![min_ts_bound],
+                |row| row.get::<_, Option<f64>>(0),
+            )?;
+            let Some(ts) = next_ts else {
+                reached_end = true;
+                break;
+            };
+            let bucket_start = super::hourly_bucket_start(ts);
             mark_hourly_rollup_bucket(connection, bucket_start)?;
-            set_meta(connection, "hourly_rollup_rebuild_cursor", bucket_start)?;
-            return Ok(true);
+            cursor = bucket_start;
         }
-        set_meta(connection, "hourly_rollup_rebuild_requested", 0)?;
+        if reached_end {
+            set_meta(connection, "hourly_rollup_rebuild_requested", 0)?;
+        } else {
+            set_meta(connection, "hourly_rollup_rebuild_cursor", cursor)?;
+        }
         return Ok(true);
     }
     let dirty_bucket = connection

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::Value;
 use sumpter_core::config_store::ConfigDir;
@@ -75,7 +74,9 @@ pub(crate) async fn fetch_with_metadata(
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            sumpter_core::config::redact_url_userinfo_in_text(&error.without_url().to_string())
+        })?;
 
     let (models_dev_res, litellm_res) = tokio::join!(
         fetch_json(&client, &[MODELS_DEV_API_URL]),
@@ -153,12 +154,21 @@ async fn fetch_json(client: &reqwest::Client, urls: &[&str]) -> Result<(Value, S
             .await
         {
             Ok(response) if response.status() == StatusCode::OK => {
-                match read_bounded_bytes(response, MAX_PRICING_SOURCE_BYTES).await {
-                    Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                        Ok(value) => return Ok((value, (*url).to_string())),
-                        Err(error) => errors.push(format!("{url}: JSON {error}")),
-                    },
-                    Err(error) => errors.push(format!("{url}: {error}")),
+                // `send_catalog_request` 已按 12 MiB 上限完成缓冲，直接取回 Bytes 避免二次流拷贝。
+                match response.bytes().await {
+                    Ok(bytes) if bytes.len() <= MAX_PRICING_SOURCE_BYTES => {
+                        match serde_json::from_slice::<Value>(&bytes) {
+                            Ok(value) => return Ok((value, (*url).to_string())),
+                            Err(error) => errors.push(format!("{url}: JSON {error}")),
+                        }
+                    }
+                    Ok(_) => errors.push(format!("{url}: 响应体超过上限")),
+                    Err(error) => errors.push(format!(
+                        "{url}: {}",
+                        sumpter_core::config::redact_url_userinfo_in_text(
+                            &error.without_url().to_string()
+                        )
+                    )),
                 }
             }
             Ok(response) => errors.push(format!("{url}: HTTP {}", response.status())),
@@ -166,22 +176,6 @@ async fn fetch_json(client: &reqwest::Client, urls: &[&str]) -> Result<(Value, S
         }
     }
     Err(errors.join("；"))
-}
-
-async fn read_bounded_bytes(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("读取响应失败: {error}"))?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("响应过大(>{} MiB)", max_bytes / (1024 * 1024)));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// Merge baseline snapshot + secondary supplement (LiteLLM) + primary catalog (`models.dev`).

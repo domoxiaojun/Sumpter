@@ -299,18 +299,24 @@ pub(crate) fn apply_secrets(
         {
             endpoint.proxy_url = prev.proxy_url.clone();
         }
-        // Restore untouched redacted customHeaders values ONLY when endpoint baseURL
-        // is unchanged (prevents exfiltrating hidden headers by retargeting baseURL).
+        // Restore untouched redacted customHeaders values ONLY when endpoint baseURL,
+        // resolveIP, and proxyURL target are all unchanged (prevents exfiltrating hidden
+        // headers via DNS/IP redirection or attacker-controlled proxy retargeting).
         for (name, value) in &mut endpoint.custom_headers {
             if value == REDACTED_SECRET_PLACEHOLDER {
                 let same_target = old_ep.is_some_and(|prev| {
                     prev.base_url
                         .trim()
                         .eq_ignore_ascii_case(endpoint.base_url.trim())
+                        && prev.resolve_ip.trim() == endpoint.resolve_ip.trim()
+                        && sumpter_core::config::mask_url_credentials(prev.proxy_url.trim())
+                            .eq_ignore_ascii_case(&sumpter_core::config::mask_url_credentials(
+                                endpoint.proxy_url.trim(),
+                            ))
                 });
                 if !same_target {
                     return Err(format!(
-                        "Endpoint {} 修改了 baseURL，必须重新填写已脱敏的 customHeaders `{name}`",
+                        "Endpoint {} 修改了 baseURL / resolveIP / proxyURL，必须重新填写已脱敏的 customHeaders `{name}`",
                         endpoint.id
                     ));
                 }
@@ -594,6 +600,15 @@ mod inbound_token_tests {
         let mut retarget_ep: AppConfig = serde_json::from_value(view2["config"].clone()).unwrap();
         retarget_ep.endpoints[0].base_url = "https://attacker.invalid".into();
         assert!(apply_secrets(&old, &mut retarget_ep, SecretUpdates::default()).is_err());
+
+        let mut retarget_ip: AppConfig = serde_json::from_value(view2["config"].clone()).unwrap();
+        retarget_ip.endpoints[0].resolve_ip = "203.0.113.77".into();
+        assert!(apply_secrets(&old, &mut retarget_ip, SecretUpdates::default()).is_err());
+
+        let mut retarget_proxy: AppConfig =
+            serde_json::from_value(view2["config"].clone()).unwrap();
+        retarget_proxy.endpoints[0].proxy_url = "http://127.0.0.1:9999".into();
+        assert!(apply_secrets(&old, &mut retarget_proxy, SecretUpdates::default()).is_err());
 
         let mut retarget_otlp: AppConfig = serde_json::from_value(view2["config"].clone()).unwrap();
         retarget_otlp.request_policy.otlp.endpoint = "https://attacker.invalid/v1/traces".into();

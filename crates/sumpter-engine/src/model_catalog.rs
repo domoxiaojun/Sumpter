@@ -952,13 +952,15 @@ pub(crate) async fn send_catalog_request(
         response,
         if scope == "public-pricing" {
             12 * 1024 * 1024
+        } else if scope == "public-metadata" {
+            MAX_METADATA_BYTES
         } else {
             MAX_MODEL_CATALOG_BYTES
         },
     )
     .await?;
     if let Some(validator) = validator
-        && serde_json::from_slice::<Value>(&body).is_ok()
+        && serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_ok()
     {
         let mut cache = conditional_catalogs().lock().unwrap();
         cache.retain(|_, entry| entry.at.elapsed() < Duration::from_secs(25 * 3600));
@@ -1023,6 +1025,9 @@ impl ModelCatalogScheduler {
                 current.remote_metadata.codex_revision = revision;
                 current.remote_metadata.models_revision =
                     revision_for(&dir, "models.json").unwrap_or(1);
+                if current.remote_metadata.source.is_empty() {
+                    current.remote_metadata.source = "cache".into();
+                }
             }
             if let Ok(bytes) = dir.load_model_catalog("models.json")
                 && bytes.len() <= MAX_METADATA_BYTES
@@ -1033,6 +1038,9 @@ impl ModelCatalogScheduler {
             {
                 current.remote_metadata.models_revision =
                     revision_for(&dir, "models.json").unwrap_or(1);
+                if current.remote_metadata.source.is_empty() {
+                    current.remote_metadata.source = "cache".into();
+                }
             }
             if let Some(cached) = crate::official_pricing_sync::load_cached_official_pricing(&dir) {
                 let _ = engine.runtime_sync_official_pricing(
@@ -1339,13 +1347,17 @@ async fn refresh_remote_metadata(dir: Option<ConfigDir>) -> RemoteMetadataStatus
             errors.push("公共模型数量异常减少，保留上次结果".into());
         } else if let Err(error) = replace_provider_metadata(&payload) {
             errors.push(format!("models.json: {error}"));
-        } else if let Some(dir) = &dir {
-            if let Err(error) = persist_metadata(dir, "models.json", &payload).await {
-                errors.push(format!("models.json 缓存失败: {error}"));
+        } else {
+            status.source = source;
+            status.updated_at = unix_timestamp();
+            if let Some(dir) = &dir {
+                if let Err(error) = persist_metadata(dir, "models.json", &payload).await {
+                    errors.push(format!("models.json 缓存失败: {error}"));
+                } else {
+                    status.models_revision = revision_for(dir, "models.json").unwrap_or(1);
+                }
             } else {
-                status.models_revision = revision_for(dir, "models.json").unwrap_or(1);
-                status.source = source;
-                status.updated_at = unix_timestamp();
+                status.models_revision = status.models_revision.max(1);
             }
         }
     } else if let Err(error) = models {

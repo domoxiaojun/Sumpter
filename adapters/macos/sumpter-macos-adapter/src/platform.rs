@@ -53,10 +53,23 @@ impl Platform {
             return false;
         }
         let Some(query) = query else { return false };
-        query.split('&').any(|pair| {
-            pair.split_once('=')
-                .is_some_and(|(key, value)| key == "token" && value == self.control_token)
-        })
+        let expected = self.control_token.as_bytes();
+        let mut matched = false;
+        for pair in query.split('&') {
+            if let Some((key, value)) = pair.split_once('=')
+                && key == "token"
+            {
+                let value = value.as_bytes();
+                if value.len() == expected.len() {
+                    let mut diff = 0u8;
+                    for (&a, &b) in value.iter().zip(expected.iter()) {
+                        diff |= a ^ b;
+                    }
+                    matched |= diff == 0;
+                }
+            }
+        }
+        matched
     }
 
     fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
@@ -333,6 +346,11 @@ impl Platform {
         request: PlatformRequest,
         engine: Arc<dyn EngineCapabilities>,
     ) -> Response {
+        // 配置热重载仅允许本机环回对端触发（无 SocketAddr 的进程内测试保持兼容），
+        // 阻止 0.0.0.0 数据面上的外部对端触发配置重载。
+        if request.remote_ip.is_some_and(|ip| !ip.is_loopback()) {
+            return forbidden_response();
+        }
         let query_owned = Self::request_query(&request).map(str::to_owned);
         let query = query_owned.as_deref();
         if !self.query_token_ok(query) {

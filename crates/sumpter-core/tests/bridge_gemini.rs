@@ -888,4 +888,83 @@ fn anthropic_thinking_budget_maps_to_gemini_thinking_config() {
         body["generationConfig"]["thinkingConfig"],
         json!({"thinkingBudget": 6000, "includeThoughts": true})
     );
+    let interaction =
+        sumpter_core::bridge_gemini::make_interaction(&body, "gemini-2.5-pro", None).unwrap();
+    assert_eq!(
+        interaction["generation_config"]["thinking_level"],
+        json!("medium")
+    );
+    assert_eq!(
+        interaction["generation_config"]["thinking_summaries"],
+        json!("auto")
+    );
+}
+
+#[test]
+fn gemini_split_usage_frames_and_nested_cache_creation_do_not_double_or_under_count() {
+    use sumpter_core::bridge::SseBridge;
+    // 1. GeminiStreamBridge: frame 1 reports promptTokenCount=1000, frame 2 reports cachedContentTokenCount=900 only.
+    let mut stream_bridge =
+        GeminiStreamBridge::new("msg_g1".into(), "gemini-2.5-pro".into(), false);
+    let mut out = Vec::new();
+    out.extend(stream_bridge.feed(
+        br#"data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":1000,"toolUsePromptTokenCount":50}}"#,
+    ));
+    out.extend(stream_bridge.feed(b"\n\n"));
+    out.extend(stream_bridge.feed(
+        br#"data: {"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}],"usageMetadata":{"cachedContentTokenCount":900,"candidatesTokenCount":20}}"#,
+    ));
+    out.extend(stream_bridge.feed(b"\n\n"));
+    out.extend(stream_bridge.finish());
+    let rendered: Value = serde_json::from_slice(&out).unwrap();
+    // Fresh input = (1000 + 50) - 900 = 150 (NOT 1050 + 900!).
+    assert_eq!(rendered["usage"]["input_tokens"], 150);
+    assert_eq!(rendered["usage"]["cache_read_input_tokens"], 900);
+    assert_eq!(rendered["usage"]["output_tokens"], 20);
+
+    // 2. GeminiClientBridge: nested usage.cache_creation + initial content_block_start text.
+    let mut client_bridge = GeminiClientBridge::new("gemini-2.5-pro".into(), false);
+    let mut client_out = Vec::new();
+    for ev in [
+        json!({"type": "message_start", "message": {"model": "claude-sonnet-4-6", "usage": {"input_tokens": 100, "cache_read_input_tokens": 200, "cache_creation": {"ephemeral_5m_input_tokens": 300}}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ""}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ] {
+        client_out.extend(client_bridge.feed(format!("data: {ev}\n\n").as_bytes()));
+    }
+    let gem_resp: Value = serde_json::from_slice(&client_out).unwrap();
+    assert_eq!(
+        gem_resp["candidates"][0]["content"]["parts"][0]["text"],
+        "hello"
+    );
+    assert_eq!(gem_resp["usageMetadata"]["promptTokenCount"], 600);
+    assert_eq!(gem_resp["usageMetadata"]["cachedContentTokenCount"], 200);
+    assert_eq!(gem_resp["usageMetadata"]["candidatesTokenCount"], 5);
+
+    // 3. interaction_to_anthropic ignores null optional fields and rejects non-image MIME.
+    let null_cfg = json!({
+        "model": "gemini-2.5-pro",
+        "store": false,
+        "input": "hi",
+        "system_instruction": null,
+        "tools": [{"type": "function", "name": "ping", "parameters": null}],
+        "generation_config": {"max_output_tokens": null, "temperature": null}
+    });
+    let converted =
+        sumpter_core::bridge_gemini::interaction_to_anthropic(&null_cfg, "gemini-2.5-pro").unwrap();
+    assert_eq!(converted["max_tokens"], 32000);
+    assert!(converted.get("system").is_none());
+    assert_eq!(converted["tools"][0]["input_schema"]["type"], "object");
+
+    let bad_mime = json!({
+        "model": "gemini-2.5-pro",
+        "store": false,
+        "input": [{"type": "image", "mime_type": "application/pdf", "data": "AAAA"}]
+    });
+    assert!(
+        sumpter_core::bridge_gemini::interaction_to_anthropic(&bad_mime, "gemini-2.5-pro").is_err()
+    );
 }

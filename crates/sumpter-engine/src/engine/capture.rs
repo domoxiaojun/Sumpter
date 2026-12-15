@@ -498,6 +498,48 @@ impl Engine {
         serde_json::to_vec(&record).map(Some)
     }
 
+    /// 默认管理端详情视图：保持 `DiagnosticRequestCapture` 结构不变（供 SwiftUI Codable 与 WebUI
+    /// 报文检查器直接渲染），但默认脱敏全部鉴权头、配置的 `customHeaders`/`otlp.headers`、URL 查询密钥
+    /// 与错误文本中的凭据；仅当调用方显式传递 `privacy=raw&confirmRaw=true` 时才返回未脱敏头。
+    pub fn diagnostic_capture_detail_redacted_json(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        let Some(mut record) = self.diagnostic_capture_detail(request_id) else {
+            return Ok(None);
+        };
+        let extra_headers = self.configured_sensitive_header_names();
+        let redact_headers = |headers: &mut Vec<sumpter_core::events::DiagnosticHeader>| {
+            for h in headers {
+                let lower = h.name.trim().to_ascii_lowercase();
+                if crate::diagnostic_redaction::sensitive_header_name(&h.name)
+                    || extra_headers.contains(&lower)
+                {
+                    h.value = "[REDACTED]".into();
+                } else {
+                    h.value = crate::diagnostic_redaction::redact_text_secrets(
+                        &crate::diagnostic_redaction::redact_url_query(&h.value),
+                    );
+                }
+            }
+        };
+        record.path = crate::diagnostic_redaction::redact_url_query(&record.path);
+        redact_headers(&mut record.inbound_headers);
+        if let Some(detail) = &mut record.failure_detail {
+            *detail = crate::diagnostic_redaction::redact_text_secrets(detail);
+        }
+        for attempt in &mut record.attempts {
+            attempt.outbound_url =
+                crate::diagnostic_redaction::redact_url_query(&attempt.outbound_url);
+            redact_headers(&mut attempt.outbound_headers);
+            redact_headers(&mut attempt.response_headers);
+            if let Some(error) = &mut attempt.error {
+                *error = crate::diagnostic_redaction::redact_text_secrets(error);
+            }
+        }
+        serde_json::to_vec(&record).map(Some)
+    }
+
     /// 以记录为单位遍历当前捕获快照。调用方可以在每条记录后把字节写入
     /// 背压流，因此不会把整个 512 MiB 捕获再次聚合到一个 `Vec`。锁会在
     /// 克隆 Arc 正文句柄后释放；慢下载与脱敏不会阻塞捕获写入。

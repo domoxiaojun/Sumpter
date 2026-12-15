@@ -1,9 +1,9 @@
 use super::{
-    AnalyticsAggregate, Arc, BTreeSet, Connection, Duration, HashSet, Inner, KIND_CLIENT,
-    KIND_NOTIFY, KIND_UPSTREAM, OpenFlags, Path, PathBuf, RuntimeChange, RuntimeCounters,
-    RuntimeEvent, RuntimeSnapshot, SessionMutation, Value, build_project_keys,
-    build_request_endpoints, client_key, dimension_value, json, mark_request_hourly_rollups_dirty,
-    meta_i64, now, params, project_key, refresh_cached_storage, set_meta,
+    AnalyticsAggregate, Arc, BTreeSet, Connection, HashSet, Inner, KIND_CLIENT, KIND_NOTIFY,
+    KIND_UPSTREAM, OpenFlags, Path, PathBuf, RuntimeChange, RuntimeCounters, RuntimeEvent,
+    RuntimeSnapshot, SessionMutation, Value, build_project_keys, build_request_endpoints,
+    client_key, dimension_value, json, mark_request_hourly_rollups_dirty, meta_i64, now, params,
+    project_key, refresh_cached_storage, set_meta,
 };
 
 pub(super) fn decode_runtime_event(payload: &str) -> crate::database::Result<RuntimeEvent> {
@@ -261,15 +261,7 @@ pub(super) fn export_session_json(
 }
 
 pub(super) fn read_connection(path: &Path) -> Result<Connection, String> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| e.to_string())?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    connection
-        .execute_batch("PRAGMA foreign_keys = ON; PRAGMA cache_size = -2048;")
-        .map_err(|e| e.to_string())?;
-    Ok(connection)
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())
 }
 
 pub(super) fn load_snapshot(connection: &Connection) -> Result<RuntimeSnapshot, String> {

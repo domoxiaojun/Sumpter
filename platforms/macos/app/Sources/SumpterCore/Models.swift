@@ -175,7 +175,15 @@ public struct UserAgentSettings: Codable, Equatable, Sendable, Hashable {
             case .gemini: rule = gemini
             }
             let value = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallback = proto == .openaiResponses ? "codex_cli_rs/0.5.0" : "claude-cli/2.1.220 (external, cli)"
+            let fallback: String
+            switch proto {
+            case .anthropic:
+                fallback = "claude-cli/2.1.220 (external, cli)"
+            case .openai, .openaiResponses:
+                fallback = "codex_cli_rs/0.5.0"
+            case .gemini:
+                fallback = "google-genai-sdk/1.82.0 gl-go/go1.28-20261207-RC00 cl/1038649476 +747bcf6f41 X:fieldtrack,boringcrypto,nogolistexportnewformat,noruntimecgopurego"
+            }
             let agent = value.isEmpty ? fallback : value
             if !agents.contains(agent) { agents.append(agent) }
         }
@@ -344,6 +352,11 @@ public struct ListenerConfig: Codable, Equatable, Sendable {
     public var clientIdentity: ClientIdentitySettings?
     public var tls: ListenerTLSConfig?
     public var httpsPort: Int? { tls?.enabled == true ? tls?.port : nil }
+
+    /// 监听绑定目标（host / port / tls）是否相同；仅鉴权 Token、CIDR 或客户端识别变更时无需重启 sidecar。
+    public func hasSameBindTarget(as other: ListenerConfig) -> Bool {
+        host == other.host && port == other.port && tls == other.tls
+    }
     public var host: String
     public var port: Int
     public var allowedCIDRs: [String]
@@ -586,6 +599,7 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
     public var source: String
     public var status: String
     public var error: String
+    public var attemptedAt: String
     public var updatedAt: String
 
     enum CodingKeys: String, CodingKey {
@@ -593,6 +607,7 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
         case source
         case status
         case error
+        case attemptedAt
         case updatedAt
     }
 
@@ -601,12 +616,14 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
         source: String = "",
         status: String = "",
         error: String = "",
+        attemptedAt: String = "",
         updatedAt: String = ""
     ) {
         self.models = Self.deduplicatedModels(models)
         self.source = source
         self.status = status
         self.error = error
+        self.attemptedAt = attemptedAt
         self.updatedAt = updatedAt
     }
 
@@ -618,7 +635,29 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
         source = try keyed.decodeIfPresent(String.self, forKey: .source) ?? ""
         status = try keyed.decodeIfPresent(String.self, forKey: .status) ?? ""
         error = try keyed.decodeIfPresent(String.self, forKey: .error) ?? ""
+        attemptedAt = try keyed.decodeIfPresent(String.self, forKey: .attemptedAt) ?? ""
         updatedAt = try keyed.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+    }
+
+    /// 将后台目录同步写入的 Unix 秒字符串格式化为本地可读时间，已格式化的字符串原样返回。
+    public static func formatTimestamp(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2e }),
+              let seconds = Double(trimmed),
+              seconds.isFinite,
+              seconds > 0 else {
+            return trimmed
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    /// 优先展示最近成功更新时间，尚未成功过时回退展示最近尝试时间。
+    public var displayTimestamp: String {
+        Self.formatTimestamp(updatedAt.isEmpty ? attemptedAt : updatedAt)
     }
 
     /// 供应商目录偶尔会重复返回同一个模型，或在模型名两侧带空格。
@@ -639,7 +678,7 @@ public struct ModelCatalog: Codable, Equatable, Hashable, Sendable {
     }
 
     public var isEmpty: Bool {
-        models.isEmpty && source.isEmpty && status.isEmpty && error.isEmpty && updatedAt.isEmpty
+        models.isEmpty && source.isEmpty && status.isEmpty && error.isEmpty && attemptedAt.isEmpty && updatedAt.isEmpty
     }
 }
 
@@ -995,6 +1034,7 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
         "trailer",
         "upgrade",
         "proxy-connection",
+        "proxy-authenticate",
         "proxy-authorization",
         "authorization",
         "x-api-key",
@@ -1009,7 +1049,9 @@ public struct Endpoint: Codable, Equatable, Sendable, Identifiable {
 
     public static func isForbiddenCustomHeader(_ name: String) -> Bool {
         let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return forbiddenCustomHeaderNames.contains(normalized)
+        return normalized.hasPrefix("sec-websocket-")
+            || normalized.hasPrefix("x-sumpter-")
+            || forbiddenCustomHeaderNames.contains(normalized)
     }
 
     public static func isValidHeaderName(_ name: String) -> Bool {

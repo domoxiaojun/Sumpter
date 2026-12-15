@@ -193,9 +193,10 @@ fn axum_transport_error_kind(error: axum::Error) -> &'static str {
         .unwrap_or("transport_error")
 }
 
-pub(super) async fn relay_native_websocket(
+pub(super) async fn relay_native_websocket_with_graceful(
     socket: WebSocket,
     upstream: NativeWebSocket,
+    graceful_shutdown: tokio_util::sync::CancellationToken,
     shutdown: tokio_util::sync::CancellationToken,
     idle_timeout: Option<Duration>,
     first_message_timeout: Duration,
@@ -263,6 +264,20 @@ pub(super) async fn relay_native_websocket(
     tokio::select! {
         biased;
         _ = shutdown.cancelled() => counters.record_transport_error("server_shutdown", "server", "server_shutdown"),
+        _ = async {
+            graceful_shutdown.cancelled().await;
+            while counters
+                .requests
+                .lock()
+                .unwrap()
+                .summary()
+                .has_unfinished_requests()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            counters.set_closed_by("server");
+            close_both(&client_queue, &upstream_queue, 1001).await;
+        } => {},
         _ = cancellation.cancelled() => {},
         _ = counters.terminated.cancelled() => {},
         _ = async {

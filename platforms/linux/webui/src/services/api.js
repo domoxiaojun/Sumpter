@@ -81,6 +81,7 @@ const FORBIDDEN_CUSTOM_HEADERS = new Set([
   'trailer',
   'upgrade',
   'proxy-connection',
+  'proxy-authenticate',
   'proxy-authorization',
   'authorization',
   'x-api-key',
@@ -94,7 +95,10 @@ const FORBIDDEN_CUSTOM_HEADERS = new Set([
 ]);
 
 export function isForbiddenCustomHeader(name) {
-  return FORBIDDEN_CUSTOM_HEADERS.has(String(name ?? '').trim().toLowerCase());
+  const normalized = String(name ?? '').trim().toLowerCase();
+  return normalized.startsWith('sec-websocket-')
+    || normalized.startsWith('x-sumpter-')
+    || FORBIDDEN_CUSTOM_HEADERS.has(normalized);
 }
 
 function isValidHeaderName(name) {

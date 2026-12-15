@@ -1051,6 +1051,7 @@ impl StoreState {
 struct Inner {
     path: PathBuf,
     sender: mpsc::SyncSender<Command>,
+    overflow_completions: Mutex<VecDeque<WriteMessage>>,
     state: Mutex<StoreState>,
     pending_events: AtomicUsize,
     pending_bytes: AtomicUsize,

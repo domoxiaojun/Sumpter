@@ -371,6 +371,7 @@ extension AppModel {
                 source: source,
                 status: "已获取",
                 error: "",
+                attemptedAt: stamp,
                 updatedAt: stamp
             )
         }
@@ -384,7 +385,7 @@ extension AppModel {
                 let location = try Self.locate(endpointID: endpointID, in: config)
                 config.endpoints[location.endpoint].catalog.status = "获取失败"
                 config.endpoints[location.endpoint].catalog.error = message
-                config.endpoints[location.endpoint].catalog.updatedAt = modelCatalogTimestamp()
+                config.endpoints[location.endpoint].catalog.attemptedAt = modelCatalogTimestamp()
             }
         } catch {
             lastError = "\(error)"

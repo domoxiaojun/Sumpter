@@ -112,6 +112,10 @@ pub struct Model {
     pub output_generation_ms: i64,
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub output_generation_requests: i64,
+    #[sea_orm(column_type = "Text", default_value = "")]
+    pub token_accounting_semantics: String,
+    #[sea_orm(column_type = "Text", default_value = "")]
+    pub token_accounting_quality: String,
     #[sea_orm(column_type = "Double", default_value = 0)]
     pub updated_at: f64,
 }

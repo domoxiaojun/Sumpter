@@ -126,6 +126,26 @@ pub fn make_interaction(
             config["thinking_level"] = json!(level);
         }
         config["thinking_summaries"] = json!("auto");
+    } else if let Some(thinking_cfg) = g.get("thinkingConfig").and_then(Value::as_object) {
+        if let Some(budget) = thinking_cfg
+            .get("thinkingBudget")
+            .and_then(Value::as_i64)
+            .filter(|&b| b > 0)
+        {
+            let level = if budget <= 2048 {
+                "low"
+            } else if budget <= 8192 {
+                "medium"
+            } else if budget <= 16_384 {
+                "high"
+            } else {
+                "xhigh"
+            };
+            config["thinking_level"] = json!(level);
+        }
+        if thinking_cfg.get("includeThoughts").and_then(Value::as_bool) == Some(true) {
+            config["thinking_summaries"] = json!("auto");
+        }
     }
     if config != json!({}) {
         out["generation_config"] = config;
@@ -142,10 +162,30 @@ fn blocks(content: &Value) -> Result<Vec<Value>, TranslationError> {
     }
     let mut out = vec![];
     for item in content.as_array().ok_or_else(|| unsupported("content"))? {
-        match item["type"].as_str(){
-            Some("text") if item["text"].is_string()=>out.push(json!({"type":"text","text":item["text"]})),
-            Some("image") if item["data"].is_string() && item["mime_type"].is_string()=>out.push(json!({"type":"image","source":{"type":"base64","media_type":item["mime_type"],"data":item["data"]}})),
-            _=>return Err(unsupported("content.type")),
+        match item["type"].as_str() {
+            Some("text") if item["text"].is_string() => {
+                out.push(json!({"type":"text","text":item["text"]}))
+            }
+            Some("image") if item["data"].is_string() && item["mime_type"].is_string() => {
+                let mime = item["mime_type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(
+                    mime.as_str(),
+                    "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+                ) {
+                    return Err(TranslationError::UnsupportedContentBlock(format!(
+                        "image/{mime}"
+                    )));
+                }
+                out.push(json!({
+                    "type":"image",
+                    "source":{"type":"base64","media_type":mime,"data":item["data"]},
+                }));
+            }
+            _ => return Err(unsupported("content.type")),
         }
     }
     Ok(out)
@@ -216,31 +256,71 @@ pub fn interaction_to_anthropic(body: &Value, model: &str) -> Result<Value, Tran
     }
     let mut out =
         json!({"model":bare_model(model),"messages":messages,"stream":true,"max_tokens":32000});
-    if let Some(system) = body.get("system_instruction") {
+    if let Some(system) = body.get("system_instruction").filter(|v| !v.is_null()) {
+        if !system.is_string() && !system.is_array() {
+            return Err(unsupported("system_instruction"));
+        }
         out["system"] = system.clone();
     }
-    if let Some(tools) = body.get("tools") {
+    if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
         let mut mapped = vec![];
         for tool in tools.as_array().ok_or_else(|| unsupported("tools"))? {
             if tool["type"] != "function" || !tool["name"].is_string() {
                 return Err(unsupported("tools.type"));
             }
-            let mut t = json!({"name":tool["name"],"input_schema":tool.get("parameters").cloned().unwrap_or_else(||json!({"type":"object"}))});
-            if let Some(desc) = tool.get("description") {
+            let raw_params = tool.get("parameters").filter(|v| !v.is_null());
+            if raw_params.is_some_and(|v| !v.is_object()) {
+                return Err(unsupported("tools.parameters"));
+            }
+            let schema = raw_params
+                .map(|p| {
+                    crate::schema_normalize::normalize_schema(
+                        p,
+                        crate::schema_normalize::SchemaTarget::Standard,
+                    )
+                })
+                .unwrap_or_else(|| json!({"type":"object","properties":{}}));
+            let mut t = json!({"name":tool["name"],"input_schema":schema});
+            if let Some(desc) = tool.get("description").filter(|v| !v.is_null()) {
+                if !desc.is_string() {
+                    return Err(unsupported("tools.description"));
+                }
                 t["description"] = desc.clone();
             }
             mapped.push(t);
         }
         out["tools"] = Value::Array(mapped);
     }
-    if let Some(g) = body.get("generation_config") {
+    if let Some(g) = body.get("generation_config").filter(|v| !v.is_null()) {
         for (key, v) in g
             .as_object()
             .ok_or_else(|| unsupported("generation_config"))?
         {
+            if v.is_null() {
+                continue;
+            }
             match key.as_str() {
-                "temperature" | "top_p" | "stop_sequences" => out[key] = v.clone(),
-                "max_output_tokens" => out["max_tokens"] = v.clone(),
+                "temperature" | "top_p" => {
+                    if !v.as_f64().is_some_and(f64::is_finite) {
+                        return Err(unsupported(key));
+                    }
+                    out[key] = v.clone();
+                }
+                "stop_sequences" => {
+                    if !v
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string))
+                    {
+                        return Err(unsupported(key));
+                    }
+                    out[key] = v.clone();
+                }
+                "max_output_tokens" => {
+                    if !v.as_i64().is_some_and(|n| n > 0) {
+                        return Err(unsupported(key));
+                    }
+                    out["max_tokens"] = v.clone();
+                }
                 "thinking_level"
                     if matches!(
                         v.as_str(),
@@ -266,7 +346,7 @@ pub fn interaction_to_anthropic(body: &Value, model: &str) -> Result<Value, Tran
             }
         }
     }
-    if let Some(fmt) = body.get("response_format") {
+    if let Some(fmt) = body.get("response_format").filter(|v| !v.is_null()) {
         if fmt["type"] != "text"
             || fmt["mime_type"] != "application/json"
             || !fmt["schema"].is_object()

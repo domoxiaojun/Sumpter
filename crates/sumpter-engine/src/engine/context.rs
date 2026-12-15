@@ -225,11 +225,28 @@ pub(super) fn matched_inbound_token(
     listener.matched_inbound_token(headers)
 }
 
+pub(super) fn matched_inbound_token_ws(
+    headers: &[(String, String)],
+    listener: &sumpter_core::config::ListenerConfig,
+) -> Option<sumpter_core::config::InboundTokenIdentity> {
+    listener.matched_inbound_token_with_ws(headers, true)
+}
+
 pub(super) fn inbound_auth_ok(
     headers: &[(String, String)],
     listener: &sumpter_core::config::ListenerConfig,
 ) -> bool {
     let identity = matched_inbound_token(headers, listener);
+    let _ = INBOUND_REQUEST_CONTEXT
+        .try_with(|context| context.borrow_mut().inbound_token = identity.clone());
+    identity.is_some()
+}
+
+pub(super) fn inbound_auth_ok_ws(
+    headers: &[(String, String)],
+    listener: &sumpter_core::config::ListenerConfig,
+) -> bool {
+    let identity = matched_inbound_token_ws(headers, listener);
     let _ = INBOUND_REQUEST_CONTEXT
         .try_with(|context| context.borrow_mut().inbound_token = identity.clone());
     identity.is_some()

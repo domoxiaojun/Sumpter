@@ -448,7 +448,6 @@ struct AnalyticsDimensions {
 
 #[derive(Debug, Clone)]
 struct EndpointProjectionRow {
-    seq: i64,
     request_id: Option<String>,
     outcome: Option<String>,
     endpoint_id: Option<String>,
@@ -470,48 +469,6 @@ struct EndpointProjectionRow {
     processed_total_tokens: Option<i64>,
     token_accounting_semantics: Option<String>,
     token_accounting_quality: Option<String>,
-}
-
-fn load_endpoint_projection_rows(
-    transaction: &Transaction<'_>,
-    builder: &SqlFilter,
-) -> QueryResult<Vec<EndpointProjectionRow>> {
-    let sql = format!(
-        "SELECT seq,request_id,outcome,endpoint_id,endpoint_name,failover,duration_ms,ttfb_ms,upstream_duration_ms,upstream_ttfb_ms,\
-                request_purpose,usage_present,input_tokens,output_tokens,cache_read_input_tokens,\
-                cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
-                processed_input_tokens,processed_total_tokens,token_accounting_semantics,\
-                token_accounting_quality,output_span_ms,output_speed_tokens FROM runtime_events{} ORDER BY seq ASC",
-        builder.where_sql()
-    );
-    let mut statement = transaction.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(builder.values.iter()), |row| {
-        Ok(EndpointProjectionRow {
-            seq: row.get(0)?,
-            request_id: row.get(1)?,
-            outcome: row.get(2)?,
-            endpoint_id: row.get(3)?,
-            endpoint_name: row.get(4)?,
-            failover: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-            duration_ms: row.get(6)?,
-            ttfb_ms: row.get(7)?,
-            output_span_ms: row.get(22)?,
-            request_purpose: row.get(10)?,
-            usage_present: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-            input_tokens: row.get(12)?,
-            output_tokens: row.get(13)?,
-            cache_read_input_tokens: row.get(14)?,
-            cache_creation_input_tokens: row.get(15)?,
-            reasoning_tokens: row.get(16)?,
-            uncached_input_tokens: row.get(17)?,
-            processed_input_tokens: row.get(18)?,
-            processed_total_tokens: row.get(19)?,
-            token_accounting_semantics: row.get(20)?,
-            token_accounting_quality: row.get(21)?,
-            output_speed_tokens: row.get(23)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 #[derive(Default)]
@@ -626,59 +583,127 @@ fn endpoint_dimensions(
     client_builder: &SqlFilter,
     upstream_builder: &SqlFilter,
 ) -> QueryResult<Vec<AnalyticsDimensionRow>> {
-    let clients = load_endpoint_projection_rows(transaction, client_builder)?;
-    let upstreams = load_endpoint_projection_rows(transaction, upstream_builder)?;
-    let mut by_request = HashMap::<String, Vec<&EndpointProjectionRow>>::new();
-    for row in &upstreams {
-        if let Some(request_id) = row.request_id.as_ref() {
-            by_request.entry(request_id.clone()).or_default().push(row);
+    let mut accumulators = BTreeMap::<String, EndpointAccumulator>::new();
+    let mut labels = Vec::<String>::new();
+    let mut label_ids = HashMap::<String, usize>::new();
+    // (succeeded, max_seq, Option<label_idx>) — 流式归约每个 request_id 的胜出上游 attempt，
+    // 无需把几十万条 24 列原始行整批驻留内存。
+    let mut winning_by_request = HashMap::<String, (bool, i64, Option<usize>)>::new();
+
+    {
+        let upstream_sql = format!(
+            "SELECT seq,request_id,outcome,endpoint_id,endpoint_name,COALESCE(failover,0) \
+             FROM runtime_events{} ORDER BY seq ASC",
+            upstream_builder.where_sql()
+        );
+        let mut statement = transaction.prepare(&upstream_sql)?;
+        let mut rows = statement.query(params_from_iter(upstream_builder.values.iter()))?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let request_id: Option<String> = row.get(1)?;
+            let outcome: Option<String> = row.get(2)?;
+            let endpoint_id: Option<String> = row.get(3)?;
+            let endpoint_name: Option<String> = row.get(4)?;
+            let failover: i64 = row.get(5)?;
+            let label = endpoint_id
+                .as_ref()
+                .map(|id| endpoint_name.unwrap_or_else(|| id.clone()));
+            let label_idx = if let Some(ref lbl) = label {
+                let acc = accumulators.entry(lbl.clone()).or_default();
+                acc.attempts = acc.attempts.saturating_add(1);
+                match outcome.as_deref() {
+                    Some("succeeded") => acc.successes = acc.successes.saturating_add(1),
+                    Some("failed") => acc.failures = acc.failures.saturating_add(1),
+                    Some("cancelled") => acc.cancelled = acc.cancelled.saturating_add(1),
+                    _ => {}
+                }
+                acc.failovers = acc.failovers.saturating_add(i64::from(failover != 0));
+                if let Some(&idx) = label_ids.get(lbl) {
+                    Some(idx)
+                } else {
+                    let idx = labels.len();
+                    labels.push(lbl.clone());
+                    label_ids.insert(lbl.clone(), idx);
+                    Some(idx)
+                }
+            } else {
+                None
+            };
+            if let Some(req_id) = request_id {
+                let succeeded = outcome.as_deref() == Some("succeeded");
+                winning_by_request
+                    .entry(req_id)
+                    .and_modify(|cur| {
+                        if (succeeded && !cur.0) || (succeeded == cur.0 && seq >= cur.1) {
+                            *cur = (succeeded, seq, label_idx);
+                        }
+                    })
+                    .or_insert((succeeded, seq, label_idx));
+            }
         }
     }
-    let mut accumulators = BTreeMap::<String, EndpointAccumulator>::new();
-    for row in &upstreams {
-        let Some(label) = endpoint_label(row) else {
-            continue;
-        };
-        accumulators.entry(label).or_default().add_attempt(row);
-    }
-    for row in &clients {
-        let Some(request_id) = row.request_id.as_ref() else {
-            // A client row with its own endpoint_id is already a confirmed
-            // association. Rows without either endpoint metadata or an
-            // upstream attempt (for example pre-routing 401s) are omitted.
-            let Some(label) = endpoint_label(row) else {
+
+    {
+        let client_sql = format!(
+            "SELECT request_id,outcome,endpoint_id,endpoint_name,COALESCE(failover,0),\
+                    duration_ms,ttfb_ms,request_purpose,COALESCE(usage_present,0),\
+                    input_tokens,output_tokens,cache_read_input_tokens,\
+                    cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
+                    processed_input_tokens,processed_total_tokens,token_accounting_semantics,\
+                    token_accounting_quality,output_span_ms,output_speed_tokens \
+             FROM runtime_events{} ORDER BY seq ASC",
+            client_builder.where_sql()
+        );
+        let mut statement = transaction.prepare(&client_sql)?;
+        let mut rows = statement.query(params_from_iter(client_builder.values.iter()))?;
+        while let Some(row) = rows.next()? {
+            let crow = EndpointProjectionRow {
+                request_id: row.get(0)?,
+                outcome: row.get(1)?,
+                endpoint_id: row.get(2)?,
+                endpoint_name: row.get(3)?,
+                failover: row.get(4)?,
+                duration_ms: row.get(5)?,
+                ttfb_ms: row.get(6)?,
+                request_purpose: row.get(7)?,
+                usage_present: row.get(8)?,
+                input_tokens: row.get(9)?,
+                output_tokens: row.get(10)?,
+                cache_read_input_tokens: row.get(11)?,
+                cache_creation_input_tokens: row.get(12)?,
+                reasoning_tokens: row.get(13)?,
+                uncached_input_tokens: row.get(14)?,
+                processed_input_tokens: row.get(15)?,
+                processed_total_tokens: row.get(16)?,
+                token_accounting_semantics: row.get(17)?,
+                token_accounting_quality: row.get(18)?,
+                output_span_ms: row.get(19)?,
+                output_speed_tokens: row.get(20)?,
+            };
+            let Some(request_id) = crow.request_id.as_ref() else {
+                let Some(label) = endpoint_label(&crow) else {
+                    continue;
+                };
+                let accumulator = accumulators.entry(label).or_default();
+                accumulator.add_attempt(&crow);
+                accumulator.add_tokens(&crow);
                 continue;
             };
-            let accumulator = accumulators.entry(label).or_default();
-            accumulator.add_attempt(row);
-            accumulator.add_tokens(row);
-            continue;
-        };
-        let Some(attempts) = by_request.get(request_id) else {
-            let Some(label) = endpoint_label(row) else {
-                // Keep client totals intact, but do not invent an entry when
-                // the request has no endpoint metadata to establish one.
+            let Some(&(_, _, winning_idx)) = winning_by_request.get(request_id) else {
+                let Some(label) = endpoint_label(&crow) else {
+                    continue;
+                };
+                let accumulator = accumulators.entry(label).or_default();
+                accumulator.add_attempt(&crow);
+                accumulator.add_tokens(&crow);
                 continue;
             };
-            let accumulator = accumulators.entry(label).or_default();
-            accumulator.add_attempt(row);
-            accumulator.add_tokens(row);
-            continue;
-        };
-        // Prefer the last successful attempt; if the request never recovered,
-        // use the last attempt.  Client usage is attached there without
-        // creating a duplicate endpoint attempt.
-        let selected = attempts
-            .iter()
-            .filter(|attempt| attempt.outcome.as_deref() == Some("succeeded"))
-            .max_by_key(|attempt| attempt.seq)
-            .copied()
-            .or_else(|| attempts.iter().max_by_key(|attempt| attempt.seq).copied());
-        if let Some(label) = selected
-            .and_then(endpoint_label)
-            .or_else(|| endpoint_label(row))
-        {
-            accumulators.entry(label).or_default().add_tokens(row);
+            if let Some(label) = winning_idx
+                .map(|idx| labels[idx].clone())
+                .or_else(|| endpoint_label(&crow))
+            {
+                accumulators.entry(label).or_default().add_tokens(&crow);
+            }
         }
     }
     let mut rows = accumulators

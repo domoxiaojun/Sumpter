@@ -43,7 +43,8 @@ async fn dispatch(
         && is_realtime_websocket_path(uri.path())
         && let Ok(upgrade) = upgrade
     {
-        let (websocket_guard, shutdown) = sumpter_admin::server::track_websocket_shutdown(&request);
+        let (websocket_guard, graceful_shutdown, force_shutdown) =
+            sumpter_admin::server::track_websocket_shutdown_pair(&request);
         let path_and_query = uri
             .path_and_query()
             .map(|value| value.as_str().to_string())
@@ -73,7 +74,13 @@ async fn dispatch(
         return upgrade.on_upgrade(move |socket| async move {
             let _guard = websocket_guard;
             ws_engine
-                .handle_prepared_websocket_with_shutdown(socket, remote_ip, prepared, shutdown)
+                .handle_prepared_websocket_with_graceful_shutdown(
+                    socket,
+                    remote_ip,
+                    prepared,
+                    graceful_shutdown,
+                    force_shutdown,
+                )
                 .await;
         });
     }

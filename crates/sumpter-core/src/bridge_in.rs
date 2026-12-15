@@ -1425,7 +1425,7 @@ fn tool_choice_with_parallel(
 // 响应侧:Anthropic SSE → 客户端方言
 // ---------------------------------------------------------------------------
 
-fn extract_cache_creation_tokens(usage: &Value) -> Option<i64> {
+pub(crate) fn extract_cache_creation_tokens(usage: &Value) -> Option<i64> {
     if let Some(tokens) = usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_i64)
@@ -1824,13 +1824,14 @@ impl ChatClientBridge {
     }
 
     fn usage_json(&self) -> Value {
-        let total_input = self.input_tokens
-            + self.cache_read_input_tokens.unwrap_or(0)
-            + self.cache_creation_input_tokens.unwrap_or(0);
+        let total_input = self
+            .input_tokens
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0));
         let mut usage = json!({
             "prompt_tokens": total_input,
             "completion_tokens": self.output_tokens,
-            "total_tokens": total_input + self.output_tokens,
+            "total_tokens": total_input.saturating_add(self.output_tokens),
         });
         if let Some(cached) = self.cache_read_input_tokens {
             usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
@@ -2019,13 +2020,14 @@ impl ResponsesClientBridge {
             response["incomplete_details"] = json!({"reason": "max_output_tokens"});
         }
         if with_usage {
-            let total_input = self.input_tokens
-                + self.cache_read_input_tokens.unwrap_or(0)
-                + self.cache_creation_input_tokens.unwrap_or(0);
+            let total_input = self
+                .input_tokens
+                .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+                .saturating_add(self.cache_creation_input_tokens.unwrap_or(0));
             let mut usage = json!({
                 "input_tokens": total_input,
                 "output_tokens": self.output_tokens,
-                "total_tokens": total_input + self.output_tokens,
+                "total_tokens": total_input.saturating_add(self.output_tokens),
             });
             if let Some(cached) = self.cache_read_input_tokens {
                 usage["input_tokens_details"] = json!({"cached_tokens": cached});
@@ -2223,18 +2225,60 @@ impl ResponsesClientBridge {
                     ),
                 };
                 if self.stream {
+                    let added_item = match &item {
+                        OutItem::Text { .. } => OutItem::Text {
+                            text: String::new(),
+                        },
+                        OutItem::Thinking { signature, .. } => OutItem::Thinking {
+                            text: String::new(),
+                            signature: signature.clone(),
+                        },
+                        OutItem::RedactedThinking { data } => {
+                            OutItem::RedactedThinking { data: data.clone() }
+                        }
+                        OutItem::Tool {
+                            id,
+                            name,
+                            args,
+                            call_index,
+                        } => OutItem::Tool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: args.clone(),
+                            call_index: *call_index,
+                        },
+                    };
                     out.extend(responses_frame(&json!({
                         "type": "response.output_item.added",
                         "output_index": output_index,
-                        "item": Self::item_json(&item_id, &item, false, None),
+                        "item": Self::item_json(&item_id, &added_item, false, None),
                     })));
-                    if let OutItem::Text { .. } = item {
+                    if let OutItem::Text { text } = &item {
                         out.extend(responses_frame(&json!({
                             "type": "response.content_part.added",
                             "item_id": item_id,
                             "output_index": output_index,
                             "content_index": 0,
                             "part": {"type": "output_text", "text": "", "annotations": []},
+                        })));
+                        if !text.is_empty() {
+                            out.extend(responses_frame(&json!({
+                                "type": "response.output_text.delta",
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": 0,
+                                "delta": text,
+                            })));
+                        }
+                    } else if let OutItem::Thinking { text, .. } = &item
+                        && !text.is_empty()
+                    {
+                        out.extend(responses_frame(&json!({
+                            "type": "response.reasoning_summary_text.delta",
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "summary_index": 0,
+                            "delta": text,
                         })));
                     }
                 }
@@ -2357,19 +2401,10 @@ impl ResponsesClientBridge {
                         }
                         OutItem::Thinking { .. } | OutItem::RedactedThinking { .. } => {}
                     }
-                    let phase = matches!(item, OutItem::Text { .. })
-                        .then(|| {
-                            if self.stop_reason == "tool_use" {
-                                Some("commentary")
-                            } else {
-                                None
-                            }
-                        })
-                        .flatten();
                     out.extend(responses_frame(&json!({
                         "type": "response.output_item.done",
                         "output_index": output_index,
-                        "item": Self::item_json(item_id, item, true, phase),
+                        "item": Self::item_json(item_id, item, true, None),
                     })));
                 }
             }

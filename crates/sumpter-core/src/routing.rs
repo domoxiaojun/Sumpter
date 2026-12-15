@@ -1297,16 +1297,18 @@ impl RoutePlanner {
         .filter(|endpoint| endpoint.protocol != ProviderProtocol::Anthropic)
         .collect::<Vec<_>>();
 
+        let scoped = config.routing_endpoints();
         endpoints.retain(|planned| {
-            config
-                .endpoint(&planned.endpoint_id)
-                .is_some_and(|endpoint| {
-                    endpoint.enabled
-                        && endpoint
+            scoped.iter().any(|routing| {
+                routing.endpoint.id == planned.endpoint_id
+                    && routing.endpoint.enabled
+                    && (routing.endpoint.has_capability(capability)
+                        || routing
+                            .endpoint
                             .mappings
                             .iter()
-                            .any(|mapping| mapping.capabilities.contains(&capability))
-                })
+                            .any(|mapping| mapping.capabilities.contains(&capability)))
+            })
         });
         if endpoints.is_empty() {
             return Err(RoutePlanError::NoProviderForCapability {

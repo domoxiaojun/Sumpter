@@ -55,8 +55,18 @@ impl CompatibilityProfile {
         self.developer_role = claim(self.developer_role, other.developer_role);
         self.structured_output = claim(self.structured_output, other.structured_output);
     }
+    pub fn has_any_denial(&self) -> bool {
+        self.strict_tools == Some(false)
+            || self.grammar_tools == Some(false)
+            || self.developer_role == Some(false)
+            || self.structured_output == Some(false)
+    }
+
     /// Explicit denials reject before sending; never silently rewrite native content.
     pub fn unsupported_field(&self, body: &Value) -> Option<&'static str> {
+        if !self.has_any_denial() {
+            return None;
+        }
         let tools = body.get("tools").and_then(Value::as_array);
         if self.strict_tools == Some(false)
             && tools.is_some_and(|tools| {
@@ -100,11 +110,22 @@ impl CompatibilityProfile {
             && ([
                 body.pointer("/response_format/type"),
                 body.pointer("/text/format/type"),
+                body.pointer("/output_config/format/type"),
             ]
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .any(|kind| matches!(kind, "json_object" | "json_schema"))
+                || body
+                    .pointer("/output_config/format")
+                    .is_some_and(|v| !v.is_null())
+                || body
+                    .pointer("/response_format/schema")
+                    .is_some_and(|v| !v.is_null())
+                || body
+                    .pointer("/response_format/mime_type")
+                    .and_then(Value::as_str)
+                    == Some("application/json")
                 || body
                     .pointer("/generationConfig/responseSchema")
                     .is_some_and(|v| !v.is_null())
@@ -113,6 +134,16 @@ impl CompatibilityProfile {
                     .is_some_and(|v| !v.is_null())
                 || body
                     .pointer("/generationConfig/responseMimeType")
+                    .and_then(Value::as_str)
+                    == Some("application/json")
+                || body
+                    .pointer("/generation_config/response_schema")
+                    .is_some_and(|v| !v.is_null())
+                || body
+                    .pointer("/generation_config/response_json_schema")
+                    .is_some_and(|v| !v.is_null())
+                || body
+                    .pointer("/generation_config/response_mime_type")
                     .and_then(Value::as_str)
                     == Some("application/json"))
         {
@@ -579,6 +610,7 @@ pub struct FailureDecision {
     pub class: FailureClass,
     pub retry_same: bool,
     pub retry_after_seconds: Option<f64>,
+    pub raw_retry_after_seconds: Option<f64>,
 }
 
 /// Bounded JSON supplied by the transport inspector. Unknown shapes keep status policy.
@@ -607,6 +639,7 @@ pub fn classify_failure(status: u16, body: &[u8]) -> FailureDecision {
             )
         });
     let mut retry_after_seconds: Option<f64> = None;
+    let mut raw_retry_after_seconds: Option<f64> = None;
     if let Some(details) = error.get("details").and_then(Value::as_array) {
         for detail in details.iter().take(32) {
             if let Some(reason) = detail.get("reason").and_then(Value::as_str) {
@@ -629,6 +662,8 @@ pub fn classify_failure(status: u16, body: &[u8]) -> FailureDecision {
                     .map(|n| n / 1000.0)
                     .or_else(|| delay.strip_suffix('s').and_then(|s| s.parse::<f64>().ok()));
                 if let Some(seconds) = parsed.filter(|s| s.is_finite() && *s >= 0.0) {
+                    raw_retry_after_seconds =
+                        Some(raw_retry_after_seconds.unwrap_or(0.0).max(seconds));
                     retry_after_seconds =
                         Some(retry_after_seconds.unwrap_or(0.0).max(seconds.min(300.0)));
                 }
@@ -661,6 +696,7 @@ pub fn classify_failure(status: u16, body: &[u8]) -> FailureDecision {
             ) || (terminal_credentials && class == FailureClass::Credential))
         },
         retry_after_seconds,
+        raw_retry_after_seconds,
     }
 }
 

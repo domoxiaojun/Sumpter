@@ -8,31 +8,106 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
+fn extract_host_only(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        return after_open.split_once(']').map_or(trimmed, |(ipv6, _)| ipv6);
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host
+        }
+        _ => trimmed,
+    }
+}
+
+fn validate_admin_host_and_origin(
+    state: &AdminState,
+    headers: &HeaderMap,
+) -> Result<(), (&'static str, &'static str)> {
+    let loopback_bind = state.admin_listen().is_loopback_bind();
+    let host_raw = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if loopback_bind && let Some(host_val) = host_raw {
+        let host_only = extract_host_only(host_val);
+        let allowed = host_only.eq_ignore_ascii_case("localhost")
+            || host_only
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !allowed {
+            return Err((
+                "invalid_host",
+                "loopback Admin 拒绝非环回 Host 头（DNS rebinding 防护）",
+            ));
+        }
+    }
+    if let Some(origin_raw) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let origin_authority = origin_raw
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+            .filter(|a| !a.is_empty());
+        let Some(origin_auth) = origin_authority else {
+            return Err(("invalid_origin", "Origin 请求头格式无效"));
+        };
+        if let Some(host_val) = host_raw {
+            if !origin_auth.eq_ignore_ascii_case(host_val) {
+                return Err(("invalid_origin", "拒绝跨源 Admin 请求"));
+            }
+        } else if loopback_bind {
+            let origin_host = extract_host_only(origin_auth);
+            let allowed = origin_host.eq_ignore_ascii_case("localhost")
+                || origin_host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !allowed {
+                return Err(("invalid_origin", "拒绝非环回 Origin 的 Admin 请求"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn request_has_empty_body_framing(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return false;
+    }
+    match headers.get(header::CONTENT_LENGTH) {
+        None => true,
+        Some(val) => val.to_str().ok().is_some_and(|s| s.trim() == "0"),
+    }
+}
+
 pub(crate) async fn admin_guard(
     State(state): State<AdminState>,
     mut request: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let secure_cookie = request_uses_https(request.headers());
+    if let Err((code, message)) = validate_admin_host_and_origin(&state, request.headers()) {
+        return api_error(StatusCode::FORBIDDEN, code, message);
+    }
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let secure_cookie = request_uses_https_for_peer(&state, request.headers(), peer_ip);
     let Some(session) = state.inner.admin_auth.authenticate(request.headers()) else {
         return unauthorized_response(secure_cookie);
     };
-    let bodyless_runtime_reset = request.method() == Method::POST
-        && matches!(
-            request.uri().path(),
-            "/runtime/reset"
-                | "/admin/api/runtime/reset"
-                | "/runtime/recreate"
-                | "/admin/api/runtime/recreate"
-        );
-    if is_write_method(request.method())
-        && !bodyless_runtime_reset
-        && !is_json_content_type(request.headers())
+    let empty_body = request_has_empty_body_framing(request.headers());
+    if is_write_method(request.method()) && !empty_body && !is_json_content_type(request.headers())
     {
         return api_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "json_required",
-            "写请求必须使用 Content-Type: application/json",
+            "带请求体的写请求必须使用 Content-Type: application/json",
         );
     }
     if is_write_method(request.method())
@@ -118,9 +193,20 @@ pub(crate) struct ChangeCredentialsBody {
     new_password: String,
 }
 
-pub(crate) async fn auth_session(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    let secure_cookie = request_uses_https(&headers);
-    match state.inner.admin_auth.authenticate(&headers) {
+pub(crate) async fn auth_session(
+    State(state): State<AdminState>,
+    request: Request<Body>,
+) -> Response {
+    if let Err((code, message)) = validate_admin_host_and_origin(&state, request.headers()) {
+        return api_error(StatusCode::FORBIDDEN, code, message);
+    }
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let headers = request.headers();
+    let secure_cookie = request_uses_https_for_peer(&state, headers, peer_ip);
+    match state.inner.admin_auth.authenticate(headers) {
         Some(session) => {
             auth_session_response(&session.username, &session.csrf_token, session.expires_at)
         }
@@ -138,6 +224,9 @@ pub(crate) async fn auth_login(
     headers: HeaderMap,
     payload: JsonPayload<LoginBody>,
 ) -> Response {
+    if let Err((code, message)) = validate_admin_host_and_origin(&state, &headers) {
+        return api_error(StatusCode::FORBIDDEN, code, message);
+    }
     let body = match require_json(payload) {
         Ok(body) => body,
         Err(response) => return response,
@@ -161,7 +250,7 @@ pub(crate) async fn auth_login(
         );
         return response;
     }
-    let secure_cookie = request_uses_https(&headers);
+    let secure_cookie = request_uses_https_for_peer(&state, &headers, Some(peer.ip()));
     let grant = match state
         .inner
         .admin_auth
@@ -189,15 +278,21 @@ pub(crate) async fn auth_login(
 }
 
 pub(crate) async fn auth_logout(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    let secure_cookie = request_uses_https(&headers);
     state.inner.admin_auth.logout(&headers);
     let mut response = json_ok(&json!({"authenticated": false}));
-    set_cookie_header(&mut response, &AdminAuth::clear_cookie(secure_cookie));
+    // 同时清除非 Secure 与 Secure 两种会话 Cookie 属性，避免反向代理/协议切换后残留旧会话。
+    if let Ok(plain) = header::HeaderValue::from_str(&AdminAuth::clear_cookie(false)) {
+        response.headers_mut().insert(header::SET_COOKIE, plain);
+    }
+    if let Ok(secure) = header::HeaderValue::from_str(&AdminAuth::clear_cookie(true)) {
+        response.headers_mut().append(header::SET_COOKIE, secure);
+    }
     response
 }
 
 pub(crate) async fn change_admin_credentials(
     State(state): State<AdminState>,
+    connect_info: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     payload: JsonPayload<ChangeCredentialsBody>,
 ) -> Response {
@@ -205,7 +300,8 @@ pub(crate) async fn change_admin_credentials(
         Ok(body) => body,
         Err(response) => return response,
     };
-    let secure_cookie = request_uses_https(&headers);
+    let secure_cookie =
+        request_uses_https_for_peer(&state, &headers, connect_info.map(|ext| ext.0.0.ip()));
     let result = match state
         .inner
         .admin_auth
@@ -292,6 +388,22 @@ pub(crate) fn set_cookie_header(response: &mut Response, value: &str) {
     if let Ok(value) = header::HeaderValue::from_str(value) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+}
+
+pub(crate) fn request_uses_https_for_peer(
+    state: &AdminState,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> bool {
+    let trusted_peer = match peer_ip {
+        None => true,
+        Some(ip) if ip.is_loopback() => true,
+        Some(ip) => {
+            let cidrs = &state.inner.engine.config().listener.trusted_proxy_cidrs;
+            !cidrs.is_empty() && sumpter_core::access::is_allowed(Some(&ip.to_string()), cidrs)
+        }
+    };
+    trusted_peer && request_uses_https(headers)
 }
 
 pub(crate) fn request_uses_https(headers: &HeaderMap) -> bool {

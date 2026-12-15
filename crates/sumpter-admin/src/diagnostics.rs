@@ -124,13 +124,70 @@ pub async fn diagnostic_capture(engine: &Engine) -> Response {
     json_ok(&engine.diagnostic_capture_index())
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticCaptureDetailQuery {
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub confirm_raw: bool,
+}
+
 pub async fn diagnostic_capture_detail(engine: &Engine, request_id: &str) -> Response {
+    diagnostic_capture_detail_with_query(
+        engine,
+        request_id,
+        DiagnosticCaptureDetailQuery::default(),
+    )
+    .await
+}
+
+pub async fn diagnostic_capture_detail_with_query(
+    engine: &Engine,
+    request_id: &str,
+    query: DiagnosticCaptureDetailQuery,
+) -> Response {
+    let privacy = query.privacy.as_deref().unwrap_or("redacted");
+    let raw = match privacy {
+        "redacted" => false,
+        "raw" if query.confirm_raw => true,
+        "raw" => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "raw_capture_confirmation_required",
+                "raw 详情必须显式确认 confirmRaw=true",
+            );
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_capture_privacy",
+                "privacy 只允许 redacted 或 raw",
+            );
+        }
+    };
     let engine = engine.clone();
     let request_id = request_id.to_owned();
-    match tokio::task::spawn_blocking(move || engine.diagnostic_capture_detail_json(&request_id))
-        .await
-    {
-        Ok(Ok(Some(body))) => json_bytes_response(StatusCode::OK, body),
+    let res = tokio::task::spawn_blocking(move || {
+        if raw {
+            engine.diagnostic_capture_detail_json(&request_id)
+        } else {
+            engine.diagnostic_capture_detail_redacted_json(&request_id)
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(body))) => {
+            let mut resp = json_bytes_response(StatusCode::OK, body);
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            resp.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-sumpter-privacy"),
+                axum::http::HeaderValue::from_static(if raw { "raw" } else { "redacted" }),
+            );
+            resp
+        }
         Ok(Ok(None)) => api_error(StatusCode::NOT_FOUND, "capture_not_found", "未找到抓包请求"),
         Ok(Err(error)) => {
             tracing::error!(%error, "诊断捕获详情 JSON 编码失败");

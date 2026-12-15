@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct WebSocketShutdown {
+    graceful: CancellationToken,
     cancellation: CancellationToken,
     active: Arc<AtomicUsize>,
     drained: Arc<tokio::sync::Notify>,
@@ -54,12 +55,23 @@ impl Drop for WebSocketTaskGuard {
 pub fn track_websocket_shutdown(
     request: &Request<Body>,
 ) -> (Option<WebSocketTaskGuard>, CancellationToken) {
+    let (guard, _graceful, force) = track_websocket_shutdown_pair(request);
+    (guard, force)
+}
+
+pub fn track_websocket_shutdown_pair(
+    request: &Request<Body>,
+) -> (
+    Option<WebSocketTaskGuard>,
+    CancellationToken,
+    CancellationToken,
+) {
     let lifecycle = request.extensions().get::<WebSocketShutdown>().cloned();
     let guard = lifecycle.as_ref().map(WebSocketShutdown::track);
-    let token = lifecycle
-        .map(|state| state.cancellation)
+    let (graceful, force) = lifecycle
+        .map(|state| (state.graceful, state.cancellation))
         .unwrap_or_default();
-    (guard, token)
+    (guard, graceful, force)
 }
 
 /// 插入到请求 extensions 中的优雅停机令牌；SSE 等长连接在 `shutdown_graceful`
@@ -231,6 +243,7 @@ pub fn serve_bound_proxy(app: Router, listeners: inbound_tls::BoundProxyListener
     let accept_shutdown = CancellationToken::new();
     let force_shutdown = CancellationToken::new();
     let websockets = WebSocketShutdown {
+        graceful: accept_shutdown.clone(),
         cancellation: force_shutdown.clone(),
         active: Arc::new(AtomicUsize::new(0)),
         drained: Arc::new(tokio::sync::Notify::new()),

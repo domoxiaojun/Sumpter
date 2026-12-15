@@ -1800,10 +1800,19 @@ impl SqlFilter {
     }
 }
 
-const INBOUND_TOKEN_ID_SQL: &str = "COALESCE(inbound_token_id, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.inboundToken.id') END, 'unrecorded')";
+const INBOUND_TOKEN_ID_SQL: &str = "COALESCE(inbound_token_id, CASE WHEN instr(payload_json,'\"inboundToken\"')>0 AND json_valid(payload_json) THEN json_extract(payload_json,'$.inboundToken.id') END, 'unrecorded')";
 
 fn append_runtime_filter(builder: &mut SqlFilter, filter: &RuntimeFilter) {
-    builder.eq_text(INBOUND_TOKEN_ID_SQL, filter.inbound_token_id.as_deref());
+    if let Some(token_id) = filter.inbound_token_id.as_deref() {
+        if token_id == "unrecorded" {
+            builder.raw(format!("{INBOUND_TOKEN_ID_SQL} = 'unrecorded'"));
+        } else {
+            builder.text_values(
+                "(inbound_token_id = ? OR (inbound_token_id IS NULL AND instr(payload_json,'\"inboundToken\"')>0 AND json_valid(payload_json) AND json_extract(payload_json,'$.inboundToken.id') = ?))",
+                [token_id.to_owned(), token_id.to_owned()],
+            );
+        }
+    }
     builder.eq_text("kind", filter.kind.as_deref());
     builder.eq_text("outcome", filter.outcome.as_deref());
     builder.client_expression = Some(filter.reported_client_expression());

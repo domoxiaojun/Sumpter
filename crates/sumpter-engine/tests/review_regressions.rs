@@ -1,9 +1,14 @@
 //! 代理审查回归：方法、副作用重放与有界响应观察。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use futures_util::stream;
 use sumpter_core::config::AppConfig;
 use sumpter_engine::Engine;
+use sumpter_engine::outbound::{
+    OutboundRequest, TransportError, UpstreamResponse, UpstreamTransport,
+};
 use sumpter_engine::replay::{ReplayReply, ReplayTransport, observe_response};
 
 fn config(protocol: &str, model: &str) -> AppConfig {
@@ -265,4 +270,187 @@ async fn admission_queue_full_on_primary_fails_over_to_backup_endpoint() {
         String::from_utf8_lossy(&observed.body)
     );
     drop(first_response);
+}
+
+#[tokio::test]
+async fn far_reset_429_sets_x_should_retry_false_while_clamping_retry_after() {
+    struct Far429Transport;
+    #[async_trait::async_trait]
+    impl UpstreamTransport for Far429Transport {
+        async fn send_streaming(
+            &self,
+            _request: OutboundRequest,
+            _response_timeout: Option<std::time::Duration>,
+        ) -> Result<UpstreamResponse, TransportError> {
+            Ok(UpstreamResponse {
+                status: 429,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("retry-after".into(), "3600".into()),
+                ],
+                stream: Box::pin(stream::iter(vec![Ok(bytes::Bytes::from_static(
+                    br#"{"error":{"message":"quota reset in 1h"}}"#,
+                ))])),
+            })
+        }
+    }
+
+    let mut cfg = config("openai", "synthetic");
+    cfg.retry.max_deferred_rounds = 1;
+    cfg.retry.pass_through_retry_delay = true;
+    cfg.request_policy.max_total_attempts = 1;
+    let engine = Engine::new(cfg, None, Arc::new(Far429Transport));
+    let response = engine
+        .handle_request(
+            None,
+            "POST",
+            "/v1/chat/completions",
+            vec![],
+            r#"{"model":"synthetic","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 429);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false"),
+        "429 Retry-After > 300s must emit x-should-retry: false"
+    );
+}
+
+#[tokio::test]
+async fn messages_alias_enforces_post_and_normalizes_outbound_path_while_global_queue_ignores_inactive_local_cap()
+ {
+    struct EchoPathTransport {
+        seen_paths: std::sync::Mutex<Vec<String>>,
+        hold_first: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl UpstreamTransport for EchoPathTransport {
+        async fn send_streaming(
+            &self,
+            request: OutboundRequest,
+            _response_timeout: Option<std::time::Duration>,
+        ) -> Result<UpstreamResponse, TransportError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(request.path_and_query.clone());
+            let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+            if idx == 0 {
+                self.hold_first.notify_one();
+                self.release_first.notified().await;
+            }
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                stream: Box::pin(stream::iter(vec![Ok(bytes::Bytes::from_static(
+                    br#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"synthetic","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+                ))])),
+            })
+        }
+    }
+
+    let mut cfg = config("anthropic", "synthetic");
+    // Only global concurrency limit is active, with max_queued=140 (> default local 128).
+    cfg.request_policy.global.max_concurrent = 1;
+    cfg.request_policy.global.max_queued = 140;
+    let transport = Arc::new(EchoPathTransport {
+        seen_paths: std::sync::Mutex::new(Vec::new()),
+        hold_first: tokio::sync::Notify::new(),
+        release_first: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let engine = Arc::new(Engine::new(cfg, None, transport.clone()));
+
+    // GET /messages must return 405 Method Not Allowed.
+    let get_resp = engine
+        .handle_request(None, "GET", "/messages", vec![], "")
+        .await;
+    assert_eq!(get_resp.status().as_u16(), 405);
+
+    // Hold 1 active request and queue 130 waiters (> 128 inactive local cap) on POST /messages?beta=true.
+    let body =
+        r#"{"model":"synthetic","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let e0 = engine.clone();
+    let t0 = tokio::spawn(async move {
+        e0.handle_request(None, "POST", "/messages?beta=true", vec![], body)
+            .await
+    });
+    transport.hold_first.notified().await;
+
+    let mut waiters = Vec::with_capacity(130);
+    for _ in 0..130 {
+        let ei = engine.clone();
+        waiters.push(tokio::spawn(async move {
+            ei.handle_request(None, "POST", "/messages?beta=true", vec![], body)
+                .await
+                .status()
+                .as_u16()
+        }));
+    }
+    tokio::task::yield_now().await;
+    transport.release_first.notify_waiters();
+    assert_eq!(t0.await.unwrap().status().as_u16(), 200);
+    for w in waiters {
+        assert_eq!(
+            w.await.unwrap(),
+            200,
+            "inactive local 128 cap must not reject global queue"
+        );
+    }
+    assert_eq!(
+        transport.seen_paths.lock().unwrap()[0],
+        "/v1/messages?beta=true"
+    );
+}
+
+#[test]
+fn websocket_subprotocol_auth_and_redaction_cover_new_secret_forms() {
+    let mut cfg = config("openai", "gpt-realtime");
+    cfg.listener.auth_token_enabled = true;
+    cfg.listener.auth_token = "listener-secret-123".into();
+    let engine = Engine::new(
+        cfg,
+        None,
+        Arc::new(sumpter_engine::outbound::ReqwestTransport::new()),
+    );
+
+    // Browser Realtime SDK passes listener token via Sec-WebSocket-Protocol.
+    assert!(engine.authorize_realtime_websocket(
+        Some("127.0.0.1".parse().unwrap()),
+        &[(
+            "Sec-WebSocket-Protocol".into(),
+            "realtime, openai-insecure-api-key.listener-secret-123".into()
+        )],
+    ));
+    // Unregistered ek_... must be rejected when inbound auth is required.
+    assert!(!engine.authorize_realtime_websocket(
+        Some("127.0.0.1".parse().unwrap()),
+        &[("Authorization".into(), "Bearer ek_forged_12345678".into())],
+    ));
+
+    // Redaction covers subprotocol token, ek_..., query key, camelCase *Token, and binary Base64 capture.
+    let redacted = sumpter_engine::diagnostic_redaction::redact_text_secrets(
+        "proto=openai-insecure-api-key.my_tok secret=ek_live_abcdef123 url=https://a.invalid/v1?key=AIzaSy123&ok=1 week_1",
+    );
+    assert!(!redacted.contains("my_tok"));
+    assert!(!redacted.contains("abcdef123"));
+    assert!(!redacted.contains("AIzaSy123"));
+    assert!(
+        redacted.contains("week_1"),
+        "ordinary word week_1 must stay intact"
+    );
+    assert!(sumpter_engine::diagnostic_redaction::sensitive_capture_key(
+        "authToken"
+    ));
+    assert!(sumpter_engine::diagnostic_redaction::sensitive_capture_key(
+        "session_token"
+    ));
+    assert!(!sumpter_engine::diagnostic_redaction::sensitive_capture_key("inputTokens"));
+    assert!(!sumpter_engine::diagnostic_redaction::sensitive_capture_key("nextPageToken"));
 }

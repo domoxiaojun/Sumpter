@@ -19,7 +19,7 @@ export function FeatureRuleEditor({ rule, catalogLoader }) {
   const [draft, setDraft] = useState(() => ({
     id: rule?.id || createLocalID('rule'),
     name: rule?.name || '',
-    requestKind: rule?.match?.requestKind || 'websearch',
+    requestKind: rule?.match?.requestKind || '',
     toolTypePrefix: rule?.match?.toolTypePrefix || '',
     modelEquals: rule?.match?.modelEquals || '',
     systemContains: rule?.match?.systemContains || '',
@@ -190,6 +190,7 @@ export function FeatureRuleEditor({ rule, catalogLoader }) {
                       value={draft.requestKind}
                       onChange={(event) => edit('requestKind', event.target.value)}
                     >
+                      <option value="">不限请求用途</option>
                       <option value="websearch">WebSearch (搜索)</option>
                       <option value="webfetch">WebFetch (网页抓取)</option>
                       <option value="classifier">安全分类器 (Classifier)</option>
@@ -323,6 +324,7 @@ export function FeatureRuleEditor({ rule, catalogLoader }) {
               <option value="anthropic">Anthropic Messages</option>
               <option value="openai">OpenAI Chat Completions</option>
               <option value="openai-responses">OpenAI Responses</option>
+              <option value="gemini">Google Gemini</option>
             </NativeSelect>
           </label>
           <label className="flex flex-col gap-1.5 text-xs">

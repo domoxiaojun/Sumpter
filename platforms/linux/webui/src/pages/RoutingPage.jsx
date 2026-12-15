@@ -10,7 +10,7 @@ import { createRouteCatalogLoader, isBuiltinRule } from '../utils/featureRoutes.
 import { api } from '../services/api.js';
 import { Badge } from '../components/ui/badge.jsx';
 import { Button } from '../components/ui/button.jsx';
-import { Card, CardHeader, CardTitle } from '../components/ui/card.jsx';
+import { Card, CardDescription, CardHeader, CardTitle } from '../components/ui/card.jsx';
 import { PageHeader } from '../components/ui/page-header.jsx';
 
 const catalogLoaderFactory = (fetchModels) => createRouteCatalogLoader(fetchModels);
@@ -68,6 +68,7 @@ export function RoutingPage() {
     if (match.toolTypePrefix) parts.push(`工具: ${match.toolTypePrefix}`);
     if (match.modelEquals) parts.push(`模型: ${match.modelEquals}`);
     if (match.systemContains) parts.push(`Prompt包含: ${match.systemContains}`);
+    if (match.messagesContain) parts.push(`消息包含: ${match.messagesContain}`);
     return parts.join(' 且 ') || '全局默认匹配';
   };
 

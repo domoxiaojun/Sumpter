@@ -256,6 +256,43 @@ fn try_hourly_rollup(
             || TrendPoint {
                 bucket_start: start as f64,
                 bucket_end: start.saturating_add(3_600) as f64,
+                tokens: TokenMetrics {
+                    token_accounting_semantics: "unknown".into(),
+                    token_accounting_quality: "unknown".into(),
+                    ..TokenMetrics::default()
+                },
+                cost: CostCoverage {
+                    complete: true,
+                    currency: prices.currency.clone(),
+                    price_version: prices.revision,
+                    ..CostCoverage::default()
+                },
+                ttfb_ms: LatencyMetrics {
+                    threshold_buckets: vec![
+                        LatencyThresholdBucket {
+                            threshold_ms: TTFB_SLOW_MS,
+                            exceeded_requests: 0,
+                        },
+                        LatencyThresholdBucket {
+                            threshold_ms: TTFB_CRITICAL_MS,
+                            exceeded_requests: 0,
+                        },
+                    ],
+                    ..LatencyMetrics::default()
+                },
+                duration_ms: LatencyMetrics {
+                    threshold_buckets: vec![
+                        LatencyThresholdBucket {
+                            threshold_ms: DURATION_SLOW_MS,
+                            exceeded_requests: 0,
+                        },
+                        LatencyThresholdBucket {
+                            threshold_ms: DURATION_CRITICAL_MS,
+                            exceeded_requests: 0,
+                        },
+                    ],
+                    ..LatencyMetrics::default()
+                },
                 ..TrendPoint::default()
             },
             |row| row.into_point(prices),
@@ -318,6 +355,12 @@ impl HourlyRollup {
         tokens.total_tokens = tokens.input_tokens.saturating_add(tokens.output_tokens);
         tokens.cache_read_token_rate = cache_read_token_rate;
         tokens.cache_read_request_rate = cache_read_request_rate;
+        if tokens.token_accounting_semantics.is_empty() {
+            tokens.token_accounting_semantics = "unknown".into();
+        }
+        if tokens.token_accounting_quality.is_empty() {
+            tokens.token_accounting_quality = "unknown".into();
+        }
         TrendPoint {
             bucket_start: self.bucket_start as f64,
             bucket_end: self.bucket_end as f64,
@@ -415,7 +458,7 @@ fn load_hourly_rollups(
                 cost_accounting_complete_requests,cost_unknown_accounting_requests,\
                 cost_numerator,cost_priced_requests,cost_unpriced_requests,cost_unknown_requests,\
                 cost_price_revision,output_generation_tokens,output_generation_ms,\
-                output_generation_requests \
+                output_generation_requests,token_accounting_semantics,token_accounting_quality \
          FROM runtime_hourly_rollups WHERE bucket_start>=?1 AND bucket_end<=?2 \
          ORDER BY bucket_start ASC",
     )?;
@@ -462,8 +505,8 @@ fn load_hourly_rollups(
                 cache_read_token_unknown_requests: row.get(36)?,
                 cache_read_token_rate: None,
                 cache_read_request_rate: None,
-                token_accounting_semantics: String::new(),
-                token_accounting_quality: String::new(),
+                token_accounting_semantics: row.get(54)?,
+                token_accounting_quality: row.get(55)?,
                 usage_field_presence: UsageFieldPresence {
                     input_tokens: row.get(39)?,
                     output_tokens: row.get(40)?,

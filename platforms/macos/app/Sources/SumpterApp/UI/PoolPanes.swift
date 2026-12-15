@@ -1548,13 +1548,14 @@ private struct ProviderAccountListRow: View {
                         .foregroundStyle(row.catalog.status == "获取失败" ? palette.danger : palette.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    if !row.catalog.updatedAt.isEmpty {
-                        Text(row.catalog.updatedAt)
+                    let displayStamp = row.catalog.displayTimestamp
+                    if !displayStamp.isEmpty {
+                        Text(displayStamp)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .help(row.catalog.updatedAt)
+                            .help(displayStamp)
                     }
                 }
             }

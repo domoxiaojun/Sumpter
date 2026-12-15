@@ -627,7 +627,49 @@ impl ListenerConfig {
         &self,
         headers: &[(String, String)],
     ) -> Option<InboundTokenIdentity> {
-        fn token_matches(headers: &[(String, String)], token: &str) -> bool {
+        self.matched_inbound_token_with_ws(headers, false)
+    }
+
+    /// WebSocket upgrade handshakes may carry `openai-insecure-api-key.<token>` inside
+    /// `Sec-WebSocket-Protocol` (used by browser Realtime SDKs where custom HTTP headers are
+    /// unavailable). Ordinary HTTP endpoints pass `allow_ws_subprotocol = false`.
+    pub fn matched_inbound_token_with_ws(
+        &self,
+        headers: &[(String, String)],
+        allow_ws_subprotocol: bool,
+    ) -> Option<InboundTokenIdentity> {
+        const WS_AUTH_PREFIX: &str = "openai-insecure-api-key.";
+
+        if allow_ws_subprotocol {
+            let mut distinct_ws_tokens: Option<&str> = None;
+            for (name, value) in headers {
+                if !name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                    continue;
+                }
+                for item in value.split(',').map(str::trim) {
+                    if let Some(prefix) = item.get(..WS_AUTH_PREFIX.len())
+                        && prefix.eq_ignore_ascii_case(WS_AUTH_PREFIX)
+                    {
+                        let candidate = &item[WS_AUTH_PREFIX.len()..];
+                        if !candidate.is_empty() {
+                            if let Some(prev) = distinct_ws_tokens
+                                && prev != candidate
+                            {
+                                return None;
+                            }
+                            distinct_ws_tokens = Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn token_matches(
+            headers: &[(String, String)],
+            token: &str,
+            allow_ws_subprotocol: bool,
+        ) -> bool {
+            const WS_AUTH_PREFIX: &str = "openai-insecure-api-key.";
             if token.is_empty() {
                 return false;
             }
@@ -647,19 +689,30 @@ impl ListenerConfig {
                         return true;
                     }
                 }
+                if allow_ws_subprotocol && name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                    for item in value.split(',').map(str::trim) {
+                        if let Some(prefix) = item.get(..WS_AUTH_PREFIX.len())
+                            && prefix.eq_ignore_ascii_case(WS_AUTH_PREFIX)
+                            && &item[WS_AUTH_PREFIX.len()..] == token
+                        {
+                            return true;
+                        }
+                    }
+                }
             }
             false
         }
 
         let mut matched = None;
-        if self.auth_token_enabled && token_matches(headers, &self.auth_token) {
+        if self.auth_token_enabled && token_matches(headers, &self.auth_token, allow_ws_subprotocol)
+        {
             matched = Some(InboundTokenIdentity {
                 id: "legacy".into(),
                 name: self.auth_token_name.clone(),
             });
         }
         for entry in &self.auth_tokens {
-            if entry.enabled && token_matches(headers, &entry.token) {
+            if entry.enabled && token_matches(headers, &entry.token, allow_ws_subprotocol) {
                 // Conflicting valid credentials cannot produce an ambiguous identity.
                 if matched.is_some() {
                     return None;
@@ -1131,8 +1184,35 @@ fn is_valid_url_hostname(host: &str) -> bool {
     if host.contains("..") {
         return false;
     }
-    host.bytes()
+    if !host
+        .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    // WHATWG URL 规则：若末段标签全为十进制数字（或整串仅含数字与点），主机按 IPv4 解析；
+    // 非法 IPv4（如 `127.0.0.256`、`10.0.0.999`）必须提前拦截，避免保存通过后在 `reqwest::Proxy` 报错。
+    let last_label = host.rsplit('.').next().unwrap_or(host);
+    if !last_label.is_empty() && last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    true
+}
+
+fn authority_has_stray_brackets(authority: &str, host_port: &str) -> bool {
+    let userinfo = authority.rsplit_once('@').map_or("", |(u, _)| u);
+    if userinfo.contains('[') || userinfo.contains(']') {
+        return true;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        if let Some((ipv6, suffix)) = after_open.split_once(']') {
+            ipv6.contains('[') || suffix.contains('[') || suffix.contains(']')
+        } else {
+            true
+        }
+    } else {
+        host_port.contains('[') || host_port.contains(']')
+    }
 }
 
 pub fn validate_http_endpoint_url(raw: &str, field: &str) -> Result<(), String> {
@@ -1161,10 +1241,17 @@ pub fn validate_http_endpoint_url(raw: &str, field: &str) -> Result<(), String> 
         return Err(format!("{field} 仅支持 http:// 或 https:// 协议"));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let tail = &rest[authority.len()..];
+    if tail.contains('[') || tail.contains(']') {
+        return Err(format!("{field} 路径或查询参数包含未转义的方括号"));
+    }
     if authority.match_indices('@').count() > 1 {
         return Err(format!("{field} 凭据部分包含未转义的 `@` 字符"));
     }
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if authority_has_stray_brackets(authority, host_port) {
+        return Err(format!("{field} 主机或凭据包含非法方括号"));
+    }
     validate_authority_host_port(host_port, field)
 }
 
@@ -1239,10 +1326,17 @@ pub fn validate_proxy_url(raw: &str) -> Result<(), String> {
         return Err("proxyURL 不允许包含查询参数或片段".into());
     }
     let authority = rest.split('/').next().unwrap_or("");
+    let tail = &rest[authority.len()..];
+    if tail.contains('[') || tail.contains(']') {
+        return Err("proxyURL 路径包含未转义的方括号".into());
+    }
     if authority.match_indices('@').count() > 1 {
         return Err("proxyURL 凭据部分包含未转义的 `@` 字符（请使用 %40 编码）".into());
     }
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if authority_has_stray_brackets(authority, host_port) {
+        return Err("proxyURL 主机或凭据包含非法方括号".into());
+    }
     validate_authority_host_port(host_port, "proxyURL")
 }
 

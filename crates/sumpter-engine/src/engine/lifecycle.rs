@@ -79,21 +79,47 @@ impl Engine {
     pub fn note_config_written_bytes(&self, bytes: &[u8]) {
         use sha2::{Digest, Sha256};
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        *self.inner.suppressed_config_hash.lock().unwrap() = Some(digest);
+        let mut ring = self.inner.suppressed_config_hash.lock().unwrap();
+        if !ring.contains(&digest) {
+            if ring.len() >= 16 {
+                ring.pop_front();
+            }
+            ring.push_back(digest);
+        }
     }
 
     pub fn clear_suppressed_config_hash(&self) {
-        *self.inner.suppressed_config_hash.lock().unwrap() = None;
+        self.inner.suppressed_config_hash.lock().unwrap().clear();
     }
 
     pub(super) fn matches_suppressed_config_hash(&self, hash: &[u8; 32]) -> bool {
-        let mut slot = self.inner.suppressed_config_hash.lock().unwrap();
-        if slot.as_ref() == Some(hash) {
-            *slot = None;
+        let mut ring = self.inner.suppressed_config_hash.lock().unwrap();
+        if let Some(pos) = ring.iter().position(|item| item == hash) {
+            ring.drain(..=pos);
             true
         } else {
             false
         }
+    }
+
+    pub fn configured_sensitive_header_names(&self) -> std::collections::BTreeSet<String> {
+        let config = self.config();
+        let mut names = std::collections::BTreeSet::new();
+        for endpoint in &config.endpoints {
+            for key in endpoint.custom_headers.keys() {
+                let lower = key.trim().to_ascii_lowercase();
+                if !lower.is_empty() {
+                    names.insert(lower);
+                }
+            }
+        }
+        for key in config.request_policy.otlp.headers.keys() {
+            let lower = key.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                names.insert(lower);
+            }
+        }
+        names
     }
 
     pub async fn model_catalog_status(&self) -> ModelCatalogStatus {
@@ -178,9 +204,13 @@ impl Engine {
             next = next.normalized();
             if let Some(dir) = &engine.inner.dir {
                 engine.note_config_written_config(&next);
-                let outcome = dir
-                    .save_config(&next)
-                    .map_err(|error| format!("模型目录配置写盘失败: {error}"))?;
+                let outcome = match dir.save_config(&next) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        engine.clear_suppressed_config_hash();
+                        return Err(format!("模型目录配置写盘失败: {error}"));
+                    }
+                };
                 engine.set_last_error(outcome.durability_warning());
             }
             let (generation, _) = engine.replace_config_internal(next, false);

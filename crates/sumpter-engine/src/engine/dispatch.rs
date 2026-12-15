@@ -223,11 +223,20 @@ pub(super) fn retry_after_seconds(headers: &[(String, String)]) -> Option<f64> {
     retry_after_seconds_at(headers, now_unix())
 }
 
+pub(super) fn raw_retry_after_seconds(headers: &[(String, String)]) -> Option<f64> {
+    raw_retry_after_seconds_at(headers, now_unix())
+}
+
 /// Parse both RFC 7231 delta-seconds and HTTP-date forms. Values are bounded
 /// before they enter retry sleeps or client responses, so a malicious upstream
 /// cannot stall the sidecar for hours. The `now` parameter keeps unit tests
 /// deterministic and makes the date-vs-delta distinction explicit.
 fn retry_after_seconds_at(headers: &[(String, String)], now: f64) -> Option<f64> {
+    raw_retry_after_seconds_at(headers, now).map(|seconds| seconds.min(MAX_RETRY_AFTER_SECS))
+}
+
+fn raw_retry_after_seconds_at(headers: &[(String, String)], now: f64) -> Option<f64> {
+    const MAX_FINITE_RETRY_AFTER_SECS: f64 = 86_400.0 * 365.0;
     headers
         .iter()
         .filter(|(name, _)| {
@@ -240,7 +249,7 @@ fn retry_after_seconds_at(headers: &[(String, String)], now: f64) -> Option<f64>
                     .parse::<f64>()
                     .ok()
                     .filter(|n| n.is_finite() && *n >= 0.0)
-                    .map(|n| (n / 1000.0).min(MAX_RETRY_AFTER_SECS));
+                    .map(|n| (n / 1000.0).min(MAX_FINITE_RETRY_AFTER_SECS));
             }
             let seconds = value
                 .parse::<f64>()
@@ -254,7 +263,7 @@ fn retry_after_seconds_at(headers: &[(String, String)], now: f64) -> Option<f64>
                         .as_secs_f64();
                     Some((timestamp - now).max(0.0))
                 })?;
-            Some(seconds.min(MAX_RETRY_AFTER_SECS))
+            Some(seconds.min(MAX_FINITE_RETRY_AFTER_SECS))
         })
         .reduce(f64::max)
 }
@@ -1403,10 +1412,18 @@ impl Engine {
             .as_ref()
             .and_then(|client| client.passthrough.as_ref())
             .map_or_else(
-                || super::stream_retry::value_allows_retry(&request.raw),
+                || {
+                    parsed_json.and_then(Value::as_object).map_or_else(
+                        || super::stream_retry::value_allows_retry(&request.raw),
+                        super::stream_retry::value_allows_retry,
+                    )
+                },
                 |body| {
                     (body.is_empty() && matches!(method, "GET" | "HEAD" | "OPTIONS"))
-                        || super::stream_retry::request_allows_retry(body)
+                        || parsed_json.and_then(Value::as_object).map_or_else(
+                            || super::stream_retry::request_allows_retry(body),
+                            super::stream_retry::value_allows_retry,
+                        )
                 },
             )
             && !client_out.as_ref().is_some_and(|client| {
@@ -1862,14 +1879,28 @@ impl Engine {
                 }
                 outbound_timer.set_bytes(build.request.body.len());
                 drop(outbound_timer);
-                if let Some(profile) = config.request_policy.profile(
-                    &endpoint.endpoint_id,
-                    &endpoint.upstream_model,
-                    endpoint.protocol,
-                ) {
-                    let body =
-                        serde_json::from_slice::<Value>(&build.request.body).unwrap_or(Value::Null);
-                    if let Some(field) = profile.unsupported_field(&body) {
+                if let Some(profile) = config
+                    .request_policy
+                    .profile(
+                        &endpoint.endpoint_id,
+                        &endpoint.upstream_model,
+                        endpoint.protocol,
+                    )
+                    .filter(|profile| profile.has_any_denial())
+                {
+                    let is_passthrough = client_out
+                        .as_ref()
+                        .and_then(|client| client.passthrough.as_ref())
+                        .is_some();
+                    let owned_body;
+                    let body_ref = if is_passthrough && let Some(parsed) = parsed_json {
+                        parsed
+                    } else {
+                        owned_body = serde_json::from_slice::<Value>(&build.request.body)
+                            .unwrap_or(Value::Null);
+                        &owned_body
+                    };
+                    if let Some(field) = profile.unsupported_field(body_ref) {
                         guard.trace("skip", Some(&endpoint.endpoint_id), field, None);
                         policy_rejection = Some(field);
                         ineligible_endpoints.insert(endpoint.endpoint_id.clone());
@@ -2242,6 +2273,28 @@ impl Engine {
                                 retry.max_retry_duration_seconds,
                                 delay,
                             );
+                        let can_wrap_earlier = {
+                            let earlier_eligible = round_ordered
+                                [..endpoint_index.saturating_sub(1)]
+                                .iter()
+                                .any(|prev| {
+                                    !is_endpoint_excluded(
+                                        &prev.endpoint_id,
+                                        &exhausted_stream_endpoints,
+                                        &no_response_blocked_endpoints,
+                                        &ineligible_endpoints,
+                                    )
+                                });
+                            let sticky_can_wrap = round_sticky_endpoint_count > 0
+                                && endpoint_index <= round_sticky_endpoint_count
+                                && sticky_retry_number < sticky_retry_limit
+                                && round_state.sticky_retryable_failures > sticky_pass_checkpoint;
+                            let deferred_can_wrap = !realtime_request
+                                && round_state.retryable_failures > 0
+                                && (retry.max_deferred_rounds <= 0
+                                    || round < retry.max_deferred_rounds);
+                            earlier_eligible && (sticky_can_wrap || deferred_can_wrap)
+                        };
                         let failover = (config.request_policy.max_total_attempts == 0
                             || total_attempts < config.request_policy.max_total_attempts)
                             && retry.failover_on_stream_error
@@ -2250,14 +2303,15 @@ impl Engine {
                                 retry.max_retry_duration_seconds,
                                 Duration::ZERO,
                             )
-                            && round_ordered[endpoint_index..].iter().any(|next| {
-                                !is_endpoint_excluded(
-                                    &next.endpoint_id,
-                                    &exhausted_stream_endpoints,
-                                    &no_response_blocked_endpoints,
-                                    &ineligible_endpoints,
-                                )
-                            });
+                            && (can_wrap_earlier
+                                || round_ordered[endpoint_index..].iter().any(|next| {
+                                    !is_endpoint_excluded(
+                                        &next.endpoint_id,
+                                        &exhausted_stream_endpoints,
+                                        &no_response_blocked_endpoints,
+                                        &ineligible_endpoints,
+                                    )
+                                }));
                         if retry_same || failover {
                             self.unregister_live_telemetry(&request_id);
                             for chunk in &probed.prefix {
@@ -2330,6 +2384,28 @@ impl Engine {
                                 retry.max_retry_duration_seconds,
                                 delay,
                             );
+                        let can_wrap_earlier = {
+                            let earlier_eligible = round_ordered
+                                [..endpoint_index.saturating_sub(1)]
+                                .iter()
+                                .any(|prev| {
+                                    !is_endpoint_excluded(
+                                        &prev.endpoint_id,
+                                        &exhausted_stream_endpoints,
+                                        &no_response_blocked_endpoints,
+                                        &ineligible_endpoints,
+                                    )
+                                });
+                            let sticky_can_wrap = round_sticky_endpoint_count > 0
+                                && endpoint_index <= round_sticky_endpoint_count
+                                && sticky_retry_number < sticky_retry_limit
+                                && round_state.sticky_retryable_failures > sticky_pass_checkpoint;
+                            let deferred_can_wrap = !realtime_request
+                                && round_state.retryable_failures > 0
+                                && (retry.max_deferred_rounds <= 0
+                                    || round < retry.max_deferred_rounds);
+                            earlier_eligible && (sticky_can_wrap || deferred_can_wrap)
+                        };
                         let failover = (config.request_policy.max_total_attempts == 0
                             || total_attempts < config.request_policy.max_total_attempts)
                             && retry.failover_on_stream_error
@@ -2338,14 +2414,15 @@ impl Engine {
                                 retry.max_retry_duration_seconds,
                                 Duration::ZERO,
                             )
-                            && round_ordered[endpoint_index..].iter().any(|next| {
-                                !is_endpoint_excluded(
-                                    &next.endpoint_id,
-                                    &exhausted_stream_endpoints,
-                                    &no_response_blocked_endpoints,
-                                    &ineligible_endpoints,
-                                )
-                            });
+                            && (can_wrap_earlier
+                                || round_ordered[endpoint_index..].iter().any(|next| {
+                                    !is_endpoint_excluded(
+                                        &next.endpoint_id,
+                                        &exhausted_stream_endpoints,
+                                        &no_response_blocked_endpoints,
+                                        &ineligible_endpoints,
+                                    )
+                                }));
                         for chunk in &probed.prefix {
                             self.capture_upstream_chunk(
                                 &request_id,
@@ -2376,13 +2453,14 @@ impl Engine {
                             *used += 1;
                             endpoint_index -= 1;
                             guard.wait_retry(delay).await;
-                        } else if failover {
-                            exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
                         } else {
-                            // No response bytes were committed, so return a
-                            // normal proxy error instead of a broken 200 SSE
-                            // body that makes the client report a disconnect.
-                            endpoint_index = round_ordered.len();
+                            exhausted_stream_endpoints.insert(endpoint.endpoint_id.clone());
+                            if !failover {
+                                // No response bytes were committed, so return a
+                                // normal proxy error instead of a broken 200 SSE
+                                // body that makes the client report a disconnect.
+                                endpoint_index = round_ordered.len();
+                            }
                         }
                         continue;
                     }
@@ -2442,6 +2520,7 @@ impl Engine {
                         &request_id,
                         response_timeout,
                         result,
+                        decision.and_then(|d| d.raw_retry_after_seconds),
                         &mut round_state,
                     )
                 };
@@ -2772,6 +2851,7 @@ impl Engine {
         request_id: &str,
         response_timeout: Option<f64>,
         result: Result<crate::outbound::UpstreamResponse, TransportError>,
+        body_raw_retry_after: Option<f64>,
         round_state: &mut RoundState,
     ) -> Option<crate::outbound::UpstreamResponse> {
         match result {
@@ -2801,6 +2881,13 @@ impl Engine {
                 if RetryPolicy::is_endpoint_retryable_status(response.status) {
                     let attempt_ttfb_ms = attempt_started.elapsed().as_millis() as i64;
                     let retry_after = retry_after_seconds(&response.headers);
+                    let raw_retry_after = match (
+                        raw_retry_after_seconds(&response.headers),
+                        body_raw_retry_after,
+                    ) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
                     let failure = FailureInfo::upstream_http(
                         response.status,
                         upstream_request_id(&response.headers),
@@ -2825,7 +2912,7 @@ impl Engine {
                         round_state.sticky_retryable_failures += 1;
                     }
                     round_state.note_retry_after(&response.headers);
-                    round_state.note_failure(Some(response.status), retry_after);
+                    round_state.note_failure(Some(response.status), raw_retry_after);
                     round_state.last_failure = Some(failure);
                     return None;
                 }

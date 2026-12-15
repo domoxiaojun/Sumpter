@@ -1182,3 +1182,205 @@ fn historical_truncated_base64_image_is_replaced_but_latest_turn_is_preserved() 
     // Latest turn image preserved verbatim (never silently stripped on current turn).
     assert_eq!(msgs[2]["content"][0]["type"], "image_url");
 }
+
+#[test]
+fn repair_handles_split_parallel_user_results_trailing_tool_use_and_historical_tool_images() {
+    // 1. Parallel tool_use answered across two consecutive user messages + historical truncated image in tool_result.
+    let req = sumpter_core::routing::RoutingRequest::from_value(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "tools": [
+            {"name": "read_a", "input_schema": {"type": "object"}},
+            {"name": "read_b", "input_schema": {"type": "object"}}
+        ],
+        "messages": [
+            {"role": "user", "content": "start"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_1", "name": "read_a", "input": {}},
+                    {"type": "tool_use", "id": "call_2", "name": "read_b", "input": {}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "result_a"},
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+                        }
+                    ]
+                }]
+            },
+            {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_2",
+                    "content": "result_b"
+                }]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_trailing", "name": "read_a", "input": {}}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    // OpenAI Chat checker must accept historical truncated tool_result image after repair.
+    let chat = sumpter_core::bridge::try_make_openai_chat_body(&req, "gpt-5", None, false).unwrap();
+    let msgs = chat["messages"].as_array().unwrap();
+    let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_msgs.len(), 3);
+    assert_eq!(tool_msgs[0]["tool_call_id"], "call_1");
+    assert!(
+        tool_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[Image omitted: incomplete or corrupted data]")
+    );
+    assert_eq!(tool_msgs[1]["tool_call_id"], "call_2");
+    assert_eq!(tool_msgs[1]["content"], "result_b");
+    assert_eq!(tool_msgs[2]["tool_call_id"], "call_trailing");
+
+    // Gemini body must not have consecutive user turns and must answer trailing tool_use.
+    let gemini = sumpter_core::bridge_gemini::try_make_gemini_body(&req, None, None).unwrap();
+    let contents = gemini["contents"].as_array().unwrap();
+    for pair in contents.windows(2) {
+        assert_ne!(
+            pair[0]["role"], pair[1]["role"],
+            "Gemini turns must alternate"
+        );
+    }
+    assert_eq!(contents.last().unwrap()["role"], "user");
+}
+
+#[test]
+fn streaming_base64_validator_catches_exif_thumbnail_truncation_gif_mid_3b_and_invalid_quartet() {
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b2 & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    // Truncated JPEG whose APP1 header contains an embedded EXIF thumbnail ending with FF D9,
+    // followed by main SOS (FF DA) without a closing main EOI.
+    let mut truncated_exif_jpeg = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE1, 0x00, 0x08, // APP1 length = 8 (6 payload bytes)
+        0xAA, 0xBB, 0xFF, 0xD9, 0xCC, 0xDD, // embedded thumbnail EOI inside APP1!
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, // SOS length = 4
+        0x11, 0x22, 0x33, 0x44, // truncated scan data (no main FF D9)
+    ];
+    assert!(sumpter_core::bridge::is_truncated_base64_image(
+        "image/jpeg",
+        &b64_encode(&truncated_exif_jpeg)
+    ));
+    truncated_exif_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    assert!(!sumpter_core::bridge::is_truncated_base64_image(
+        "image/jpeg",
+        &b64_encode(&truncated_exif_jpeg)
+    ));
+
+    // Truncated GIF containing 0x3B inside palette/payload but not at trailer.
+    let mut truncated_gif = b"GIF89a\x01\x00\x01\x00\x3B\x00\x00\x2C\x00".to_vec();
+    assert!(sumpter_core::bridge::is_truncated_base64_image(
+        "image/gif",
+        &b64_encode(&truncated_gif)
+    ));
+    truncated_gif.push(0x3B);
+    assert!(!sumpter_core::bridge::is_truncated_base64_image(
+        "image/gif",
+        &b64_encode(&truncated_gif)
+    ));
+
+    // Invalid Base64 length % 4 == 1 must be flagged as truncated.
+    let mut broken_b64 = b64_encode(&truncated_gif);
+    broken_b64.push('A');
+    assert!(sumpter_core::bridge::is_truncated_base64_image(
+        "image/gif",
+        &broken_b64
+    ));
+}
+
+#[test]
+fn stream_bridges_preserve_post_tool_thinking_and_non_overlapping_parallel_tool_blocks() {
+    use sumpter_core::bridge::SseBridge;
+    // Responses stream: parallel tool calls + post-tool reasoning delta.
+    let mut bridge =
+        sumpter_core::bridge::ResponsesStreamBridge::new("m1".into(), "gpt-5".into(), false);
+    let frames = [
+        json!({"type": "response.created", "response": {"model": "gpt-5"}}),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_0", "call_id": "c_0", "name": "t0", "arguments": ""}}),
+        json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "c_1", "name": "t1", "arguments": ""}}),
+        json!({"type": "response.function_call_arguments.delta", "item_id": "fc_0", "delta": "{\"a\":1}"}),
+        json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "{\"b\":2}"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": "fc_0", "call_id": "c_0", "name": "t0", "arguments": "{\"a\":1}"}}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "c_1", "name": "t1", "arguments": "{\"b\":2}"}}),
+        json!({"type": "response.reasoning_summary_text.delta", "delta": "post-tool thought"}),
+        json!({"type": "response.completed", "response": {"status": "completed"}}),
+    ];
+    let mut raw = Vec::new();
+    for f in &frames {
+        raw.extend(bridge.feed(format!("data: {f}\n\n").as_bytes()));
+    }
+    let text = String::from_utf8(raw).unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // Verify strict non-overlapping content_block_start / content_block_stop pairing.
+    let mut active_block: Option<u64> = None;
+    let mut saw_post_tool_thinking = false;
+    for ev in &events {
+        match ev["type"].as_str() {
+            Some("content_block_start") => {
+                assert!(
+                    active_block.is_none(),
+                    "overlapping content_block_start: {events:?}"
+                );
+                active_block = ev["index"].as_u64();
+            }
+            Some("content_block_stop") => {
+                assert_eq!(active_block, ev["index"].as_u64());
+                active_block = None;
+            }
+            Some("content_block_delta")
+                if ev["delta"]["type"] == "thinking_delta"
+                    && ev["delta"]["thinking"] == "post-tool thought" =>
+            {
+                saw_post_tool_thinking = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(active_block.is_none());
+    assert!(saw_post_tool_thinking, "post-tool thinking must stream");
+}

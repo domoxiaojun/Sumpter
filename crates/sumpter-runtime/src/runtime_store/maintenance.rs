@@ -75,6 +75,12 @@ pub(super) fn commit_pending(
     connection: &mut Connection,
     pending: &mut PendingBatch,
 ) -> crate::database::Result<()> {
+    {
+        let mut overflow = inner.overflow_completions.lock().unwrap();
+        while let Some(msg) = overflow.pop_front() {
+            pending.upsert(msg, inner);
+        }
+    }
     if pending.is_empty() {
         return Ok(());
     }

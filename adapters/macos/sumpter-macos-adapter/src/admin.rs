@@ -38,8 +38,294 @@ use sumpter_admin::runtime::{
 };
 use sumpter_engine::PlatformNotice;
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatus {
+    pub running: bool,
+    pub state: &'static str,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+struct ProxyRuntime {
+    task: Option<crate::server::ServerHandle>,
+    local: Option<SocketAddr>,
+    tls: Option<sumpter_engine::inbound_tls::LoadedTls>,
+    https_local: Option<SocketAddr>,
+}
+
+#[derive(Clone)]
+pub struct ProxySupervisor {
+    engine: Engine,
+    runtime: std::sync::Arc<tokio::sync::Mutex<ProxyRuntime>>,
+}
+
+impl ProxySupervisor {
+    pub fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            runtime: std::sync::Arc::new(tokio::sync::Mutex::new(ProxyRuntime {
+                task: None,
+                local: None,
+                tls: None,
+                https_local: None,
+            })),
+        }
+    }
+
+    fn listener_address(config: &sumpter_core::config::AppConfig) -> Result<SocketAddr, String> {
+        if !(0..=65535).contains(&config.listener.port) {
+            return Err(format!("invalid port: {}", config.listener.port));
+        }
+        Ok(crate::server::bind_address(
+            &config.listener.host,
+            config.listener.port as u16,
+        ))
+    }
+
+    pub async fn status(&self) -> ProxyStatus {
+        let mut runtime = self.runtime.lock().await;
+        Self::discard_finished(&mut runtime);
+        Self::snapshot(&runtime)
+    }
+
+    pub async fn start(&self) -> Result<ProxyStatus, String> {
+        if let Some(issue) = self.engine.runtime_database_issue() {
+            return Err(issue.message);
+        }
+        let mut runtime = self.runtime.lock().await;
+        Self::discard_finished(&mut runtime);
+        if runtime.task.is_some() {
+            return Ok(Self::snapshot(&runtime));
+        }
+        let config = self.engine.config();
+        let address = Self::listener_address(&config)?;
+        let https = sumpter_engine::inbound_tls::prepare_https(address, &config.listener)
+            .map_err(|error| error.to_string())?;
+        let tls = https.as_ref().map(|(_, tls)| tls.clone());
+        let listeners = sumpter_engine::inbound_tls::bind_proxy_listeners(address, https)
+            .await
+            .map_err(|error| format!("proxy 监听失败 {address}: {error}"))?;
+        let (local, https_local) = listeners.addresses().map_err(|error| error.to_string())?;
+        runtime.local = Some(local);
+        runtime.https_local = https_local;
+        runtime.tls = tls;
+        runtime.task = Some(crate::server::serve_bound_proxy(
+            crate::server::router(self.engine.clone()),
+            listeners,
+        ));
+        let status = Self::snapshot(&runtime);
+        self.publish(&status);
+        Ok(status)
+    }
+
+    pub async fn stop_graceful(&self, drain_timeout: std::time::Duration) -> ProxyStatus {
+        let mut runtime = self.runtime.lock().await;
+        if let Some(task) = runtime.task.take() {
+            task.shutdown_graceful(drain_timeout).await;
+        }
+        runtime.local = None;
+        runtime.https_local = None;
+        runtime.tls = None;
+        let status = Self::snapshot(&runtime);
+        self.publish(&status);
+        status
+    }
+
+    /// 同步内存或新提交配置对应的 HTTP/HTTPS listener（含重叠端口先停后起及失败回滚）。
+    pub async fn apply_config(
+        &self,
+        config: sumpter_core::config::AppConfig,
+    ) -> Result<(String, Vec<String>, ProxyStatus), String> {
+        let desired = Self::listener_address(&config)?;
+        let https = sumpter_engine::inbound_tls::prepare_https(desired, &config.listener)
+            .map_err(|error| error.to_string())?;
+        let desired_https = https.as_ref().map(|(address, _)| *address);
+        let tls = https.as_ref().map(|(_, tls)| tls.clone());
+        let mut runtime = self.runtime.lock().await;
+        Self::discard_finished(&mut runtime);
+        if runtime.task.is_none() && self.engine.runtime_database_issue().is_none() {
+            let listeners = sumpter_engine::inbound_tls::bind_proxy_listeners(desired, https)
+                .await
+                .map_err(|error| format!("proxy 监听失败: {error}"))?;
+            let (local, https_local) = listeners.addresses().map_err(|error| error.to_string())?;
+            let (generation, warnings) = self.engine.replace_config(config);
+            runtime.local = Some(local);
+            runtime.https_local = https_local;
+            runtime.tls = tls;
+            runtime.task = Some(crate::server::serve_bound_proxy(
+                crate::server::router(self.engine.clone()),
+                listeners,
+            ));
+            let status = Self::snapshot(&runtime);
+            self.publish(&status);
+            return Ok((generation, warnings, status));
+        }
+        let rebind = runtime.task.is_some()
+            && (runtime.local.map(|addr| {
+                (
+                    addr.ip(),
+                    desired.port() != 0 && addr.port() != desired.port(),
+                )
+            }) != Some((desired.ip(), false))
+                || runtime.https_local != desired_https
+                || !sumpter_engine::inbound_tls::same_tls(runtime.tls.as_ref(), tls.as_ref()));
+        if !rebind {
+            let (generation, warnings) = self.engine.replace_config(config);
+            return Ok((generation, warnings, Self::snapshot(&runtime)));
+        }
+        let previous_http = runtime.local;
+        let previous_https = runtime.https_local.zip(runtime.tls.clone());
+        let overlap = [Some(desired), desired_https]
+            .into_iter()
+            .flatten()
+            .any(|next| {
+                [runtime.local, runtime.https_local]
+                    .into_iter()
+                    .flatten()
+                    .any(|previous| previous.port() == next.port())
+            });
+        if overlap {
+            if let Some(task) = runtime.task.take() {
+                task.shutdown().await;
+            }
+            runtime.local = None;
+            runtime.https_local = None;
+        }
+        let listeners = match sumpter_engine::inbound_tls::bind_proxy_listeners(desired, https)
+            .await
+        {
+            Ok(listeners) => listeners,
+            Err(error) => {
+                let mut message = format!("新 proxy 监听失败: {error}");
+                if overlap && let Some(address) = previous_http {
+                    match sumpter_engine::inbound_tls::bind_proxy_listeners(address, previous_https)
+                        .await
+                    {
+                        Ok(listeners) => {
+                            let (local, https_local) =
+                                listeners.addresses().map_err(|error| error.to_string())?;
+                            runtime.local = Some(local);
+                            runtime.https_local = https_local;
+                            runtime.task = Some(crate::server::serve_bound_proxy(
+                                crate::server::router(self.engine.clone()),
+                                listeners,
+                            ));
+                            message.push_str("；旧 HTTP/HTTPS listener 已恢复");
+                        }
+                        Err(restore) => {
+                            message.push_str(&format!("；旧 listener 恢复失败: {restore}"))
+                        }
+                    }
+                }
+                self.publish(&Self::snapshot(&runtime));
+                return Err(message);
+            }
+        };
+        let (local, https_local) = listeners.addresses().map_err(|error| error.to_string())?;
+        let (generation, warnings) = self.engine.replace_config(config);
+        let task =
+            crate::server::serve_bound_proxy(crate::server::router(self.engine.clone()), listeners);
+        if let Some(previous) = runtime.task.replace(task) {
+            previous.shutdown().await;
+        }
+        runtime.local = Some(local);
+        runtime.https_local = https_local;
+        runtime.tls = tls;
+        let status = Self::snapshot(&runtime);
+        self.publish(&status);
+        Ok((generation, warnings, status))
+    }
+
+    /// 同步磁盘监控或 `/__reload` 已经更新到 `Engine` 的当前配置对应的 listener 绑定。
+    pub async fn sync_active_config(&self) -> Result<(), String> {
+        let config = self.engine.config().as_ref().clone();
+        let desired = Self::listener_address(&config)?;
+        let https = sumpter_engine::inbound_tls::prepare_https(desired, &config.listener)
+            .map_err(|error| error.to_string())?;
+        let desired_https = https.as_ref().map(|(address, _)| *address);
+        let tls = https.as_ref().map(|(_, tls)| tls.clone());
+        let runtime = self.runtime.lock().await;
+        let needs_change = match runtime.task.as_ref() {
+            None => self.engine.runtime_database_issue().is_none(),
+            Some(task) if task.is_finished() => self.engine.runtime_database_issue().is_none(),
+            Some(_) => {
+                runtime.local.map(|addr| {
+                    (
+                        addr.ip(),
+                        desired.port() != 0 && addr.port() != desired.port(),
+                    )
+                }) != Some((desired.ip(), false))
+                    || runtime.https_local != desired_https
+                    || !sumpter_engine::inbound_tls::same_tls(runtime.tls.as_ref(), tls.as_ref())
+            }
+        };
+        drop(runtime);
+        if needs_change {
+            self.apply_config(config).await.map(|_| ())?;
+        }
+        Ok(())
+    }
+
+    /// 监听 `ConfigReloaded`（覆盖 `config_watch` 与 `/__reload`），自动热重绑数据面端口/TLS。
+    pub fn spawn_notice_sync(&self) -> tokio::task::JoinHandle<()> {
+        let supervisor = self.clone();
+        let shutdown = self.engine.shutdown_token();
+        let mut rx = self.engine.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    received = rx.recv() => match received {
+                        Ok(EngineNotice::ConfigReloaded { .. })
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Err(error) = supervisor.sync_active_config().await {
+                                supervisor.engine.set_last_error(Some(error));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        })
+    }
+
+    fn discard_finished(runtime: &mut ProxyRuntime) {
+        if runtime.task.as_ref().is_some_and(|task| task.is_finished()) {
+            runtime.task = None;
+            runtime.local = None;
+            runtime.https_local = None;
+            runtime.tls = None;
+        }
+    }
+
+    fn snapshot(runtime: &ProxyRuntime) -> ProxyStatus {
+        let running = runtime.task.is_some();
+        ProxyStatus {
+            running,
+            state: if running { "running" } else { "stopped" },
+            host: runtime.local.map(|address| address.ip().to_string()),
+            port: runtime.local.map(|address| address.port()),
+        }
+    }
+
+    fn publish(&self, status: &ProxyStatus) {
+        self.engine
+            .publish_proxy_state(status.running, status.host.clone(), status.port);
+    }
+}
+
 pub fn admin_router(engine: Engine) -> Router {
-    Router::new()
+    build_admin_router(engine, None)
+}
+
+pub fn admin_router_with_proxy(engine: Engine, proxy: ProxySupervisor) -> Router {
+    build_admin_router(engine, Some(proxy))
+}
+
+fn build_admin_router(engine: Engine, proxy: Option<ProxySupervisor>) -> Router {
+    let mut router = Router::new()
         .route("/admin/status", get(status))
         .route("/admin/runtime/summary", get(runtime_summary))
         .route("/admin/runtime/events", get(runtime_events))
@@ -116,7 +402,11 @@ pub fn admin_router(engine: Engine) -> Router {
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(engine.clone(), guard))
-        .with_state(engine)
+        .with_state(engine);
+    if let Some(proxy) = proxy {
+        router = router.layer(axum::Extension(proxy));
+    }
+    router
 }
 
 /// loopback + token 双门禁。
@@ -158,15 +448,26 @@ fn admin_access_error(
     (!token_ok).then_some(("bad_token", "X-Control-Token 缺失或不匹配"))
 }
 
-async fn status(State(engine): State<Engine>) -> Response {
+async fn status(
+    State(engine): State<Engine>,
+    proxy: Option<axum::Extension<ProxySupervisor>>,
+) -> Response {
     let config = engine.config();
     let runtime = engine.runtime_snapshot();
-    let health = health::evaluate(
-        &runtime.recent_events,
-        engine.runtime_database_issue().is_none(),
-    );
+    let db_ok = engine.runtime_database_issue().is_none();
+    let proxy_status = match proxy {
+        Some(axum::Extension(supervisor)) => Some(supervisor.status().await),
+        None => None,
+    };
+    let running = db_ok && proxy_status.as_ref().is_none_or(|st| st.running);
+    let health = health::evaluate(&runtime.recent_events, running);
+    let active_port = proxy_status
+        .as_ref()
+        .and_then(|st| st.port)
+        .map(i64::from)
+        .unwrap_or(config.listener.port);
     json_ok(&json!({
-        "running": engine.runtime_database_issue().is_none(),
+        "running": running,
         "runtimeDatabaseIssue": engine.runtime_database_issue(),
         "runtimeApiVersion": 1,
         "generation": engine.generation(),
@@ -174,7 +475,7 @@ async fn status(State(engine): State<Engine>) -> Response {
         "listener": {
             "httpsPort": config.listener.https_port(),
             "host": config.listener.host,
-            "port": config.listener.port,
+            "port": active_port,
             "allowedCIDRs": config.listener.allowed_cidrs,
             "trustedProxyCIDRs": config.listener.trusted_proxy_cidrs,
             "hasAuthToken": config.listener.has_inbound_auth(),
@@ -217,6 +518,7 @@ struct SaveConfigBody {
 /// one transaction. Offline App saves remain local, before a sidecar exists.
 async fn save_config(
     State(engine): State<Engine>,
+    proxy: Option<axum::Extension<ProxySupervisor>>,
     payload: JsonPayload<SaveConfigBody>,
 ) -> Response {
     let body = match require_json(payload) {
@@ -253,9 +555,10 @@ async fn save_config(
         }
     };
     let guard = engine.config_transaction().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        if body.expected_generation != engine.generation() {
+    let engine_for_disk = engine.clone();
+    let previous_config = engine.config().as_ref().clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        if body.expected_generation != engine_for_disk.generation() {
             return Err((
                 StatusCode::CONFLICT,
                 "generation_conflict",
@@ -268,18 +571,18 @@ async fn save_config(
             .map_err(|error| invalid(error.to_string()))?;
         let config = config.normalized();
         validate_config(&config).map_err(invalid)?;
-        let dir = engine.config_dir().ok_or_else(|| {
+        let dir = engine_for_disk.config_dir().ok_or_else(|| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no_config_dir",
                 "配置目录不可用".into(),
             )
         })?;
-        engine.shared().note_config_written_config(&config);
+        engine_for_disk.shared().note_config_written_config(&config);
         let outcome = match dir.save_config(&config) {
             Ok(outcome) => outcome,
             Err(error) => {
-                engine.shared().clear_suppressed_config_hash();
+                engine_for_disk.shared().clear_suppressed_config_hash();
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "config_write_failed",
@@ -287,32 +590,72 @@ async fn save_config(
                 ));
             }
         };
-        let durability_warning = outcome.durability_warning();
-        let (generation, mut warnings) = engine.replace_config(config);
-        engine.set_last_error(durability_warning.clone());
-        if let Some(warning) = durability_warning {
-            warnings.push(warning);
-        }
-        Ok(json!({"reloaded": true, "generation": generation, "warnings": warnings}))
+        Ok((config, outcome.durability_warning(), dir))
     })
     .await;
-    match result {
-        Ok(Ok(value)) => json_ok(&value),
-        Ok(Err((status, code, message))) => api_error(status, code, &message),
-        Err(join) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config_write_failed",
-            &join.to_string(),
-        ),
+
+    let (config, durability_warning, dir) = match prepared {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err((status, code, message))) => return api_error(status, code, &message),
+        Err(join) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_write_failed",
+                &join.to_string(),
+            );
+        }
+    };
+
+    let applied = if let Some(axum::Extension(supervisor)) = proxy {
+        supervisor
+            .apply_config(config)
+            .await
+            .map(|(generation, warnings, _)| (generation, warnings))
+    } else {
+        Ok(engine.replace_config(config))
+    };
+
+    match applied {
+        Ok((generation, mut warnings)) => {
+            drop(guard);
+            engine.set_last_error(durability_warning.clone());
+            if let Some(warning) = durability_warning {
+                warnings.push(warning);
+            }
+            json_ok(&json!({"reloaded": true, "generation": generation, "warnings": warnings}))
+        }
+        Err(bind_error) => {
+            let engine_rollback = engine.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                engine_rollback
+                    .shared()
+                    .note_config_written_config(&previous_config);
+                let _ = dir.save_config(&previous_config);
+            })
+            .await;
+            drop(guard);
+            engine.set_last_error(Some(bind_error.clone()));
+            api_error(StatusCode::CONFLICT, "listener_bind_failed", &bind_error)
+        }
     }
 }
 
-async fn reload(State(engine): State<Engine>, body: Bytes) -> Response {
+async fn reload(
+    State(engine): State<Engine>,
+    proxy: Option<axum::Extension<ProxySupervisor>>,
+    body: Bytes,
+) -> Response {
     if let Err(response) = require_optional_json_object(&body) {
         return response;
     }
     match engine.reload_config().await {
         Ok((generation, warnings)) => {
+            if let Some(axum::Extension(supervisor)) = proxy
+                && let Err(bind_error) = supervisor.sync_active_config().await
+            {
+                engine.set_last_error(Some(bind_error.clone()));
+                return api_error(StatusCode::CONFLICT, "listener_bind_failed", &bind_error);
+            }
             engine.set_last_error(None);
             json_ok(&json!({
                 "generation": generation,
@@ -497,8 +840,20 @@ async fn reset_runtime(State(engine): State<Engine>) -> Response {
     runtime::reset_runtime(engine.shared()).await
 }
 
-async fn recreate_runtime(State(engine): State<Engine>) -> Response {
-    runtime::recreate_runtime(engine.shared()).await
+async fn recreate_runtime(
+    State(engine): State<Engine>,
+    proxy: Option<axum::Extension<ProxySupervisor>>,
+) -> Response {
+    let response = runtime::recreate_runtime(engine.shared()).await;
+    if response.status().is_success()
+        && let Some(axum::Extension(supervisor)) = proxy
+        && !supervisor.status().await.running
+        && let Err(error) = supervisor.start().await
+    {
+        engine.set_last_error(Some(error.clone()));
+        return api_error(StatusCode::CONFLICT, "proxy_start_failed", &error);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -659,8 +1014,19 @@ async fn diagnostic_capture(State(engine): State<Engine>) -> Response {
 async fn diagnostic_capture_detail(
     State(engine): State<Engine>,
     Path(request_id): Path<String>,
+    query: Result<Query<diagnostics::DiagnosticCaptureDetailQuery>, QueryRejection>,
 ) -> Response {
-    diagnostics::diagnostic_capture_detail(engine.shared(), &request_id).await
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                &rejection.to_string(),
+            );
+        }
+    };
+    diagnostics::diagnostic_capture_detail_with_query(engine.shared(), &request_id, query).await
 }
 
 /// 按记录流式编码并使用有界 channel 背压。默认是源数据；只有调用方主动
@@ -1635,6 +2001,113 @@ mod tests {
         );
 
         server.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn proxy_supervisor_recovers_after_runtime_recreate_and_live_rebinds_port() {
+        let root = std::env::temp_dir().join(format!(
+            "sumpter-macos-supervisor-{}",
+            rand::random::<u64>()
+        ));
+        let dir = ConfigDir::new(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        // Create a valid SQLite database with legacy schema_version=1 to simulate startup DB issue.
+        let status = std::process::Command::new("sqlite3")
+            .arg(root.join("runtime.sqlite3"))
+            .arg(
+                "CREATE TABLE runtime_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+                 INSERT INTO runtime_meta(key, value) VALUES('schema_version', '1');",
+            )
+            .status()
+            .expect("sqlite3 binary available on macOS");
+        assert!(status.success());
+        let mut config = AppConfig::bootstrap();
+        config.listener.host = "127.0.0.1".into();
+        config.listener.port = 0;
+        let config = config.normalized();
+        let _ = dir.save_config(&config).unwrap();
+
+        let engine = Engine::new(
+            config.clone(),
+            Some(dir.clone()),
+            Arc::new(crate::outbound::ReqwestTransport::new()),
+            "sup-token".into(),
+        );
+        assert!(engine.runtime_database_issue().is_some());
+        let proxy = ProxySupervisor::new(engine.clone());
+        let (admin_addr, admin_srv) = crate::server::serve_router(
+            admin_router_with_proxy(engine.clone(), proxy.clone()),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{admin_addr}");
+
+        // Before recreate, status must truthfully report running=false.
+        let st1_bytes = client
+            .get(format!("{base}/admin/status"))
+            .header("x-control-token", "sup-token")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let st1: Value = serde_json::from_slice(&st1_bytes).unwrap();
+        assert_eq!(st1["running"], false);
+
+        // Recreating runtime database must automatically bind and start the proxy listener.
+        let rec = client
+            .post(format!("{base}/admin/runtime/recreate"))
+            .header("x-control-token", "sup-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rec.status(), StatusCode::OK);
+
+        let st2_bytes = client
+            .get(format!("{base}/admin/status"))
+            .header("x-control-token", "sup-token")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let st2: Value = serde_json::from_slice(&st2_bytes).unwrap();
+        assert_eq!(st2["running"], true);
+        let bound_port = st2["listener"]["port"].as_u64().unwrap();
+        assert!(bound_port > 0);
+
+        // Live-rebind to a specific ephemeral port via PUT /admin/config.
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let mut next_cfg = engine.config().as_ref().clone();
+        next_cfg.listener.port = i64::from(target_port);
+        let save_res = client
+            .put(format!("{base}/admin/config"))
+            .header("x-control-token", "sup-token")
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_string(&json!({
+                    "expectedGeneration": engine.generation(),
+                    "config": next_cfg,
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), StatusCode::OK);
+        assert_eq!(proxy.status().await.port, Some(target_port));
+
+        let _ = proxy.stop_graceful(Duration::from_secs(1)).await;
+        admin_srv.shutdown().await;
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 }

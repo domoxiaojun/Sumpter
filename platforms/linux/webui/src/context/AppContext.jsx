@@ -428,8 +428,8 @@ export function AppProvider({ children }) {
       ?? 0);
     addToast(
       expanded > 0
-        ? `配置已升级到 v${notice?.toSchema || 4}：${expanded} 个入口已转为“自动（四协议）”，请按上游能力复核`
-        : `配置已安全升级到 v${notice?.toSchema || 4}`,
+        ? `配置已升级到 v${notice?.toSchema || 7}：${expanded} 个入口已转为“自动（四协议）”，请按上游能力复核`
+        : `配置已安全升级到 v${notice?.toSchema || 7}`,
       'info',
       10000,
     );

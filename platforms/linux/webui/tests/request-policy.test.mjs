@@ -133,6 +133,24 @@ test('代理脱敏处理密码中含 @ 且自定义头禁止覆写鉴权/非 ASC
   assert.equal(isForbiddenCustomHeader('Authorization'), true);
   assert.equal(isForbiddenCustomHeader('x-api-key'), true);
   assert.equal(isForbiddenCustomHeader('Content-Type'), true);
+  assert.equal(isForbiddenCustomHeader('Proxy-Authenticate'), true);
+  assert.equal(isForbiddenCustomHeader('Sec-WebSocket-Protocol'), true);
+  assert.equal(isForbiddenCustomHeader('X-Sumpter-Client'), true);
   assert.throws(() => normalizeCustomHeaders({ 'X-Team': '中文' }));
   assert.deepEqual(normalizeCustomHeaders({ 'X-Team': '__SUMPTER_REDACTED__' }), { 'X-Team': '__SUMPTER_REDACTED__' });
+});
+
+test('RoutingPage 显式导入 CardDescription 且自定义分流规则默认不强注入 websearch 并提供 Gemini 协议', async () => {
+  const { readFileSync } = await import('node:fs');
+  const routingSource = readFileSync(new URL('../src/pages/RoutingPage.jsx', import.meta.url), 'utf8');
+  assert.match(routingSource, /import\s*\{[^}]*\bCardDescription\b[^}]*\}\s*from\s*'\.\.\/components\/ui\/card\.jsx'/);
+  assert.match(routingSource, /match\.messagesContain/);
+
+  const editorSource = readFileSync(new URL('../src/components/FeatureRuleEditor.jsx', import.meta.url), 'utf8');
+  assert.match(editorSource, /requestKind:\s*rule\?\.match\?\.requestKind\s*\|\|\s*''/);
+  assert.match(editorSource, /<option value="">不限请求用途<\/option>/);
+  assert.match(editorSource, /<option value="gemini">Google Gemini<\/option>/);
+
+  const providersSource = readFileSync(new URL('../src/pages/PrimaryProvidersPage.jsx', import.meta.url), 'utf8');
+  assert.match(providersSource, /status:\s*'获取失败'[\s\S]*?attemptedAt:\s*new Date\(\)\.toISOString\(\)/);
 });

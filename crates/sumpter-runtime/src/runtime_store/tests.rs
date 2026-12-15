@@ -3726,6 +3726,7 @@ fn pending_batch_resets_local_byte_accounting_after_take() {
     let inner = Arc::new(Inner {
         path: PathBuf::from("pending-bytes.sqlite3"),
         sender: mpsc::sync_channel(1).0,
+        overflow_completions: Mutex::new(VecDeque::new()),
         state: Mutex::new(StoreState {
             next_seq: 1,
             next_change_seq: 1,
@@ -4698,6 +4699,172 @@ fn hard_backpressure_preserves_underlying_write_error_and_clears_on_recovery() {
     assert_eq!(recovered.storage.state, "ready");
     assert!(recovered.storage.last_error.is_none());
     assert!(!store.is_backpressured());
+
+    drop(store);
+    remove_test_dir(&dir);
+}
+
+#[test]
+fn full_channel_shutdown_drains_queued_and_overflow_completion_without_deadlock() {
+    let dir = test_dir("full-channel-shutdown");
+    let path = dir.join("runtime.sqlite3");
+    let (store, _) = RuntimeStore::new(&path).unwrap();
+
+    // Persist an initial in-flight event on disk.
+    let mut inflight = event(
+        "active-req-1",
+        KIND_CLIENT,
+        0,
+        RuntimeEventPhase::InFlight,
+        None,
+        event_now(),
+    );
+    inflight.request_id = Some("req-active-1".into());
+    store.enqueue(inflight, RuntimeCounters::default()).unwrap();
+    store.flush().unwrap();
+
+    // Pause commits so the 4096-slot sync_channel fills completely.
+    store.set_test_write_failure(true);
+    for index in 0..(PENDING_EVENTS_LIMIT + 32) {
+        let _ = store.enqueue(
+            event(
+                &format!("queued-fill-{index}"),
+                KIND_CLIENT,
+                200,
+                RuntimeEventPhase::Completed,
+                Some(RuntimeEventOutcome::Succeeded),
+                event_now(),
+            ),
+            RuntimeCounters::default(),
+        );
+    }
+
+    // Completing the active in-flight event while channel is full must succeed via overflow_completions.
+    let mut completed = event(
+        "active-req-1",
+        KIND_CLIENT,
+        200,
+        RuntimeEventPhase::Completed,
+        Some(RuntimeEventOutcome::Succeeded),
+        event_now(),
+    );
+    completed.request_id = Some("req-active-1".into());
+    store
+        .enqueue(completed, RuntimeCounters::default())
+        .expect("completion of active in-flight row must not fail on full channel");
+
+    // Re-enable writes and drop store immediately while channel is still full:
+    // shutdown must not deadlock and must drain both channel and overflow completion.
+    store.set_test_write_failure(false);
+    let started = std::time::Instant::now();
+    drop(store);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+
+    let conn = Connection::open(&path).unwrap();
+    let stuck_inflight: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM runtime_events WHERE is_in_flight=1",
+            params![],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stuck_inflight, 0, "no orphaned in-flight row may remain");
+    let total_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM runtime_events", params![], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        total_rows >= PENDING_EVENTS_LIMIT as i64,
+        "queued writes must be drained before worker exit, got {total_rows}"
+    );
+    drop(conn);
+    remove_test_dir(&dir);
+}
+
+#[test]
+fn hourly_rollup_preserves_accounting_semantics_and_recovers_failed_flag() {
+    let dir = test_dir("rollup-semantics-recovery");
+    let path = dir.join("runtime.sqlite3");
+    let (store, _) = RuntimeStore::new(&path).unwrap();
+
+    let base_hour = ((event_now() as i64) / 3_600) * 3_600;
+    let mut ev = event(
+        "rollup-ev-1",
+        KIND_CLIENT,
+        200,
+        RuntimeEventPhase::Completed,
+        Some(RuntimeEventOutcome::Succeeded),
+        (base_hour + 120) as f64,
+    );
+    ev.source_format = Some(sumpter_core::config::ProviderProtocol::Anthropic);
+    ev.target_format = Some(sumpter_core::config::ProviderProtocol::Anthropic);
+    ev.stream_trace = Some(
+        serde_json::from_value(json!({
+            "usage": {"inputTokens": 500, "outputTokens": 100, "cacheReadInputTokens": 200},
+            "responseComplete": true,
+            "streamTruncated": false,
+        }))
+        .unwrap(),
+    );
+    store.enqueue(ev, RuntimeCounters::default()).unwrap();
+    store.flush().unwrap();
+
+    // Simulate a previous transient maintenance failure counter >= 2.
+    {
+        let conn = Connection::open(&path).unwrap();
+        set_meta(&conn, "hourly_rollup_failed", 2).unwrap();
+        mark_hourly_rollup_bucket(&conn, base_hour).unwrap();
+    }
+    let broken_status = crate::runtime_query::storage_details(&path).unwrap();
+    assert!(
+        broken_status.hourly_rollup_failed,
+        "failed count >= 2 must still report hourlyRollupFailed=true"
+    );
+
+    // Wait briefly for worker projection maintenance to rebuild dirty bucket and reset failed flag.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = crate::runtime_query::storage_details(&path).unwrap();
+        if st.hourly_rollup_complete && !st.hourly_rollup_failed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rollup did not recover: {st:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let query = crate::runtime_query::TrendQuery {
+        from: base_hour as f64,
+        to: (base_hour + 7_200) as f64,
+        granularity: crate::runtime_query::TrendGranularity::Hour,
+        filter: crate::runtime_query::RuntimeFilter::default(),
+        snapshot_seq: None,
+        snapshot_change_seq: None,
+        history_generation: None,
+    };
+    let series = crate::runtime_query::trends(&path, &query).unwrap();
+    assert!(series.rollup_used, "hour-aligned query should use rollup");
+    assert_eq!(
+        series.points[0].tokens.token_accounting_semantics,
+        "independent"
+    );
+    assert_eq!(series.points[0].tokens.token_accounting_quality, "complete");
+    assert_eq!(
+        series.points[1].tokens.token_accounting_semantics,
+        "unknown"
+    );
+    assert_eq!(
+        series.totals.tokens.token_accounting_semantics,
+        "independent"
+    );
+    assert_eq!(series.totals.tokens.token_accounting_quality, "complete");
 
     drop(store);
     remove_test_dir(&dir);

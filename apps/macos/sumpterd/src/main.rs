@@ -6,7 +6,6 @@
 //! - SIGTERM/SIGINT → flush 统计 → 退出;
 //! - pid 写入配置目录 `sumpterd.pid`,退出时清理。
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use std::sync::Arc;
 use serde_json::json;
 use sumpter_core::config::AppConfig;
 use sumpter_core::config_store::{ConfigDir, ConfigDirLock, ConfigLoadError, default_config_dir};
+use sumpter_macos_adapter::admin::{ProxySupervisor, admin_router_with_proxy};
 use sumpter_macos_adapter::engine::Engine;
 use sumpter_macos_adapter::outbound::ReqwestTransport;
 use sumpter_macos_adapter::server;
@@ -81,9 +81,15 @@ fn main() -> ExitCode {
             }
             (normalized, loaded.migration_notice)
         }
-        Err(ConfigLoadError::Io { .. }) => {
+        Err(ConfigLoadError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
             eprintln!("config.json 不存在,以 bootstrap 空配置启动");
             (AppConfig::bootstrap().normalized(), None)
+        }
+        Err(e @ ConfigLoadError::Io { .. }) => {
+            eprintln!("读取 config.json 失败: {e}");
+            return ExitCode::FAILURE;
         }
         Err(e @ ConfigLoadError::Parse { .. }) => {
             eprintln!("{e}");
@@ -135,8 +141,6 @@ async fn run(
         }
     };
 
-    let host = config.listener.host.clone();
-    let port = config.listener.port as u16;
     let engine = Engine::new(
         config,
         Some(dir.clone()),
@@ -179,32 +183,30 @@ async fn run(
     engine.shared().spawn_otlp_exporter();
     engine.shared().spawn_model_catalog_scheduler();
 
-    let (proxy_local, proxy_task) = if let Some(issue) = engine.runtime_database_issue() {
+    let proxy = ProxySupervisor::new(engine.clone());
+    let proxy_port = if let Some(issue) = engine.runtime_database_issue() {
         tracing::error!("{message}", message = issue.message);
-        (SocketAddr::from(([127, 0, 0, 1], 0)), None)
+        0
     } else {
-        let proxy_addr = server::bind_address(&host, port);
-        match server::serve(engine.clone(), proxy_addr).await {
-            Ok((local, task)) => (local, Some(task)),
+        match proxy.start().await {
+            Ok(status) => status.port.unwrap_or(0),
             Err(e) => {
-                eprintln!("proxy 监听失败 {proxy_addr}: {e}");
+                eprintln!("{e}");
                 engine.shutdown().await;
                 return ExitCode::FAILURE;
             }
         }
     };
+    let notice_sync = proxy.spawn_notice_sync();
 
-    let admin_router = sumpter_macos_adapter::admin::admin_router(engine.clone());
+    let admin_router = admin_router_with_proxy(engine.clone(), proxy.clone());
     let admin_addr = server::bind_address("127.0.0.1", 0);
     let (admin_local, admin_task) = match server::serve_router(admin_router, admin_addr).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("admin 监听失败: {e}");
-            if let Some(proxy_task) = proxy_task {
-                proxy_task
-                    .shutdown_graceful(std::time::Duration::from_secs(3))
-                    .await;
-            }
+            notice_sync.abort();
+            let _ = proxy.stop_graceful(std::time::Duration::from_secs(3)).await;
             engine.shutdown().await;
             return ExitCode::FAILURE;
         }
@@ -219,14 +221,14 @@ async fn run(
         json!({
             "event": "ready",
             "pid": pid,
-            "proxyPort": proxy_local.port(),
+            "proxyPort": proxy_port,
             "adminPort": admin_local.port(),
             "generation": engine.generation(),
         })
     );
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    tracing::info!("sumpterd ready: proxy={proxy_local} admin={admin_local}");
+    tracing::info!("sumpterd ready: proxyPort={proxy_port} admin={admin_local}");
 
     // 等待退出信号。
     tokio::select! {
@@ -241,14 +243,13 @@ async fn run(
         }
     }
 
+    notice_sync.abort();
     admin_task
         .shutdown_graceful(std::time::Duration::from_secs(3))
         .await;
-    if let Some(proxy_task) = proxy_task {
-        proxy_task
-            .shutdown_graceful(std::time::Duration::from_secs(10))
-            .await;
-    }
+    let _ = proxy
+        .stop_graceful(std::time::Duration::from_secs(10))
+        .await;
     engine.shutdown().await;
     let pid_path = dir.pid_path();
     if std::fs::read_to_string(&pid_path).is_ok_and(|value| value.trim() == pid.to_string()) {

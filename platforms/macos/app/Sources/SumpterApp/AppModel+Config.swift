@@ -73,8 +73,9 @@ extension AppModel {
             if restartStopped { try await startSidecarChecked() }
             return
         }
-        if let applied = lastAppliedListener, applied != config.listener {
-            // 监听地址/端口变了:热 reload 不重绑端口,必须重启进程。
+        if let applied = lastAppliedListener, !applied.hasSameBindTarget(as: config.listener) {
+            // 监听绑定目标(host/port/tls)变化时重启 sidecar 同步握手端口；
+            // 仅鉴权 Token、CIDR 或客户端识别变化时直接走热 reload，避免中断进行中的请求。
             await stopSidecar()
             try await startSidecarChecked()
             flash("监听配置已变更,引擎已重启")
@@ -109,6 +110,7 @@ extension AppModel {
                 runtimeDimensionRequestGeneration &+= 1
                 runtimeMaintenanceRequestGeneration &+= 1
                 resetRuntimeLocalDrillDownState()
+                await refreshStatus()
                 flash("已重置并新建 SQLite 数据库")
             } catch {
                 lastError = "\(error)"

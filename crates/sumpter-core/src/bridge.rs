@@ -238,7 +238,8 @@ fn validate_anthropic_request(
     // 默认就带它;整块拒绝会把「入口协议不同」误报成「没有可用 Provider」。逐键
     // 判断见 `validate_output_config`。
     validate_output_config_for_target(request, target)?;
-    for (message_index, message) in request.messages.iter().enumerate() {
+    let repaired = repair_bridged_messages(&request.messages);
+    for (message_index, message) in repaired.iter().enumerate() {
         for (block_index, block) in message.content.as_array().into_iter().flatten().enumerate() {
             if block.get("type").and_then(Value::as_str) == Some("tool_result") {
                 validate_tool_result_content(
@@ -780,52 +781,38 @@ fn thinking_delta_event(text: &str, index: usize) -> SseEvent {
 }
 
 /// 仅校验明显截断或损坏的 base64 图片（PNG/JPEG/GIF/WebP 魔数与结束标记），
-/// 不做全像素解码；JPEG 容忍 `FF D9` 后的尾随元数据。
+/// 采用零堆分配流式扫描；JPEG 跳过 APPn 等段内缩略图的 `FF D9` 并容忍主图 `FF D9` 后的尾随元数据。
 pub fn is_truncated_base64_image(media_type: &str, data: &str) -> bool {
-    let Some(bytes) = decode_base64_ignore_ws(data) else {
-        return true;
-    };
-    if bytes.len() < 12 {
-        return true;
-    }
-    let mime = media_type.trim().to_ascii_lowercase();
-    match mime.as_str() {
-        "image/png" => {
-            !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.windows(4).any(|w| w == b"IEND")
-        }
-        "image/jpeg" | "image/jpg" => {
-            !bytes.starts_with(&[0xFF, 0xD8]) || !bytes.windows(2).any(|w| w == [0xFF, 0xD9])
-        }
-        "image/gif" => {
-            !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
-                || !bytes.contains(&0x3B)
-        }
-        "image/webp" => {
-            if !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
-                return true;
-            }
-            let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-            bytes.len() < riff_len.saturating_add(8)
-        }
-        _ => false,
-    }
-}
-
-fn decode_base64_ignore_ws(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    const TAIL_CAP: usize = 64;
+    let mut head = [0u8; 16];
+    let mut tail = [0u8; TAIL_CAP];
+    let mut decoded_len: usize = 0;
+    let mut non_pad_chars: usize = 0;
+    let mut pad_chars: usize = 0;
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
-    let mut saw_pad = false;
-    for b in input.bytes() {
+
+    // 流式 JPEG 段状态机：在进入主图 SOS (FF DA) 前按段长跳过 APP1 EXIF 缩略图等头部段，
+    // 防止截断照片因头部缩略图自带 FF D9 而漏检。
+    let mut jpeg_state: u8 = 0;
+    let mut jpeg_skip: usize = 0;
+    let mut jpeg_len_hi: usize = 0;
+    let mut jpeg_saw_sos = false;
+    let mut jpeg_saw_main_eoi = false;
+
+    for b in data.bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
         if b == b'=' {
-            saw_pad = true;
+            pad_chars += 1;
+            if pad_chars > 2 {
+                return true;
+            }
             continue;
         }
-        if saw_pad {
-            return None;
+        if pad_chars > 0 {
+            return true;
         }
         let val = match b {
             b'A'..=b'Z' => b - b'A',
@@ -833,16 +820,126 @@ fn decode_base64_ignore_ws(input: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            _ => return None,
+            _ => return true,
         };
+        non_pad_chars += 1;
         buf = (buf << 6) | u32::from(val);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((buf >> bits) as u8);
+            let byte = (buf >> bits) as u8;
+            if decoded_len < head.len() {
+                head[decoded_len] = byte;
+            }
+            tail[decoded_len % TAIL_CAP] = byte;
+
+            if decoded_len >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
+                if jpeg_skip > 0 {
+                    jpeg_skip -= 1;
+                } else {
+                    match jpeg_state {
+                        0 => {
+                            if byte == 0xFF {
+                                jpeg_state = 1;
+                            }
+                        }
+                        1 => match byte {
+                            0xFF => {}
+                            0x00 | 0x01 | 0xD0..=0xD8 => jpeg_state = 0,
+                            0xD9 => {
+                                if jpeg_saw_sos {
+                                    jpeg_saw_main_eoi = true;
+                                }
+                                jpeg_state = 0;
+                            }
+                            _ => {
+                                if byte == 0xDA {
+                                    jpeg_saw_sos = true;
+                                }
+                                jpeg_state = 2;
+                            }
+                        },
+                        2 => {
+                            jpeg_len_hi = usize::from(byte);
+                            jpeg_state = 3;
+                        }
+                        3 => {
+                            let seg_len = (jpeg_len_hi << 8) | usize::from(byte);
+                            jpeg_skip = seg_len.saturating_sub(2);
+                            jpeg_state = if jpeg_saw_sos { 4 } else { 0 };
+                        }
+                        4 => {
+                            if byte == 0xFF {
+                                jpeg_state = 5;
+                            }
+                        }
+                        5 => match byte {
+                            0xFF => {}
+                            0xD9 => {
+                                jpeg_saw_main_eoi = true;
+                                jpeg_state = 0;
+                            }
+                            _ => jpeg_state = 4,
+                        },
+                        _ => {}
+                    }
+                }
+            }
+
+            decoded_len += 1;
         }
     }
-    Some(out)
+
+    if non_pad_chars % 4 == 1 {
+        return true;
+    }
+    if pad_chars > 0 && !(non_pad_chars + pad_chars).is_multiple_of(4) {
+        return true;
+    }
+    if decoded_len < 12 {
+        return true;
+    }
+
+    let tail_len = decoded_len.min(TAIL_CAP);
+    let mut ordered_tail = [0u8; TAIL_CAP];
+    let start = decoded_len - tail_len;
+    for (i, slot) in ordered_tail[..tail_len].iter_mut().enumerate() {
+        *slot = tail[(start + i) % TAIL_CAP];
+    }
+    let last_bytes = &ordered_tail[..tail_len];
+
+    let mime = media_type.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => {
+            &head[..8] != b"\x89PNG\r\n\x1a\n" || !last_bytes.windows(4).any(|w| w == b"IEND")
+        }
+        "image/jpeg" | "image/jpg" => {
+            if head[0] != 0xFF || head[1] != 0xD8 {
+                return true;
+            }
+            if jpeg_saw_sos {
+                !jpeg_saw_main_eoi
+            } else {
+                !last_bytes.windows(2).any(|w| w == [0xFF, 0xD9])
+            }
+        }
+        "image/gif" => {
+            (&head[..6] != b"GIF87a" && &head[..6] != b"GIF89a")
+                || last_bytes
+                    .iter()
+                    .rev()
+                    .find(|&&b| b != 0 && !b.is_ascii_whitespace())
+                    != Some(&0x3B)
+        }
+        "image/webp" => {
+            if &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
+                return true;
+            }
+            let riff_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            decoded_len < riff_len.saturating_add(8)
+        }
+        _ => false,
+    }
 }
 
 /// 跨协议出站前的历史消息修复：
@@ -1016,8 +1113,12 @@ pub(crate) fn repair_bridged_messages(messages: &[RoutingMessage]) -> Vec<Routin
                         }
                         next_blocks.push(block.clone());
                     }
-                    // 若本条 user 消息未覆盖上一轮全部 pending tool_use，在开头补齐缺失的 tool_result。
-                    if !pending_tool_ids.is_empty() {
+                    // 若本条 user 消息未覆盖上一轮全部 pending tool_use，且下一条不再是连续 user 消息，
+                    // 在开头补齐缺失的 tool_result；若紧接另一条 user 消息则继续收集并行 tool_result。
+                    let next_is_user = messages
+                        .get(msg_idx + 1)
+                        .is_some_and(|next| next.role == "user");
+                    if !pending_tool_ids.is_empty() && !next_is_user {
                         let mut synthetic: Vec<Value> = pending_tool_ids
                             .drain(..)
                             .map(|id| {
@@ -1039,8 +1140,11 @@ pub(crate) fn repair_bridged_messages(messages: &[RoutingMessage]) -> Vec<Routin
                 Value::Array(next_blocks)
             }
             other => {
-                // 纯字符串 user 消息紧跟未答复 tool_use：转为块数组，先补 tool_result 再附原文。
-                if role == "user" && !pending_tool_ids.is_empty() {
+                // 纯字符串 user 消息紧跟未答复 tool_use：若后续不再是连续 user 消息，转为块数组并先补 tool_result。
+                let next_is_user = messages
+                    .get(msg_idx + 1)
+                    .is_some_and(|next| next.role == "user");
+                if role == "user" && !pending_tool_ids.is_empty() && !next_is_user {
                     let mut blocks: Vec<Value> = pending_tool_ids
                         .drain(..)
                         .map(|id| {
@@ -1064,9 +1168,45 @@ pub(crate) fn repair_bridged_messages(messages: &[RoutingMessage]) -> Vec<Routin
             }
         };
 
+        // 连续 user 消息合并为同一轮次，避免并行 tool_result 拆成多条 user 时在 OpenAI 出现
+        // user 文本夹断 tool 消息或在 Gemini 出现连续 user role 400。
+        if role == "user"
+            && let Some(prev) = repaired.last_mut().filter(|prev| prev.role == "user")
+        {
+            fn into_user_blocks(val: Value) -> Vec<Value> {
+                match val {
+                    Value::Array(blocks) => blocks,
+                    Value::String(s) if !s.is_empty() => vec![json!({"type": "text", "text": s})],
+                    _ => Vec::new(),
+                }
+            }
+            let mut merged = into_user_blocks(std::mem::replace(&mut prev.content, Value::Null));
+            merged.extend(into_user_blocks(content));
+            prev.content = Value::Array(merged);
+        } else {
+            repaired.push(RoutingMessage {
+                role: message.role.clone(),
+                content,
+            });
+        }
+    }
+
+    // 末尾消息本身是未闭合的 assistant tool_use 时，必须追加合成 user tool_result 闭合配对。
+    if !pending_tool_ids.is_empty() {
+        let synthetic: Vec<Value> = pending_tool_ids
+            .drain(..)
+            .map(|id| {
+                json!({
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": "[Tool execution was interrupted before a result was returned.]",
+                    "is_error": true,
+                })
+            })
+            .collect();
         repaired.push(RoutingMessage {
-            role: message.role.clone(),
-            content,
+            role: "user".into(),
+            content: Value::Array(synthetic),
         });
     }
 
@@ -1860,6 +2000,7 @@ struct ChatToolCallState {
     arguments: String,
     emitted: usize,
     block_index: Option<usize>,
+    closed: bool,
 }
 
 pub struct OpenAiStreamBridge {
@@ -1874,6 +2015,7 @@ pub struct OpenAiStreamBridge {
     text: String,
     thinking: String,
     thinking_block_index: Option<usize>,
+    streamed_thinking_len: usize,
     input_tokens: i64,
     cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
@@ -1925,6 +2067,7 @@ impl OpenAiStreamBridge {
             text: String::new(),
             thinking: String::new(),
             thinking_block_index: None,
+            streamed_thinking_len: 0,
             input_tokens: 0,
             cache_read_input_tokens: None,
             output_tokens: 0,
@@ -2101,9 +2244,45 @@ impl OpenAiStreamBridge {
         Ok(())
     }
 
-    /// name 齐备时开工具块。开块前先关文本块,保证内容块不交错。
+    fn has_open_tool_block(&self) -> bool {
+        self.tool_calls
+            .iter()
+            .any(|call| call.block_index.is_some() && !call.closed)
+    }
+
+    fn close_tool_slot(&mut self, slot: usize, events: &mut Vec<SseEvent>) {
+        self.flush_tool_arguments(slot, events);
+        if let Some(index) = self.tool_calls[slot].block_index
+            && !self.tool_calls[slot].closed
+        {
+            self.tool_calls[slot].closed = true;
+            if self.stream {
+                events.push(content_block_stop_event(index));
+            }
+        }
+    }
+
+    /// name 齐备时开工具块。开块前先关思考/文本块及已完整收束的上一工具块，避免并行块重叠交错。
     fn open_tool_block(&mut self, slot: usize, events: &mut Vec<SseEvent>) {
         if self.tool_calls[slot].block_index.is_some() || self.tool_calls[slot].name.is_empty() {
+            return;
+        }
+        let open_slots: Vec<usize> = self
+            .tool_calls
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, state)| {
+                (idx != slot && state.block_index.is_some() && !state.closed).then_some(idx)
+            })
+            .collect();
+        for prev in open_slots {
+            if !self.tool_calls[prev].arguments.is_empty()
+                && crate::bridge_tools::parse_arguments(&self.tool_calls[prev].arguments).is_ok()
+            {
+                self.close_tool_slot(prev, events);
+            }
+        }
+        if self.has_open_tool_block() {
             return;
         }
         let index = self.next_block_index;
@@ -2199,11 +2378,20 @@ impl OpenAiStreamBridge {
         }
     }
 
-    /// 收尾补发:`self.text` 里还没作为增量发出去的部分。
-    ///
-    /// 调用点必须在工具块关闭**之后**,新开的文本块才不会与仍开着的工具块交错。
+    /// 收尾补发:`self.thinking` / `self.text` 里在工具块开启期间暂存的尾巴。
+    /// 调用点必须在工具块全部关闭**之后**,新开的块才不会与工具块交错。
+    fn flush_unstreamed_thinking(&mut self, events: &mut Vec<SseEvent>) {
+        if !self.stream || self.streamed_thinking_len >= self.thinking.len() {
+            return;
+        }
+        let tail = self.thinking[self.streamed_thinking_len..].to_string();
+        self.streamed_thinking_len = self.thinking.len();
+        let index = self.open_thinking_block(events);
+        events.push(thinking_delta_event(&tail, index));
+    }
+
     fn flush_unstreamed_text(&mut self, events: &mut Vec<SseEvent>) {
-        if self.streamed_len >= self.text.len() {
+        if !self.stream || self.streamed_len >= self.text.len() {
             return;
         }
         let tail = self.text[self.streamed_len..].to_string();
@@ -2212,19 +2400,24 @@ impl OpenAiStreamBridge {
         events.push(text_delta_event(&tail, index));
     }
 
-    /// 按开启顺序关闭所有工具块。
-    fn close_tool_blocks(&self, events: &mut Vec<SseEvent>) {
-        if !self.stream {
-            return;
+    /// 按槽位顺序闭合已开工具块，并补发因避免交错而延后开启的并行工具块。
+    fn close_tool_blocks(&mut self, events: &mut Vec<SseEvent>) {
+        for slot in 0..self.tool_calls.len() {
+            if !self.tool_calls[slot].seen || self.tool_calls[slot].name.is_empty() {
+                continue;
+            }
+            if self.tool_calls[slot].block_index.is_some() {
+                self.close_tool_slot(slot, events);
+            }
         }
-        let mut indexes: Vec<usize> = self
-            .tool_calls
-            .iter()
-            .filter_map(|state| state.block_index)
-            .collect();
-        indexes.sort_unstable();
-        for index in indexes {
-            events.push(content_block_stop_event(index));
+        for slot in 0..self.tool_calls.len() {
+            if !self.tool_calls[slot].seen || self.tool_calls[slot].name.is_empty() {
+                continue;
+            }
+            if self.tool_calls[slot].block_index.is_none() {
+                self.open_tool_block(slot, events);
+                self.close_tool_slot(slot, events);
+            }
         }
     }
 
@@ -2294,6 +2487,8 @@ impl OpenAiStreamBridge {
         self.close_thinking_block(&mut events);
         self.close_text_block(&mut events);
         self.close_tool_blocks(&mut events);
+        self.flush_unstreamed_thinking(&mut events);
+        self.close_thinking_block(&mut events);
         self.flush_unstreamed_text(&mut events);
         if self.next_block_index == 0 {
             self.open_text_block(&mut events);
@@ -2366,12 +2561,9 @@ impl OpenAiStreamBridge {
             && !reasoning.is_empty()
         {
             self.thinking.push_str(reasoning);
-            if self
-                .tool_calls
-                .iter()
-                .all(|call| call.block_index.is_none())
-            {
+            if !self.has_open_tool_block() {
                 let index = self.open_thinking_block(&mut events);
+                self.streamed_thinking_len = self.thinking.len();
                 events.push(thinking_delta_event(reasoning, index));
             }
         }
@@ -2386,11 +2578,7 @@ impl OpenAiStreamBridge {
             // 工具块还开着时不能插一个新文本块:Anthropic 的内容块必须先关后开,
             // 客户端按开闭配对解析。文字先攒着,收尾由 `flush_unstreamed_text` 在
             // 工具块关闭之后补发 —— 直接丢弃才会让这段文字彻底消失。
-            if self
-                .tool_calls
-                .iter()
-                .all(|call| call.block_index.is_none())
-            {
+            if !self.has_open_tool_block() {
                 let index = self.open_text_block(&mut events);
                 self.streamed_len = self.text.len();
                 events.push(text_delta_event(text, index));
@@ -2516,6 +2704,7 @@ struct ResponsesToolCallState {
     emitted: usize,
     block_index: Option<usize>,
     finalized: bool,
+    closed: bool,
 }
 
 /// 只识别对象的词法闭合位置，逐字节扫描一次；JSON 合法性仍由 serde 校验。
@@ -2607,6 +2796,7 @@ pub struct ResponsesStreamBridge {
     text: String,
     thinking: String,
     thinking_block_index: Option<usize>,
+    streamed_thinking_len: usize,
     input_tokens: i64,
     cache_read_input_tokens: Option<i64>,
     output_tokens: i64,
@@ -2646,6 +2836,7 @@ impl ResponsesStreamBridge {
             text: String::new(),
             thinking: String::new(),
             thinking_block_index: None,
+            streamed_thinking_len: 0,
             input_tokens: 0,
             cache_read_input_tokens: None,
             output_tokens: 0,
@@ -2764,11 +2955,99 @@ impl ResponsesStreamBridge {
         }
     }
 
-    /// 收尾补发:`self.text` 里还没作为增量发出去的部分。
-    ///
-    /// 调用点必须在工具块关闭**之后**,新开的文本块才不会与仍开着的工具块交错。
+    fn has_open_tool_block(&self) -> bool {
+        self.tool_calls
+            .iter()
+            .any(|call| call.block_index.is_some() && !call.closed)
+    }
+
+    fn emit_tool_block_start(&mut self, slot: usize, events: &mut Vec<SseEvent>) {
+        if self.tool_calls[slot].block_index.is_some() {
+            return;
+        }
+        self.close_thinking_block(events);
+        self.close_text_block(events);
+        let index = self.next_block_index;
+        self.next_block_index += 1;
+        self.tool_calls[slot].block_index = Some(index);
+        if self.stream {
+            events.push(SseEvent {
+                event: "content_block_start".into(),
+                data: json!({
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": self.tool_calls[slot].call_id,
+                        "name": self.tool_calls[slot].name,
+                        "input": {},
+                    },
+                }),
+            });
+        }
+        self.flush_tool_arguments(slot, events);
+    }
+
+    fn close_tool_slot(&mut self, slot: usize, events: &mut Vec<SseEvent>) {
+        self.flush_tool_arguments(slot, events);
+        if let Some(index) = self.tool_calls[slot].block_index
+            && !self.tool_calls[slot].closed
+        {
+            self.tool_calls[slot].closed = true;
+            if self.stream {
+                events.push(content_block_stop_event(index));
+            }
+        }
+    }
+
+    fn close_finalized_tool_blocks(&mut self, events: &mut Vec<SseEvent>) {
+        for slot in 0..self.tool_calls.len() {
+            if self.tool_calls[slot].block_index.is_some()
+                && self.tool_calls[slot].finalized
+                && !self.tool_calls[slot].closed
+            {
+                self.close_tool_slot(slot, events);
+            }
+        }
+    }
+
+    /// 当前打开的工具块已 finalized 且存在排队中的后续并行工具块时，先闭合当前块再按槽位顺序开启下一块。
+    fn promote_queued_tool_blocks(&mut self, events: &mut Vec<SseEvent>) {
+        let has_queued = self.tool_calls.iter().any(|c| c.block_index.is_none());
+        if !has_queued {
+            return;
+        }
+        self.close_finalized_tool_blocks(events);
+        for slot in 0..self.tool_calls.len() {
+            if self.has_open_tool_block() {
+                break;
+            }
+            if self.tool_calls[slot].block_index.is_none() {
+                self.emit_tool_block_start(slot, events);
+                let more_queued = self.tool_calls[slot + 1..]
+                    .iter()
+                    .any(|c| c.block_index.is_none());
+                if self.tool_calls[slot].finalized && more_queued {
+                    self.close_tool_slot(slot, events);
+                }
+            }
+        }
+    }
+
+    /// 收尾补发:`self.thinking` / `self.text` 里还没作为增量发出去的部分。
+    /// 调用点必须在工具块关闭**之后**,新开的块才不会与仍开着的工具块交错。
+    fn flush_unstreamed_thinking(&mut self, events: &mut Vec<SseEvent>) {
+        if !self.stream || self.streamed_thinking_len >= self.thinking.len() {
+            return;
+        }
+        let tail = self.thinking[self.streamed_thinking_len..].to_string();
+        self.streamed_thinking_len = self.thinking.len();
+        let index = self.open_thinking_block(events);
+        events.push(thinking_delta_event(&tail, index));
+    }
+
     fn flush_unstreamed_text(&mut self, events: &mut Vec<SseEvent>) {
-        if self.streamed_len >= self.text.len() {
+        if !self.stream || self.streamed_len >= self.text.len() {
             return;
         }
         let tail = self.text[self.streamed_len..].to_string();
@@ -2779,7 +3058,7 @@ impl ResponsesStreamBridge {
 
     /// `response.output_item.added` / `.done`(function_call)→ 开 tool_use 块。
     /// 同一个 `item_id` 只开一次,所以 added 与 done 都能安全调用(非流式聚合的
-    /// 上游只发 done)。
+    /// 上游只发 done)。同一时刻最多保持一个工具块处于打开态，避免并行调用块交错。
     fn open_function_call_block(
         &mut self,
         item: &Value,
@@ -2854,6 +3133,13 @@ impl ResponsesStreamBridge {
                     .and_then(Value::as_str)
                     .ok_or("final Responses tool arguments must be a string")?;
                 self.reconcile_function_arguments(slot, arguments, true, events)?;
+                if self.tool_calls[slot].block_index.is_none() {
+                    self.close_finalized_tool_blocks(events);
+                    if !self.has_open_tool_block() {
+                        self.emit_tool_block_start(slot, events);
+                    }
+                }
+                self.promote_queued_tool_blocks(events);
             }
             return Ok(());
         }
@@ -2873,17 +3159,15 @@ impl ResponsesStreamBridge {
         if finalized {
             crate::bridge_tools::parse_arguments(arguments)?;
         }
-        self.close_thinking_block(events);
-        self.close_text_block(events);
-        let index = self.next_block_index;
-        self.next_block_index += 1;
+        self.close_finalized_tool_blocks(events);
         let mut state = ResponsesToolCallState {
             item_id,
             output_index,
-            call_id: call_id.clone(),
-            name: name.clone(),
-            block_index: Some(index),
+            call_id,
+            name,
+            block_index: None,
             finalized,
+            closed: false,
             ..Default::default()
         };
         state.append_arguments(arguments)?;
@@ -2891,23 +3175,11 @@ impl ResponsesStreamBridge {
             state.ready_len = state.arguments.len();
         }
         self.tool_calls.push(state);
-        if self.stream {
-            events.push(SseEvent {
-                event: "content_block_start".into(),
-                data: json!({
-                    "type": "content_block_start",
-                    "index": index,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": call_id,
-                        "name": name,
-                        "input": {},
-                    },
-                }),
-            });
-        }
         let slot = self.tool_calls.len() - 1;
-        self.flush_tool_arguments(slot, events);
+        if !self.has_open_tool_block() {
+            self.emit_tool_block_start(slot, events);
+            self.promote_queued_tool_blocks(events);
+        }
         Ok(())
     }
 
@@ -3019,19 +3291,18 @@ impl ResponsesStreamBridge {
         events.push(input_json_delta_event(&pending, index));
     }
 
-    /// 按开启顺序关闭所有工具块。
-    fn close_tool_blocks(&self, events: &mut Vec<SseEvent>) {
-        if !self.stream {
-            return;
+    /// 按槽位顺序关闭未闭合的工具块，并补发尚未开启的排队工具块。
+    fn close_tool_blocks(&mut self, events: &mut Vec<SseEvent>) {
+        for slot in 0..self.tool_calls.len() {
+            if self.tool_calls[slot].block_index.is_some() {
+                self.close_tool_slot(slot, events);
+            }
         }
-        let mut indexes: Vec<usize> = self
-            .tool_calls
-            .iter()
-            .filter_map(|state| state.block_index)
-            .collect();
-        indexes.sort_unstable();
-        for index in indexes {
-            events.push(content_block_stop_event(index));
+        for slot in 0..self.tool_calls.len() {
+            if self.tool_calls[slot].block_index.is_none() {
+                self.emit_tool_block_start(slot, events);
+                self.close_tool_slot(slot, events);
+            }
         }
     }
 
@@ -3060,6 +3331,10 @@ impl ResponsesStreamBridge {
     /// 只在文本块尚未打开时合成(Responses 语义里搜索先于回答文本)。
     fn synthesize_search_blocks(&mut self, item: &Value, events: &mut Vec<SseEvent>) {
         if self.text_block_index.is_some() {
+            return;
+        }
+        self.close_finalized_tool_blocks(events);
+        if self.has_open_tool_block() {
             return;
         }
         self.close_thinking_block(events);
@@ -3185,11 +3460,8 @@ impl ResponsesStreamBridge {
                             if !fallback_text.is_empty() {
                                 self.ensure_message_started(&mut events);
                                 self.text.push_str(&fallback_text);
-                                if self
-                                    .tool_calls
-                                    .iter()
-                                    .all(|call| call.block_index.is_none())
-                                {
+                                self.close_finalized_tool_blocks(&mut events);
+                                if !self.has_open_tool_block() {
                                     let index = self.open_text_block(&mut events);
                                     self.streamed_len = self.text.len();
                                     events.push(text_delta_event(&fallback_text, index));
@@ -3237,12 +3509,9 @@ impl ResponsesStreamBridge {
                 self.saw_current_message_text_delta = true;
                 self.output_tokens += 1;
                 self.text.push_str(delta);
-                // 同上:工具块开着时先攒着,收尾在工具块关闭之后补发。
-                if self
-                    .tool_calls
-                    .iter()
-                    .all(|call| call.block_index.is_none())
-                {
+                // 同上:工具块开着时先攒着,收尾在工具块关闭之后补发；已 finalized 的工具块可立即收束。
+                self.close_finalized_tool_blocks(&mut events);
+                if !self.has_open_tool_block() {
                     let index = self.open_text_block(&mut events);
                     self.streamed_len = self.text.len();
                     events.push(text_delta_event(delta, index));
@@ -3346,17 +3615,19 @@ impl ResponsesStreamBridge {
                     "end_turn"
                 };
                 self.ensure_message_started(&mut events);
-                // 一个块都没有时才补一个空文本块(客户端总要收到至少一个 content_block)。
-                if self.next_block_index == 0 {
-                    self.open_text_block(&mut events);
-                }
                 if !self.finished {
                     // 先关思考块和文本块再关工具块,最后才补发尾巴 —— 顺序反了会开出与
                     // 工具块交错的块。
                     self.close_thinking_block(&mut events);
                     self.close_text_block(&mut events);
                     self.close_tool_blocks(&mut events);
+                    self.flush_unstreamed_thinking(&mut events);
+                    self.close_thinking_block(&mut events);
                     self.flush_unstreamed_text(&mut events);
+                    // 一个块都没有时才补一个空文本块(客户端总要收到至少一个 content_block)。
+                    if self.next_block_index == 0 {
+                        self.open_text_block(&mut events);
+                    }
                     self.close_text_block(&mut events);
                     events.extend(message_stop_events_with_cache(
                         self.stop_reason,
@@ -3374,12 +3645,10 @@ impl ResponsesStreamBridge {
                 {
                     self.ensure_message_started(&mut events);
                     self.thinking.push_str(delta);
-                    if self
-                        .tool_calls
-                        .iter()
-                        .all(|call| call.block_index.is_none())
-                    {
+                    self.close_finalized_tool_blocks(&mut events);
+                    if !self.has_open_tool_block() {
                         let index = self.open_thinking_block(&mut events);
+                        self.streamed_thinking_len = self.thinking.len();
                         events.push(thinking_delta_event(delta, index));
                     }
                 }
@@ -3593,12 +3862,15 @@ mod tests {
         }));
         let body = make_openai_chat_body(&req, "up", None, false);
         let messages = body["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 1);
+        // 末尾未闭合的 assistant tool_use 会自动补齐合成 tool 消息，避免 OpenAI 400。
+        assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["content"], Value::Null);
         assert_eq!(
             messages[0]["tool_calls"][0]["function"]["arguments"],
             json!("{}")
         );
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["tool_call_id"], "t1");
     }
 
     #[test]

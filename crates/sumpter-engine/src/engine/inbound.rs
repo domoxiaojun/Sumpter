@@ -684,7 +684,7 @@ impl Engine {
                 )
                 .await
             }
-            "/v1/messages" => {
+            "/v1/messages" | "/messages" => {
                 self.handle_messages(&config, method, path_and_query, headers, body)
                     .await
             }
@@ -930,6 +930,28 @@ impl Engine {
                 StatusCode::UNAUTHORIZED,
                 &[("error", "inbound_auth_required")],
             );
+        }
+        if !method.eq_ignore_ascii_case("POST") {
+            self.record_rejected_client_with_metadata(
+                405,
+                "method not allowed",
+                None,
+                None,
+                client_kind,
+                header_codex_metadata,
+                ClientDeclaredMetadata::from_headers(&headers),
+                Some(ProviderProtocol::Anthropic),
+            );
+            let mut resp = error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &[
+                    ("error", "method_not_allowed"),
+                    ("message", "POST is required for /v1/messages"),
+                ],
+            );
+            resp.headers_mut()
+                .insert("allow", axum::http::HeaderValue::from_static("POST"));
+            return resp;
         }
         let body = match read_inbound_body(body).await {
             Ok(body) => body,

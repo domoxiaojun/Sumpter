@@ -76,23 +76,29 @@ pub fn events_page_on(
     values.push(SqlValue::Integer(request.page_size as i64));
     values.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
     let sql = format!(
-        "SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.inboundToken') END AS inbound_token_json,request_kind,client_attribution_json,seq,change_seq,event_id AS id,timestamp,kind,client_variant,agent_role,agent_name,parent_thread_id,parent_turn_id,root_turn_id,phase,outcome,status_code,\
-                request_id,session_key,session_source,client_kind,request_purpose,\
-                endpoint_id,endpoint_name,feature_rule_id,client_model,\
-                effective_model,upstream_model,failure_kind,failure_phase,\
-                source_format,target_format,route_mode,\
-                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.transport') END AS transport,\
-                upstream_status_code,\
-                COALESCE(duration_ms,0) AS duration_ms,ttfb_ms,upstream_duration_ms,upstream_ttfb_ms,COALESCE(failover,0) AS failover,project_name,project_source,local_user,\
-                codex_thread_class,attribution_scope \
-                ,request_method,request_path,route_intent,model_group_id,model_group_name, \
-                cache_read_state,cache_read_finality,cache_read_reason,hook_event,input_tokens,output_tokens, \
-                cache_read_input_tokens,cache_creation_input_tokens,reasoning_tokens,tool_calls_json, \
-                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.sourceIP') END AS source_ip, \
-                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.streamTrace') END AS stream_trace_json, \
-                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.failureDetail') END AS failure_detail, \
-                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.message') END AS message,output_span_ms,output_speed_tokens \
-         FROM {page_table}{where_sql} ORDER BY timestamp DESC, seq DESC LIMIT ? OFFSET ?"
+        "SELECT CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.inboundToken') END AS inbound_token_json,\
+                e.request_kind,e.client_attribution_json,e.seq,e.change_seq,e.event_id AS id,e.timestamp,e.kind,\
+                e.client_variant,e.agent_role,e.agent_name,e.parent_thread_id,e.parent_turn_id,e.root_turn_id,\
+                e.phase,e.outcome,e.status_code,e.request_id,e.session_key,e.session_source,e.client_kind,e.request_purpose,\
+                e.endpoint_id,e.endpoint_name,e.feature_rule_id,e.client_model,\
+                e.effective_model,e.upstream_model,e.failure_kind,e.failure_phase,\
+                e.source_format,e.target_format,e.route_mode,\
+                CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.transport') END AS transport,\
+                e.upstream_status_code,\
+                COALESCE(e.duration_ms,0) AS duration_ms,e.ttfb_ms,e.upstream_duration_ms,e.upstream_ttfb_ms,\
+                COALESCE(e.failover,0) AS failover,e.project_name,e.project_source,e.local_user,\
+                e.codex_thread_class,e.attribution_scope,\
+                e.request_method,e.request_path,e.route_intent,e.model_group_id,e.model_group_name,\
+                e.cache_read_state,e.cache_read_finality,e.cache_read_reason,e.hook_event,e.input_tokens,e.output_tokens,\
+                e.cache_read_input_tokens,e.cache_creation_input_tokens,e.reasoning_tokens,e.tool_calls_json,\
+                CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.sourceIP') END AS source_ip,\
+                CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.streamTrace') END AS stream_trace_json,\
+                CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.failureDetail') END AS failure_detail,\
+                CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.message') END AS message,\
+                e.output_span_ms,e.output_speed_tokens \
+         FROM (SELECT seq FROM {page_table}{where_sql} ORDER BY timestamp DESC, seq DESC LIMIT ? OFFSET ?) AS page \
+         JOIN runtime_events AS e ON e.seq = page.seq \
+         ORDER BY e.timestamp DESC, e.seq DESC"
     );
     let events = {
         let mut statement = transaction.prepare(&sql)?;

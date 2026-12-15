@@ -2,9 +2,9 @@ use super::{
     APPLE_EPOCH_OFFSET_SECS, CachedStorageMetrics, Connection, EventProjection, HashMap,
     KIND_CLIENT, KIND_UPSTREAM, OptionalExtension, Path, RuntimeChange, RuntimeEvent,
     RuntimeEventOutcome, RuntimeEventPhase, RuntimeFailureKind, RuntimeFailurePhase,
-    STATUS_CLIENT_DISCONNECTED, StoreState, VecDeque, WriteMessage, counters_from_connection,
-    hourly_bucket_start, mark_event_hourly_rollup_dirty, mark_hourly_rollup_bucket,
-    mark_request_hourly_rollups_dirty, now, option_token, params,
+    STATUS_CLIENT_DISCONNECTED, StoreState, VecDeque, WriteMessage, hourly_bucket_start,
+    mark_event_hourly_rollup_dirty, mark_hourly_rollup_bucket, mark_request_hourly_rollups_dirty,
+    now, option_token, params,
 };
 
 /// Read-only preflight; rejected files must never enter schema setup or backfill.
@@ -440,6 +440,7 @@ pub(super) fn rotate_retention(
     }
 
     let mut rotation = StorageRotation::default();
+    let mut removed_counters = super::RuntimeCounters::default();
     loop {
         let over_capacity = match capacity_limit {
             Some(limit) => sqlite_live_bytes(connection)? > limit,
@@ -515,7 +516,7 @@ pub(super) fn rotate_retention(
                 .query_map(params![request_id], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
         } else {
-            if kind == KIND_CLIENT {
+            if matches!(kind.as_str(), KIND_CLIENT | KIND_UPSTREAM) {
                 mark_hourly_rollup_bucket(connection, hourly_bucket_start(timestamp))?;
             }
             event_ids.push(event_id);
@@ -528,6 +529,28 @@ pub(super) fn rotate_retention(
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            let select_sql = format!(
+                "SELECT kind,outcome,COALESCE(failover,0) FROM runtime_events
+                 WHERE is_in_flight=0 AND event_id IN ({placeholders})"
+            );
+            {
+                let mut stmt = connection.prepare(&select_sql)?;
+                let mut rows = stmt.query(crate::database::params_from_iter(chunk.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let row_kind: String = row.get(0)?;
+                    let row_outcome: Option<String> = row.get(1)?;
+                    let row_failover: bool = row.get(2)?;
+                    removed_counters.adjust(
+                        super::RuntimeCounters::default(),
+                        super::RuntimeCounters::row_contribution(
+                            &row_kind,
+                            false,
+                            row_outcome.as_deref(),
+                            row_failover,
+                        ),
+                    );
+                }
+            }
             let sql = format!(
                 "DELETE FROM runtime_events WHERE is_in_flight=0 AND event_id IN ({placeholders})"
             );
@@ -539,21 +562,9 @@ pub(super) fn rotate_retention(
     if rotation.deleted_event_ids.is_empty() {
         return Ok(rotation);
     }
-    let counters = counters_from_connection(connection)?;
-    connection.execute(
-        "UPDATE runtime_counters SET client_requests=?1,client_successes=?2,
-         client_failures=?3,upstream_attempts=?4,upstream_successes=?5,
-         upstream_failures=?6,failovers=?7 WHERE id=1",
-        params![
-            counters.client_requests,
-            counters.client_successes,
-            counters.client_failures,
-            counters.upstream_attempts,
-            counters.upstream_successes,
-            counters.upstream_failures,
-            counters.failovers,
-        ],
-    )?;
+    let mut counters = super::models::load_counters(connection)?;
+    counters.adjust(removed_counters, super::RuntimeCounters::default());
+    super::models::save_counters(connection, &counters)?;
     let history_generation = meta_i64(connection, "history_generation")?.unwrap_or(0) + 1;
     set_meta(connection, "history_generation", history_generation)?;
     set_meta(
@@ -561,11 +572,7 @@ pub(super) fn rotate_retention(
         "hourly_rollup_history_generation",
         history_generation,
     )?;
-    let retained_event_count = connection.query_row(
-        "SELECT COUNT(*) FROM runtime_events",
-        crate::database::params![],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let retained_event_count = crate::storage_metrics::read(connection)?.event_count;
     set_meta(connection, "retained_event_count", retained_event_count)?;
     let retained_from_seq = connection.query_row(
         "SELECT COALESCE(MIN(seq), COALESCE((SELECT CAST(value AS INTEGER)
@@ -651,7 +658,7 @@ pub(super) fn write_batch(
             )
             .optional()?;
         if let Some((_, kind, is_in_flight, timestamp, _, _, _)) = previous.as_ref()
-            && kind == KIND_CLIENT
+            && matches!(kind.as_str(), KIND_CLIENT | KIND_UPSTREAM)
             && *is_in_flight == 0
         {
             mark_hourly_rollup_bucket(&transaction, hourly_bucket_start(*timestamp))?;

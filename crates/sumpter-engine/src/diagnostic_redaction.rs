@@ -112,13 +112,16 @@ fn parse_json(body: &str, cancel: &CancellationToken) -> Result<Value, serde_jso
 
 fn body_text(
     body: &str,
+    encoding: sumpter_core::events::DiagnosticDataEncoding,
     truncated: bool,
     encoded: bool,
     max: usize,
     cancel: &CancellationToken,
 ) -> io::Result<(String, Value)> {
     check_cancel(cancel)?;
-    let reason = if truncated {
+    let reason = if encoding == sumpter_core::events::DiagnosticDataEncoding::Base64 {
+        Some("binary_capture_omitted")
+    } else if truncated {
         Some("truncated")
     } else if encoded {
         Some("compressed_capture_unrecoverable")
@@ -187,6 +190,15 @@ fn write_projection<W: Write>(
     cancel: &CancellationToken,
 ) -> io::Result<()> {
     check_cancel(cancel)?;
+    if chunks
+        .iter()
+        .any(|chunk| chunk.data_encoding == sumpter_core::events::DiagnosticDataEncoding::Base64)
+    {
+        return Ok(serde_json::to_writer(
+            writer,
+            &json!({"format":"binary","status":"omitted","omissionReason":"binary_capture_omitted"}),
+        )?);
+    }
     if compressed(headers) {
         return Ok(serde_json::to_writer(
             writer,
@@ -234,7 +246,14 @@ fn write_projection<W: Write>(
         check_cancel(cancel)?;
         body.push_str(&chunk.data);
     }
-    let (text, mut state) = body_text(&body, false, false, max, cancel)?;
+    let (text, mut state) = body_text(
+        &body,
+        sumpter_core::events::DiagnosticDataEncoding::Utf8,
+        false,
+        false,
+        max,
+        cancel,
+    )?;
     state["format"] = json!("json");
     if state["status"] == "complete" {
         state["body"] = json!(text);
@@ -389,6 +408,22 @@ pub fn write_capture<W: Write>(
     max_parse_bytes: usize,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
+    write_capture_with_extra_headers(
+        writer,
+        record,
+        max_parse_bytes,
+        &std::collections::BTreeSet::new(),
+        cancel,
+    )
+}
+
+pub fn write_capture_with_extra_headers<W: Write>(
+    writer: &mut W,
+    record: &DiagnosticRequestCapture,
+    max_parse_bytes: usize,
+    extra_sensitive_headers: &std::collections::BTreeSet<String>,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
     let mut metadata = json!({
         "requestID": record.request_id, "timestamp":record.timestamp, "method":record.method, "path":record.path,
         "inboundHeaders":record.inbound_headers, "inboundBodyBytes":record.inbound_body_bytes, "inboundBodyTruncated":record.inbound_body_truncated,
@@ -397,7 +432,7 @@ pub fn write_capture<W: Write>(
         "routeMode":record.route_mode, "completedAtMS":record.completed_at_ms, "statusCode":record.status_code, "outcome":record.outcome,
         "failureKind":record.failure_kind, "failureDetail":record.failure_detail, "truncated":record.truncated, "websocketTrace":record.websocket_trace,
     });
-    redact_capture_value(&mut metadata);
+    redact_capture_value_with_extra_headers(&mut metadata, extra_sensitive_headers);
     writer.write_all(b"{")?;
     let mut first = true;
     for (name, value) in metadata.as_object().unwrap() {
@@ -405,6 +440,7 @@ pub fn write_capture<W: Write>(
     }
     let (body, status) = body_text(
         &record.inbound_body,
+        record.inbound_body_encoding,
         record.inbound_body_truncated,
         compressed(&record.inbound_headers),
         max_parse_bytes,
@@ -423,7 +459,7 @@ pub fn write_capture<W: Write>(
             "outboundMethod":attempt.outbound_method,"outboundURL":attempt.outbound_url,"outboundHeaders":attempt.outbound_headers,
             "outboundBodyBytes":attempt.outbound_body_bytes,"outboundBodyTruncated":attempt.outbound_body_truncated,"responseStatus":attempt.response_status,
             "responseHeaders":attempt.response_headers,"error":attempt.error,"completedAtMS":attempt.completed_at_ms});
-        redact_capture_value(&mut metadata);
+        redact_capture_value_with_extra_headers(&mut metadata, extra_sensitive_headers);
         writer.write_all(b"{")?;
         let mut first = true;
         for (name, value) in metadata.as_object().unwrap() {
@@ -431,6 +467,7 @@ pub fn write_capture<W: Write>(
         }
         let (body, status) = body_text(
             &attempt.outbound_body,
+            attempt.outbound_body_encoding,
             attempt.outbound_body_truncated,
             compressed(&attempt.outbound_headers),
             max_parse_bytes,
@@ -487,6 +524,16 @@ pub fn sensitive_capture_key(key: &str) -> bool {
         "apikey",
         "accesstoken",
         "refreshtoken",
+        "authtoken",
+        "apitoken",
+        "idtoken",
+        "sessiontoken",
+        "bearertoken",
+        "oauthtoken",
+        "csrftoken",
+        "securitytoken",
+        "ephemeraltoken",
+        "clienttoken",
         "clientsecret",
         "password",
         "passwd",
@@ -551,10 +598,16 @@ fn redact_text_inner(text: &str, cancel: Option<&CancellationToken>) -> io::Resu
     const MARKERS: &[&[u8]] = &[
         b"Bearer ",
         b"Basic ",
+        b"openai-insecure-api-key.",
+        b"x-api-key ",
+        b"x-api-key:",
+        b"x-goog-api-key:",
         b"token=",
         b"access_token=",
+        b"refresh_token=",
         b"api_key=",
         b"apiKey=",
+        b"key=",
     ];
     let bytes = text.as_bytes();
     let mut output = String::with_capacity(text.len());
@@ -566,19 +619,51 @@ fn redact_text_inner(text: &str, cancel: Option<&CancellationToken>) -> io::Resu
         {
             check_cancel(cancel)?;
         }
+        let prev_byte = cursor
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx).copied());
         if let Some(marker) = MARKERS.iter().find(|marker| {
-            bytes
+            if !bytes
                 .get(cursor..cursor + marker.len())
                 .is_some_and(|part| part.eq_ignore_ascii_case(marker))
+            {
+                return false;
+            }
+            if marker.eq_ignore_ascii_case(b"key=") {
+                // 仅在 URL 查询参数边界 (?key= 或 &key=) 匹配裸 key=，避免误伤普通文本键名。
+                matches!(prev_byte, Some(b'?' | b'&'))
+            } else {
+                true
+            }
         }) {
-            let start = cursor + marker.len();
+            let mut start = cursor + marker.len();
+            while start < bytes.len() && bytes[start] == b' ' {
+                start += 1;
+            }
             let end = text[start..]
-                .find(|ch: char| ch.is_whitespace() || matches!(ch, '&' | ',' | '"' | '\''))
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, '&' | ',' | '"' | '\'' | '#'))
                 .map_or(text.len(), |offset| start + offset);
             output.push_str(&text[copied..start]);
             output.push_str("[REDACTED]");
             cursor = end;
             copied = end;
+        } else if bytes.get(cursor..cursor + 3) == Some(b"ek_")
+            && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+        {
+            let start = cursor + 3;
+            let secret_len = bytes[start..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if secret_len >= 6 {
+                let end = start + secret_len;
+                output.push_str(&text[copied..start]);
+                output.push_str("[REDACTED]");
+                cursor = end;
+                copied = end;
+            } else {
+                cursor += 1;
+            }
         } else {
             cursor += 1;
         }
@@ -617,10 +702,17 @@ pub fn redact_body_text(body: &str) -> String {
 }
 
 pub fn redact_capture_value(value: &mut Value) {
+    redact_capture_value_with_extra_headers(value, &std::collections::BTreeSet::new());
+}
+
+pub fn redact_capture_value_with_extra_headers(
+    value: &mut Value,
+    extra_sensitive_headers: &std::collections::BTreeSet<String>,
+) {
     match value {
         Value::Array(items) => {
             for item in items {
-                redact_capture_value(item);
+                redact_capture_value_with_extra_headers(item, extra_sensitive_headers);
             }
         }
         Value::Object(object) => {
@@ -632,7 +724,10 @@ pub fn redact_capture_value(value: &mut Value) {
                                 if let Some(header) = header.as_object_mut() {
                                     let name =
                                         header.get("name").and_then(Value::as_str).unwrap_or("");
-                                    if sensitive_header_name(name) {
+                                    let lower = name.trim().to_ascii_lowercase();
+                                    if sensitive_header_name(name)
+                                        || extra_sensitive_headers.contains(&lower)
+                                    {
                                         header.insert(
                                             "value".into(),
                                             Value::String("[REDACTED]".into()),
@@ -666,7 +761,7 @@ pub fn redact_capture_value(value: &mut Value) {
                             *child = Value::String(redact_text_secrets(text));
                         }
                     }
-                    _ => redact_capture_value(child),
+                    _ => redact_capture_value_with_extra_headers(child, extra_sensitive_headers),
                 }
             }
         }

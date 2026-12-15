@@ -977,13 +977,15 @@ export function PrimaryProvidersPage() {
       await saveConfig((latestConfig) => {
         const target = latestConfig.endpoints?.find((item) => item.id === endpoint.id);
         if (!target) throw new Error('入口已不存在，请刷新页面');
+        const stamp = result?.updatedAt || new Date().toISOString();
         target.catalog = {
           ...(target.catalog || {}),
           models,
           source: result?.source || 'api',
           status: '已获取',
           error: '',
-          updatedAt: result?.updatedAt || new Date().toISOString(),
+          attemptedAt: stamp,
+          updatedAt: stamp,
         };
         return latestConfig;
       });
@@ -999,7 +1001,7 @@ export function PrimaryProvidersPage() {
             ...(target.catalog || {}),
             status: '获取失败',
             error: message,
-            updatedAt: new Date().toISOString(),
+            attemptedAt: new Date().toISOString(),
           };
           return latestConfig;
         });

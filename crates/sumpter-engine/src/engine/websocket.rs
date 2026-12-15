@@ -5,7 +5,6 @@
 use super::Engine;
 use super::context::detect_client_kind;
 use super::context::header_value;
-use super::context::inbound_auth_ok;
 use super::dispatch::MAX_RETRY_AFTER_SECS;
 use super::failure::FailureInfo;
 use super::protocol::RealtimeRouteIntent;
@@ -25,7 +24,7 @@ use super::protocol::validate_realtime_call_target;
 use super::sessions::realtime_ephemeral_token;
 use super::websocket_relay::WebSocketEventContext;
 use super::websocket_relay::WebSocketRelayMetrics;
-use super::websocket_relay::relay_native_websocket;
+use super::websocket_relay::relay_native_websocket_with_graceful;
 use super::websocket_relay::send_realtime_session_update;
 use super::websocket_relay::websocket_client_event;
 use super::websocket_relay::websocket_connect_error;
@@ -689,7 +688,7 @@ impl Engine {
             remote.map(|ip| ip.to_string()).as_deref(),
             &config.listener.allowed_cidrs,
         ) && (!config.listener.has_inbound_auth()
-            || inbound_auth_ok(headers, &config.listener)
+            || super::context::inbound_auth_ok_ws(headers, &config.listener)
             || (allow_ephemeral && self.realtime_client_secret_authorized(headers)))
     }
 
@@ -1127,15 +1126,34 @@ impl Engine {
         prepared: PreparedWebSocket,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
+        self.handle_prepared_websocket_with_graceful_shutdown(
+            socket,
+            remote,
+            prepared,
+            tokio_util::sync::CancellationToken::new(),
+            shutdown,
+        )
+        .await;
+    }
+
+    pub async fn handle_prepared_websocket_with_graceful_shutdown(
+        &self,
+        socket: WebSocket,
+        remote: Option<IpAddr>,
+        prepared: PreparedWebSocket,
+        graceful_shutdown: tokio_util::sync::CancellationToken,
+        force_shutdown: tokio_util::sync::CancellationToken,
+    ) {
         let mut connection = prepared.connection;
         let upstream = connection
             .upstream
             .take()
             .expect("prepared websocket owns an upstream connection");
-        let metrics = relay_native_websocket(
+        let metrics = relay_native_websocket_with_graceful(
             socket,
             upstream,
-            shutdown,
+            graceful_shutdown,
+            force_shutdown,
             self.websocket_idle_timeout(),
             Duration::from_secs(prepared.policy.first_message_timeout_seconds.into()),
         )
@@ -1313,7 +1331,6 @@ impl Engine {
                 ));
             }
         }
-        let ephemeral = realtime_ephemeral_token(headers);
         let session = self.realtime_client_secret_session(headers);
         let route_intent = classify_realtime_intent(
             "GET",
@@ -1327,11 +1344,18 @@ impl Engine {
             detect_client_kind(headers, true),
             false,
         );
+        // 仅在 Sumpter 已登记该 client_secret 且非 CodexLive 路径时才将 ek_… 作为上游授权头透传，
+        // 防止未登记的伪造 ek_ 覆盖 Provider API key 或误注入 CodexLive 连接。
+        let ephemeral = (route_intent != RealtimeRouteIntent::CodexLive
+            && !is_codex_live_family_path(path_without_query(path_and_query))
+            && self.realtime_client_secret_authorized(headers))
+        .then(|| realtime_ephemeral_token(headers))
+        .flatten();
         let ordering_key = sticky::SessionKey {
             value: format!("websocket:{}", request.model),
             persistent: false,
         };
-        if let Some(token) = super::context::matched_inbound_token(headers, &config.listener)
+        if let Some(token) = super::context::matched_inbound_token_ws(headers, &config.listener)
             .or_else(|| self.realtime_client_secret_inbound_token(headers))
             && let Some(limits) = config.request_policy.inbound_tokens.get(&token.id)
         {
@@ -1444,6 +1468,13 @@ impl Engine {
                 }
             };
             let mut upstream_headers = websocket_upstream_headers(headers);
+            upstream_headers.retain(|(name, _)| {
+                !crate::http_headers::is_foreign_protocol_header(
+                    &name.to_ascii_lowercase(),
+                    endpoint.protocol,
+                    false,
+                )
+            });
             let identity_config = self.config();
             if let Some(source) = identity_config
                 .listener
@@ -1452,7 +1483,7 @@ impl Engine {
                 .get(&endpoint.endpoint_id)
             {
                 let token =
-                    super::context::matched_inbound_token(headers, &identity_config.listener)
+                    super::context::matched_inbound_token_ws(headers, &identity_config.listener)
                         .or_else(|| self.realtime_client_secret_inbound_token(headers));
                 let observed = sumpter_core::client_attribution::observe_configured(
                     "GET",

@@ -100,13 +100,14 @@ fn turns_from_raw_body(raw: &Value) -> Vec<TurnEvent> {
                         pending_calls.push((name.to_string(), normalized_args));
                     }
                 }
-                "function_call_output" | "custom_tool_call_output" => {
+                "function_call_output" | "custom_tool_call_output" | "function_result" => {
                     flush_calls(&mut pending_calls, &mut turns);
                 }
-                "message" => {
+                "message" | "user_input" | "model_output" => {
                     flush_calls(&mut pending_calls, &mut turns);
                     turns.push(TurnEvent::Break);
                 }
+                "thought" => {}
                 _ => {
                     if obj.get("role").is_some() {
                         flush_calls(&mut pending_calls, &mut turns);

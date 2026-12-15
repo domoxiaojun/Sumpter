@@ -1666,3 +1666,81 @@ fn auto_gemini_follows_mapped_family_not_provider_prefix_or_client_alias() {
         assert_eq!(plan.endpoints[0].protocol, expected, "{client}");
     }
 }
+
+#[test]
+fn endpoint_level_files_capability_routes_without_mapping_and_proxy_url_rejects_bad_ipv4() {
+    let mut ep = endpoint("oai", vec![]);
+    ep.protocol = EndpointProtocolMode::OpenAI;
+    ep.capabilities = vec![ModelCapability::Files];
+    let config = AppConfig {
+        request_policy: Default::default(),
+        endpoints: vec![ep],
+        feature_rules: vec![],
+        listener: ListenerConfig::default(),
+        retry: RetryPolicy::default(),
+        session_sticky_ttl_hours: DEFAULT_SESSION_STICKY_TTL_HOURS,
+        schema_version: SCHEMA_VERSION,
+        model_catalog: ModelCatalogSettings::default(),
+        model_groups: None,
+    }
+    .normalized();
+    let plan = RoutePlanner::plan_for_resource_capability(
+        &config,
+        ProviderProtocol::OpenAI,
+        ModelCapability::Files,
+    )
+    .expect("endpoint-level files capability should route /v1/files");
+    assert_eq!(plan.endpoints[0].endpoint_id, "oai");
+
+    // Invalid IPv4-shaped proxy/endpoint URLs must be rejected at config validation time.
+    assert!(sumpter_core::config::validate_proxy_url("http://127.0.0.256:8080").is_err());
+    assert!(sumpter_core::config::validate_proxy_url("socks5://10.0.0.999:1080").is_err());
+    assert!(sumpter_core::config::validate_proxy_url("http://127.0.0.1:8080").is_ok());
+
+    // CompatibilityProfile structured_output denial catches Anthropic & Gemini Interactions shapes.
+    let profile = sumpter_core::request_policy::CompatibilityProfile {
+        structured_output: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        profile.unsupported_field(&json!({"output_config": {"format": {"type": "json_schema"}}})),
+        Some("structured_output")
+    );
+    assert_eq!(
+        profile.unsupported_field(&json!({
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": {"type": "object"}}
+        })),
+        Some("structured_output")
+    );
+    assert_eq!(
+        profile.unsupported_field(
+            &json!({"generation_config": {"response_mime_type": "application/json"}})
+        ),
+        Some("structured_output")
+    );
+
+    // ToolLoopPolicy catches stateful Gemini Interactions (`store: true`) loops via raw body.
+    let policy = sumpter_core::request_policy::ToolLoopPolicy {
+        max_consecutive_identical_calls: 2,
+        max_consecutive_same_tool: 0,
+    };
+    let raw_interactions = json!({
+        "store": true,
+        "input": [
+            {"type": "user_input", "content": "run"},
+            {"type": "function_call", "id": "1", "name": "sh", "arguments": {"cmd": "ls"}},
+            {"type": "function_result", "call_id": "1", "result": "ok"},
+            {"type": "function_call", "id": "2", "name": "sh", "arguments": {"cmd": "ls"}},
+            {"type": "function_result", "call_id": "2", "result": "ok"}
+        ]
+    });
+    let empty_req = RoutingRequest::from_value(&json!({"model": "gemini-2.5-pro"})).unwrap();
+    assert!(
+        sumpter_core::tool_loop::detect_tool_loop_with_raw(
+            &empty_req,
+            Some(&raw_interactions),
+            &policy
+        )
+        .is_some()
+    );
+}

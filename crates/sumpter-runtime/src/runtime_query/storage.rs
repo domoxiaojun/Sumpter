@@ -120,7 +120,7 @@ pub fn storage_details_on(
             "hourly_rollup_history_generation",
         )?
         .unwrap_or(0),
-        hourly_rollup_failed: meta_i64(&transaction, "hourly_rollup_failed")?.unwrap_or(0) == 1,
+        hourly_rollup_failed: meta_i64(&transaction, "hourly_rollup_failed")?.unwrap_or(0) != 0,
         hourly_rollup_dirty_buckets,
         retained_events: metrics.event_count,
         completed_events: metrics.completed_events,

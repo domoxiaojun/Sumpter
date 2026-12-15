@@ -65,9 +65,27 @@ pub(crate) async fn diagnostic_capture(State(state): State<AdminState>) -> Respo
 pub(crate) async fn diagnostic_capture_detail(
     State(state): State<AdminState>,
     Path(request_id): Path<String>,
+    query: Result<
+        Query<sumpter_admin::diagnostics::DiagnosticCaptureDetailQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
-    sumpter_admin::diagnostics::diagnostic_capture_detail(state.inner.engine.shared(), &request_id)
-        .await
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(rejection) => {
+            return super::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_query",
+                &rejection.to_string(),
+            );
+        }
+    };
+    sumpter_admin::diagnostics::diagnostic_capture_detail_with_query(
+        state.inner.engine.shared(),
+        &request_id,
+        query,
+    )
+    .await
 }
 
 /// 全量捕获导出必须走最近一次原子落盘文件的流式响应，不能经过 `json_ok` 或

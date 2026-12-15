@@ -57,10 +57,11 @@ pub fn evaluate(config: &AppConfig) -> Vec<String> {
 /// 翻译面只在 native 全不可用时才会被用到,不值得为此报警。
 fn append_lossy_translation_warnings(config: &AppConfig, risks: &mut Vec<String>) {
     let mut grouped_models: Vec<(String, Vec<String>)> = Vec::new();
+    let scoped = config.routing_endpoints();
     for model in config.accepted_models() {
         let mut has_anthropic = false;
         let mut translated_targets: Vec<&str> = Vec::new();
-        for endpoint in config.endpoints.iter().filter(|e| e.enabled) {
+        for endpoint in scoped.iter().map(|r| &r.endpoint).filter(|e| e.enabled) {
             if endpoint.mapping_for(&model).is_none() {
                 continue;
             }

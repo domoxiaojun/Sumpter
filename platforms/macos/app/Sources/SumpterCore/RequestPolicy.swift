@@ -72,10 +72,16 @@ public struct OtlpExportConfig: Codable, Equatable, Sendable {
     public var serviceName = "sumpter"
     public var flushIntervalSeconds = 5
     public var maxBatchSize = 64
-    public var queueCapacity = 256
+    public var queueCapacity = 1024
     public init() {}
     public var isDefault: Bool {
-        !enabled && endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && headers.isEmpty
+        !enabled
+            && endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && headers.isEmpty
+            && serviceName == "sumpter"
+            && flushIntervalSeconds == 5
+            && maxBatchSize == 64
+            && queueCapacity == 1024
     }
     enum CodingKeys: String, CodingKey {
         case enabled, endpoint, headers, serviceName, flushIntervalSeconds, maxBatchSize, queueCapacity
@@ -88,7 +94,7 @@ public struct OtlpExportConfig: Codable, Equatable, Sendable {
         serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? "sumpter"
         flushIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .flushIntervalSeconds) ?? 5
         maxBatchSize = try c.decodeIfPresent(Int.self, forKey: .maxBatchSize) ?? 64
-        queueCapacity = try c.decodeIfPresent(Int.self, forKey: .queueCapacity) ?? 256
+        queueCapacity = try c.decodeIfPresent(Int.self, forKey: .queueCapacity) ?? 1024
     }
 }
 

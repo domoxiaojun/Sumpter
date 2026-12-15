@@ -148,23 +148,58 @@ pub(super) fn valid_resource_binding_id(value: &str) -> bool {
 }
 
 pub(super) fn realtime_ephemeral_token(headers: &[(String, String)]) -> Option<String> {
-    headers.iter().rev().find_map(|(name, value)| {
-        let candidate = if name.eq_ignore_ascii_case("authorization") {
-            let value = value.trim();
-            value
-                .get(..7)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-                .map(|_| value[7..].trim())
-        } else if name.eq_ignore_ascii_case("x-api-key") {
-            Some(value.trim())
-        } else {
-            None
-        }?;
-        (candidate.starts_with("ek_")
+    const WS_AUTH_PREFIX: &str = "openai-insecure-api-key.";
+    let valid_ek = |candidate: &str| {
+        candidate.starts_with("ek_")
             && candidate.len() <= 512
-            && !candidate.chars().any(char::is_control))
-        .then(|| candidate.to_string())
-    })
+            && !candidate.chars().any(char::is_control)
+    };
+    let mut found: Option<String> = None;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            let value = value.trim();
+            if let Some(prefix) = value.get(..7)
+                && prefix.eq_ignore_ascii_case("bearer ")
+            {
+                let candidate = value[7..].trim();
+                if valid_ek(candidate) {
+                    if let Some(prev) = &found
+                        && prev != candidate
+                    {
+                        return None;
+                    }
+                    found = Some(candidate.to_string());
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-api-key") {
+            let candidate = value.trim();
+            if valid_ek(candidate) {
+                if let Some(prev) = &found
+                    && prev != candidate
+                {
+                    return None;
+                }
+                found = Some(candidate.to_string());
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            for item in value.split(',').map(str::trim) {
+                if let Some(prefix) = item.get(..WS_AUTH_PREFIX.len())
+                    && prefix.eq_ignore_ascii_case(WS_AUTH_PREFIX)
+                {
+                    let candidate = &item[WS_AUTH_PREFIX.len()..];
+                    if valid_ek(candidate) {
+                        if let Some(prev) = &found
+                            && prev != candidate
+                        {
+                            return None;
+                        }
+                        found = Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 impl Engine {
     /// Hot request paths only enqueue persistence work. The actual atomic
