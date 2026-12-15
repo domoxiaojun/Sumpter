@@ -1,7 +1,7 @@
 {
   "name": "sumpter-webui",
   "private": true,
-  "version": "0.4.105",
+  "version": "0.4.106",
   "type": "module",
   "repository": {
     "type": "git",
