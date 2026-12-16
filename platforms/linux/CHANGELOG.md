@@ -4,6 +4,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.4.108] - 2026-12-17
+
+### 统计查询与运行时存储性能
+
+- 新增 `PriceCatalog` 进程内版本化缓存（按数据库文件标识与价格修订号失效），消除统计/趋势查询每次重复读取 `PRAGMA table_info`、扫描价格表并解析 `tiers_json` 的开销。
+- 扩展 `runtime_hourly_rollups` 记录完整 `cache_read` 状态×原因分布，将趋势查询从全局 `hourly_rollup_complete` 一刀切回退重构为按干净整点小时读取 rollup、边界残缺小时与脏桶按 `(timestamp, seq)` 索引扫描原表拼接，并支持 `Day` / `MultiDay` 粒度从小时桶二次归并。
+- 重构 `/runtime/analytics` 统计视图为单遍上游投影扫描 + 单遍客户端投影扫描与统一累加器，将原先约 28 次跨线程独立维度 `GROUP BY` 查询收敛为单次读取事务。
+- 新增可选统计/趋势查询结果缓存与并发合并模块（`SUMPTER_ANALYTICS_CACHE_TTL_SECONDS`，默认 `0` 实时计算，可设 `1..=30` 秒；`SUMPTER_ANALYTICS_CACHE_MAX_BYTES` 默认 32 MiB）：采用字节上限 LRU、引用计数可取消 Singleflight、`rolling` 显式滑动窗口参数兼容，并在数据库重置、清理、删除会话与更新价格时即时失效。
+
+### 代理引擎热路径与代码精简
+
+- 原生 OpenAI Responses、Chat Completions 与 Gemini 请求改为惰性协议转换：同协议直通上游不再无条件执行 `responses_to_anthropic` 转换与克隆，仅在跨协议桥接或结构化特征提取需要时按需转换。
+- 移除出站请求构建中的重复全字节 `windows()` 扫描，改为复用已解析 JSON 结构检查推理字段；单请求出站 body SHA-256 指纹仅计算一次并在多候选重试间与 `endpoint_id` 组合复用；补齐 `StageTimer` 入站解析、路由选路与请求构建阶段耗时埋点。
+- 提取双端重复的 HTTP/WebSocket 服务入口至 `sumpter-admin::server`，提取 33 个共享 `/runtime/*`、`/provider-models`、`/model-catalog/status` 与 `/diagnostic-capture*` 管理路由至 `sumpter-admin::routes`，并将 Linux/macOS 重复引擎契约测试合并至 `tests/contracts/engine_shared.rs`，净精简逾 9,000 行重复 Rust 代码与冗余生产依赖。
+- 扩展 `context_bench`（支持多线程并发、可选 SQLite 落库、多帧 SSE 与 P50/P95/P99/吞吐统计）并新增 `analytics_bench`（1 万/10 万/100 万行 + 20 req/s 持续写入混合压测示例）。
+
 ## [0.4.107] - 2026-12-16
 
 ### 引擎与重试
