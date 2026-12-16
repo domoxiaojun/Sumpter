@@ -87,6 +87,7 @@ public enum InputValidation {
         public var failoverOn500: Bool
         public var retryDelaySeconds: Double?
         public var passThroughRetryDelay: Bool
+        public var retryRateLimitUntilAvailable: Bool
         public var maxDeferredRounds: Int
         public var maxRetryDurationSeconds: Double
         public var sessionStickyRetries: Int
@@ -100,6 +101,7 @@ public enum InputValidation {
             failoverOn500: Bool = true,
             retryDelaySeconds: Double? = nil,
             passThroughRetryDelay: Bool = true,
+            retryRateLimitUntilAvailable: Bool = false,
             maxDeferredRounds: Int,
             maxRetryDurationSeconds: Double,
             sessionStickyRetries: Int
@@ -112,6 +114,7 @@ public enum InputValidation {
             self.failoverOn500 = failoverOn500
             self.retryDelaySeconds = retryDelaySeconds
             self.passThroughRetryDelay = passThroughRetryDelay
+            self.retryRateLimitUntilAvailable = retryRateLimitUntilAvailable
             self.maxDeferredRounds = maxDeferredRounds
             self.maxRetryDurationSeconds = maxRetryDurationSeconds
             self.sessionStickyRetries = sessionStickyRetries
@@ -128,6 +131,7 @@ public enum InputValidation {
         failoverOn500: Bool = true,
         retryDelaySecondsText: String = "",
         passThroughRetryDelay: Bool = true,
+        retryRateLimitUntilAvailable: Bool = false,
         maxDeferredRoundsText: String,
         maxRetryDurationSecondsText: String,
         sessionStickyRetriesText: String
@@ -165,6 +169,7 @@ public enum InputValidation {
             failoverOn500: failoverOn500,
             retryDelaySeconds: retryDelaySeconds,
             passThroughRetryDelay: passThroughRetryDelay,
+            retryRateLimitUntilAvailable: retryRateLimitUntilAvailable,
             maxDeferredRounds: deferredRounds,
             maxRetryDurationSeconds: retrySeconds,
             sessionStickyRetries: stickyRetries

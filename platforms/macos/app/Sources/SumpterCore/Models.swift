@@ -505,6 +505,8 @@ public struct RetryPolicy: Codable, Equatable, Sendable {
     public var retryDelaySeconds: Double?
     /// 是否把 retry_delay 与 Retry-After 透传给客户端。
     public var passThroughRetryDelay: Bool
+    /// 整轮失败全部为上游 429/503 时持续指数退避重试且不透传，忽略轮数、时长与总尝试上限。
+    public var retryRateLimitUntilAvailable: Bool
     /// 所有可重试状态与首响应前网络故障的最大轮数;0 = 不限轮数。
     public var maxDeferredRounds: Int
     /// 所有可重试状态与首响应前网络故障的跨轮总上限秒数;0 = 不限。
@@ -524,6 +526,7 @@ public struct RetryPolicy: Codable, Equatable, Sendable {
         case failoverOn500
         case retryDelaySeconds
         case passThroughRetryDelay
+        case retryRateLimitUntilAvailable
         case maxDeferredRounds
         case maxRetryDurationSeconds
         case sessionStickyRetries
@@ -538,6 +541,7 @@ public struct RetryPolicy: Codable, Equatable, Sendable {
         failoverOn500: Bool = true,
         retryDelaySeconds: Double? = nil,
         passThroughRetryDelay: Bool = true,
+        retryRateLimitUntilAvailable: Bool = false,
         maxDeferredRounds: Int = 0,
         maxRetryDurationSeconds: Double = 0,
         sessionStickyRetries: Int = 2,
@@ -552,6 +556,7 @@ public struct RetryPolicy: Codable, Equatable, Sendable {
         self.failoverOn500 = failoverOn500
         self.retryDelaySeconds = retryDelaySeconds
         self.passThroughRetryDelay = passThroughRetryDelay
+        self.retryRateLimitUntilAvailable = retryRateLimitUntilAvailable
         self.maxDeferredRounds = max(0, maxDeferredRounds)
         self.maxRetryDurationSeconds = max(0, maxRetryDurationSeconds)
         self.sessionStickyRetries = max(0, sessionStickyRetries)
@@ -570,6 +575,7 @@ public struct RetryPolicy: Codable, Equatable, Sendable {
             failoverOn500: try keyed.decodeIfPresent(Bool.self, forKey: .failoverOn500) ?? true,
             retryDelaySeconds: try keyed.decodeIfPresent(Double.self, forKey: .retryDelaySeconds),
             passThroughRetryDelay: try keyed.decodeIfPresent(Bool.self, forKey: .passThroughRetryDelay) ?? true,
+            retryRateLimitUntilAvailable: try keyed.decodeIfPresent(Bool.self, forKey: .retryRateLimitUntilAvailable) ?? false,
             maxDeferredRounds: try keyed.decodeIfPresent(Int.self, forKey: .maxDeferredRounds) ?? 0,
             maxRetryDurationSeconds: try keyed.decodeIfPresent(Double.self, forKey: .maxRetryDurationSeconds) ?? 0,
             sessionStickyRetries: try keyed.decodeIfPresent(Int.self, forKey: .sessionStickyRetries) ?? 2
@@ -587,6 +593,7 @@ public struct RetryPolicy: Codable, Equatable, Sendable {
         try keyed.encode(failoverOn500, forKey: .failoverOn500)
         try keyed.encode(retryDelaySeconds, forKey: .retryDelaySeconds)
         try keyed.encode(passThroughRetryDelay, forKey: .passThroughRetryDelay)
+        try keyed.encode(retryRateLimitUntilAvailable, forKey: .retryRateLimitUntilAvailable)
         try keyed.encode(maxDeferredRounds, forKey: .maxDeferredRounds)
         try keyed.encode(maxRetryDurationSeconds, forKey: .maxRetryDurationSeconds)
         try keyed.encode(sessionStickyRetries, forKey: .sessionStickyRetries)

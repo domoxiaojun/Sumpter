@@ -825,6 +825,8 @@ impl Default for ListenerConfig {
 /// - `failover_on_500`:当前入口 HTTP 500 重试耗尽后是否切换到下一个入口；默认开启。
 /// - `retry_delay_seconds`:最终失败响应可透传的 `retry_delay` 秒数；None = 不配置。
 /// - `pass_through_retry_delay`:是否把 `retry_delay` 与 `Retry-After` 透传给客户端；默认开启。
+/// - `retry_rate_limit_until_available`:整轮失败全部为 429/503 时持续退避重试且不透传，
+///   忽略轮数/时长/总尝试上限；默认关闭。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetryPolicy {
     /// HTTP 200 Responses SSE 在输出前发生暂时性错误时的入口内额外重试次数。
@@ -862,6 +864,12 @@ pub struct RetryPolicy {
         default = "RetryPolicy::default_pass_through_retry_delay"
     )]
     pub pass_through_retry_delay: bool,
+    /// 整轮失败全部为上游 429/503 时持续指数退避重试且不透传；忽略轮数、时长与总尝试上限。
+    #[serde(
+        rename = "retryRateLimitUntilAvailable",
+        default = "RetryPolicy::default_retry_rate_limit_until_available"
+    )]
+    pub retry_rate_limit_until_available: bool,
     #[serde(
         rename = "sessionStickyRetries",
         default = "RetryPolicy::default_session_sticky_retries"
@@ -887,6 +895,9 @@ impl RetryPolicy {
     }
     fn default_pass_through_retry_delay() -> bool {
         true
+    }
+    fn default_retry_rate_limit_until_available() -> bool {
+        false
     }
 
     /// 不可配、不进配置文件。只把能明确归因于当前入口的故障列为 failover：
@@ -924,6 +935,7 @@ impl Default for RetryPolicy {
             response_timeout_seconds: None,
             retry_delay_seconds: None,
             pass_through_retry_delay: Self::default_pass_through_retry_delay(),
+            retry_rate_limit_until_available: Self::default_retry_rate_limit_until_available(),
             session_sticky_retries: Self::default_session_sticky_retries(),
             stream_idle_timeout_seconds: None,
         }

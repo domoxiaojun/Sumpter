@@ -60,6 +60,7 @@ final class UILogicTests: XCTestCase {
             max500RetriesText: "3",
             failoverOn500: false,
             retryDelaySecondsText: "4.5",
+            retryRateLimitUntilAvailable: true,
             maxDeferredRoundsText: "2",
             maxRetryDurationSecondsText: "5",
             sessionStickyRetriesText: "2"
@@ -71,6 +72,7 @@ final class UILogicTests: XCTestCase {
         XCTAssertEqual(parsed.max500Retries, 3)
         XCTAssertFalse(parsed.failoverOn500)
         XCTAssertEqual(parsed.retryDelaySeconds, 4.5)
+        XCTAssertTrue(parsed.retryRateLimitUntilAvailable)
         XCTAssertEqual(parsed.maxDeferredRounds, 2)
         XCTAssertEqual(parsed.maxRetryDurationSeconds, 5)
         XCTAssertEqual(parsed.sessionStickyRetries, 2)
@@ -84,6 +86,7 @@ final class UILogicTests: XCTestCase {
         )
         XCTAssertNil(clientControlled.responseTimeoutSeconds)
         XCTAssertNil(clientControlled.streamIdleTimeoutSeconds)
+        XCTAssertFalse(clientControlled.retryRateLimitUntilAvailable)
         XCTAssertEqual(clientControlled.maxRetryDurationSeconds, 0)
     }
 

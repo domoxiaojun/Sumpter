@@ -206,6 +206,10 @@ impl RoundState {
         );
     }
 
+    fn far_reset_429_only(&self) -> bool {
+        !self.had_non_far_429_failure && self.min_429_retry_after_seconds.is_some()
+    }
+
     fn note_failure(&mut self, status: Option<u16>, retry_after: Option<f64>) {
         if !matches!(status, Some(429 | 503)) {
             self.had_non_rate_limit_failure = true;
@@ -1628,6 +1632,11 @@ impl Engine {
             .and_then(|client| client.passthrough.as_ref())
             .and_then(|body| realtime_client_secret_request_session(path_and_query, body));
 
+        // 开启 retryRateLimitUntilAvailable 后，只要已发生的失败全部是 429/503
+        // 上游限流/暂不可用，就持续退避重试且不把 429/503 透传给客户端；
+        // 任何其它失败（连接错误、5xx、凭据等）会关闭这项豁免并按配置上限终止。
+        // 上游明确给出远期冷却（Retry-After > 5 分钟）的 429 仍走快速失败路径。
+        let mut request_only_transient_failures = retry.retry_rate_limit_until_available;
         loop {
             round += 1;
             guard.set_round(round);
@@ -1658,13 +1667,18 @@ impl Engine {
             let mut sticky_retry_number = 0i64;
             let mut sticky_pass_checkpoint = round_state.sticky_retryable_failures;
             while endpoint_index < round_ordered.len() {
-                if config.request_policy.max_total_attempts > 0
+                let transient_only_so_far = request_only_transient_failures
+                    && !round_state.had_non_rate_limit_failure
+                    && !round_state.far_reset_429_only();
+                if !transient_only_so_far
+                    && config.request_policy.max_total_attempts > 0
                     && total_attempts >= config.request_policy.max_total_attempts
                 {
                     guard.trace("stop", None, "attempt_budget", None);
                     break;
                 }
-                if last_attempt_endpoint.is_some()
+                if !transient_only_so_far
+                    && last_attempt_endpoint.is_some()
                     && !retry_fits_budget(
                         forward_started,
                         retry.max_retry_duration_seconds,
@@ -1694,7 +1708,15 @@ impl Engine {
                     sticky_retry_number += 1;
                     let delay =
                         retry_backoff_delay(sticky_retry_number, round_state.retry_after_seconds);
-                    if !retry_fits_budget(forward_started, retry.max_retry_duration_seconds, delay)
+                    let transient_only_now = request_only_transient_failures
+                        && !round_state.had_non_rate_limit_failure
+                        && !round_state.far_reset_429_only();
+                    if !transient_only_now
+                        && !retry_fits_budget(
+                            forward_started,
+                            retry.max_retry_duration_seconds,
+                            delay,
+                        )
                     {
                         break;
                     }
@@ -2548,10 +2570,11 @@ impl Engine {
 
                 if attempt.is_none() {
                     self.unregister_live_telemetry(&request_id);
-                    if round_state
-                        .last_failure
-                        .as_ref()
-                        .is_some_and(|failure| failure.upstream_status_code == Some(429))
+                    if retry.retry_rate_limit_until_available
+                        && round_state
+                            .last_failure
+                            .as_ref()
+                            .is_some_and(|failure| failure.upstream_status_code == Some(429))
                     {
                         rate_limited_endpoints.insert(endpoint.endpoint_id.clone());
                     }
@@ -2593,11 +2616,15 @@ impl Engine {
                 }
                 // 标准 Realtime 的任何失败都不可重放，包括独立 HTTP 500 重试与
                 // 后备入口；只有已识别的 Codex Live bootstrap 允许有界重试。
+                let transient_only_now = request_only_transient_failures
+                    && !round_state.had_non_rate_limit_failure
+                    && !round_state.far_reset_429_only();
                 let can_retry_failure = request_replay_safe
                     || is_pre_execution_rejection(round_state.last_failure.as_ref());
                 if !can_retry_failure
                     || (realtime_request && !live_bootstrap_request)
-                    || (config.request_policy.max_total_attempts > 0
+                    || (!transient_only_now
+                        && config.request_policy.max_total_attempts > 0
                         && total_attempts >= config.request_policy.max_total_attempts)
                 {
                     break;
@@ -2662,7 +2689,15 @@ impl Engine {
                     sticky_retry_number += 1;
                     let delay =
                         retry_backoff_delay(sticky_retry_number, round_state.retry_after_seconds);
-                    if !retry_fits_budget(forward_started, retry.max_retry_duration_seconds, delay)
+                    let transient_only_now = request_only_transient_failures
+                        && !round_state.had_non_rate_limit_failure
+                        && !round_state.far_reset_429_only();
+                    if !transient_only_now
+                        && !retry_fits_budget(
+                            forward_started,
+                            retry.max_retry_duration_seconds,
+                            delay,
+                        )
                     {
                         break;
                     }
@@ -2680,19 +2715,27 @@ impl Engine {
             // been exhausted.  Allowing the ordinary `maxDeferredRounds: 0`
             // default here would turn a dead voice Provider into an endless
             // sequence of retries, leaving the client waiting forever.
-            // 整轮结果全部是 429/503（上游限流或暂时不可用）且配置了正的时长闸时，
-            // 由时长闸而非轮数上限决定何时停止:轮数上限只是廉价轮询次数,
-            // 不能让 3 轮在数秒内耗尽本应持续数分钟的限流等待,
-            // 否则把 429 提前透传给客户端,客户端会立刻自行重试并烧完重试次数。
-            let rate_limit_only_round =
-                round_state.retryable_failures > 0 && !round_state.had_non_rate_limit_failure;
-            let rounds_gate_open = retry.max_deferred_rounds <= 0
-                || round < retry.max_deferred_rounds
-                || (rate_limit_only_round && retry.max_retry_duration_seconds > 0.0);
+            // 开启 retryRateLimitUntilAvailable 且整轮失败全部是 429/503（上游限流或
+            // 暂时不可用）时，不把 429/503 透传给客户端:持续指数退避重试直到上游恢复
+            // 或客户端断开，不受 maxDeferredRounds / maxRetryDurationSeconds /
+            // maxTotalAttempts 限制（显式 responseWaitTimeoutSeconds 仍可终止）。
+            // 未开启或请求经历过其它失败（连接错误、5xx、凭据等）、远期冷却 429 时，
+            // 按配置的轮数、时长与总尝试上限终止。
+            if round_state.had_non_rate_limit_failure {
+                request_only_transient_failures = false;
+            }
+            let transient_only_round = request_only_transient_failures
+                && round_state.retryable_failures > 0
+                && !round_state.had_non_rate_limit_failure
+                && !round_state.far_reset_429_only();
+            let rounds_gate_open = transient_only_round
+                || retry.max_deferred_rounds <= 0
+                || round < retry.max_deferred_rounds;
             let retry_allowed = (request_replay_safe
                 || is_pre_execution_rejection(round_state.last_failure.as_ref()))
                 && !realtime_request
-                && (config.request_policy.max_total_attempts == 0
+                && (transient_only_round
+                    || config.request_policy.max_total_attempts == 0
                     || total_attempts < config.request_policy.max_total_attempts)
                 && candidates.iter().any(|e| {
                     !is_endpoint_excluded(
@@ -2704,12 +2747,13 @@ impl Engine {
                 })
                 && round_state.retryable_failures > 0
                 && rounds_gate_open
-                && (retry.max_retry_duration_seconds <= 0.0
+                && (transient_only_round
+                    || retry.max_retry_duration_seconds <= 0.0
                     || forward_started.elapsed().as_secs_f64() < retry.max_retry_duration_seconds);
             if retry_allowed {
                 let delay = retry_backoff_delay(round, round_state.retry_after_seconds);
-                let fits_time_cap =
-                    retry_fits_budget(forward_started, retry.max_retry_duration_seconds, delay);
+                let fits_time_cap = transient_only_round
+                    || retry_fits_budget(forward_started, retry.max_retry_duration_seconds, delay);
                 if fits_time_cap {
                     guard.wait_retry(delay).await;
                     continue;

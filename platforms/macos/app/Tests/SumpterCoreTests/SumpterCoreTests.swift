@@ -572,8 +572,9 @@ final class SumpterCoreTests: XCTestCase {
         XCTAssertEqual(retry.max500Retries, 0)
         XCTAssertTrue(retry.failoverOn500)
         XCTAssertNil(retry.retryDelaySeconds)
+        XCTAssertFalse(retry.retryRateLimitUntilAvailable)
 
-        let configured = RetryPolicy(maxStreamErrorRetries: 2, failoverOnStreamError: true, max500Retries: 3, failoverOn500: false, retryDelaySeconds: 2.5)
+        let configured = RetryPolicy(maxStreamErrorRetries: 2, failoverOnStreamError: true, max500Retries: 3, failoverOn500: false, retryDelaySeconds: 2.5, retryRateLimitUntilAvailable: true)
         let wire = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(configured)) as! [String: Any]
         XCTAssertEqual(wire["maxStreamErrorRetries"] as? Int, 2)
         XCTAssertEqual(wire["failoverOnStreamError"] as? Bool, true)
@@ -583,6 +584,7 @@ final class SumpterCoreTests: XCTestCase {
         XCTAssertEqual(wire["max500Retries"] as? Int, 3)
         XCTAssertEqual(wire["failoverOn500"] as? Bool, false)
         XCTAssertEqual(wire["retryDelaySeconds"] as? Double, 2.5)
+        XCTAssertEqual(wire["retryRateLimitUntilAvailable"] as? Bool, true)
     }
 
     func testConfigRoundTripsWithoutLoss() throws {

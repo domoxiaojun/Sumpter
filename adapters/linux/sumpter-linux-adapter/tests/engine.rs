@@ -807,7 +807,7 @@ async fn deferred_rounds_retry_without_passthrough_until_duration_gate() {
     config.retry.max_deferred_rounds = 0; // 不限轮
     config.retry.max_retry_duration_seconds = 0.75; // 容纳首轮 0.5–0.6s 抖动退避，第二轮后由时长闸刹停
     let engine = engine_with(config, fake.clone());
-    // 双入口持续 429/502/503:永不透传,直到时长闸。
+    // 双入口持续 429/503:开关默认关闭时保留时长闸终止与最后状态原样返回。
     for _ in 0..64 {
         fake.push(
             "a.example.com",
@@ -840,15 +840,18 @@ async fn deferred_rounds_retry_without_passthrough_until_duration_gate() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rate_limit_rounds_continue_past_deferred_cap_until_duration_budget() {
+async fn rate_limit_rounds_never_passthrough_429_until_response_wait_timeout() {
     let fake = FakeTransport::new();
     fake.set_delay(Duration::from_millis(2));
     let mut config = two_endpoint_config();
+    config.retry.retry_rate_limit_until_available = true;
     config.retry.max_deferred_rounds = 3;
     config.retry.max_retry_duration_seconds = 30.0;
     config.retry.session_sticky_retries = 2;
+    config.request_policy.max_total_attempts = 4;
+    config.request_policy.response_wait_timeout_seconds = 60;
     let engine = engine_with(config, fake.clone());
-    for _ in 0..128 {
+    for _ in 0..256 {
         for host in ["a.example.com", "b.example.com"] {
             fake.push(
                 host,
@@ -860,17 +863,17 @@ async fn rate_limit_rounds_continue_past_deferred_cap_until_duration_budget() {
             );
         }
     }
-    let header = session_header(&stable_session("rate-limit-duration-budget"));
+    let header = session_header(&stable_session("rate-limit-unbounded"));
     let (status, resp) = call(&engine, loopback(), "/v1/messages", header, body()).await;
-    assert_eq!(status, 429);
+    assert_eq!(status, 504, "限流轮不应把 429 透传给客户端");
     assert_eq!(
-        serde_json::from_slice::<Value>(&resp).unwrap()["error"],
-        "upstream_retryable_status"
+        serde_json::from_slice::<Value>(&resp).unwrap()["failureKind"],
+        "response_wait_timeout"
     );
     let attempts = fake.requests().len();
     assert!(
         attempts > 6,
-        "429 限流轮应由时长闸而非 maxDeferredRounds=3 终止,实际 {attempts}"
+        "429 限流轮应跨过轮数/时长/总尝试上限直到总等待截止,实际 {attempts}"
     );
     // 同轮已 429 的入口不再被粘性重试立即重复命中:每轮每个入口至多一次。
     assert!(attempts <= 20, "限流等待不应退化成高频风暴,实际 {attempts}");
@@ -879,19 +882,21 @@ async fn rate_limit_rounds_continue_past_deferred_cap_until_duration_budget() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rate_limit_deferred_cap_still_applies_without_duration_budget() {
+async fn rate_limit_503_only_rounds_never_passthrough() {
     let fake = FakeTransport::new();
     fake.set_delay(Duration::from_millis(2));
     let mut config = two_endpoint_config();
-    config.retry.max_deferred_rounds = 3;
-    config.retry.max_retry_duration_seconds = 0.0;
+    config.retry.retry_rate_limit_until_available = true;
+    config.retry.max_deferred_rounds = 2;
+    config.retry.max_retry_duration_seconds = 15.0;
+    config.request_policy.response_wait_timeout_seconds = 30;
     let engine = engine_with(config, fake.clone());
-    for _ in 0..64 {
+    for _ in 0..128 {
         for host in ["a.example.com", "b.example.com"] {
             fake.push(
                 host,
                 Outcome::Status {
-                    status: 429,
+                    status: 503,
                     headers: vec![],
                     chunks: vec![],
                 },
@@ -899,8 +904,12 @@ async fn rate_limit_deferred_cap_still_applies_without_duration_budget() {
         }
     }
     let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
-    assert_eq!(status, 429);
-    assert_eq!(fake.requests().len(), 6, "时长闸为 0 时轮数上限仍是硬闸");
+    assert_eq!(status, 504, "503 暂不可用轮同样不应透传");
+    assert!(
+        fake.requests().len() > 4,
+        "503 暂不可用轮应跨过轮数与时长上限,实际 {}",
+        fake.requests().len()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -908,6 +917,7 @@ async fn mixed_rate_limit_and_transport_failure_keeps_deferred_cap() {
     let fake = FakeTransport::new();
     fake.set_delay(Duration::from_millis(2));
     let mut config = two_endpoint_config();
+    config.retry.retry_rate_limit_until_available = true;
     config.retry.max_deferred_rounds = 3;
     config.retry.max_retry_duration_seconds = 30.0;
     let engine = engine_with(config, fake.clone());
@@ -928,12 +938,14 @@ async fn mixed_rate_limit_and_transport_failure_keeps_deferred_cap() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rate_limit_recovers_after_deferred_round_cap_with_duration_budget() {
+async fn rate_limit_recovers_after_deferred_round_cap() {
     let fake = FakeTransport::new();
     fake.set_delay(Duration::from_millis(2));
     let mut config = two_endpoint_config();
+    config.retry.retry_rate_limit_until_available = true;
     config.retry.max_deferred_rounds = 3;
     config.retry.max_retry_duration_seconds = 30.0;
+    config.request_policy.max_total_attempts = 4;
     let engine = engine_with(config, fake.clone());
     for _ in 0..3 {
         for host in ["a.example.com", "b.example.com"] {
@@ -952,16 +964,23 @@ async fn rate_limit_recovers_after_deferred_round_cap_with_duration_budget() {
     let (status, resp) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
     assert_eq!(status, 200);
     assert!(String::from_utf8_lossy(&resp).contains("ok"));
-    assert_eq!(fake.requests().len(), 7, "第 4 轮恢复应发生在 3 轮上限之后");
+    assert_eq!(
+        fake.requests().len(),
+        7,
+        "第 4 轮恢复应发生在轮数与总尝试上限之后"
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn mixed_429_and_503_rounds_use_duration_budget() {
+async fn mixed_429_and_503_rounds_never_passthrough() {
     let fake = FakeTransport::new();
     fake.set_delay(Duration::from_millis(2));
     let mut config = two_endpoint_config();
+    config.retry.retry_rate_limit_until_available = true;
     config.retry.max_deferred_rounds = 3;
     config.retry.max_retry_duration_seconds = 30.0;
+    config.request_policy.max_total_attempts = 4;
+    config.request_policy.response_wait_timeout_seconds = 60;
     let engine = engine_with(config, fake.clone());
     for _ in 0..128 {
         fake.push(
@@ -982,23 +1001,24 @@ async fn mixed_429_and_503_rounds_use_duration_budget() {
         );
     }
     let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
-    assert_eq!(status, 503);
+    assert_eq!(status, 504);
     let attempts = fake.requests().len();
     assert!(
         attempts > 6,
-        "429/503 混合限流轮也应由时长闸终止,实际 {attempts}"
+        "429/503 混合限流轮也应持续重试到总等待截止,实际 {attempts}"
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn max_total_attempts_still_caps_rate_limit_retries() {
+async fn rate_limit_after_transport_failure_remains_bounded() {
     let fake = FakeTransport::new();
     fake.set_delay(Duration::from_millis(2));
     let mut config = two_endpoint_config();
+    config.retry.retry_rate_limit_until_available = true;
     config.retry.max_deferred_rounds = 3;
     config.retry.max_retry_duration_seconds = 30.0;
-    config.request_policy.max_total_attempts = 4;
     let engine = engine_with(config, fake.clone());
+    fake.push("a.example.com", Outcome::Error("connection reset".into()));
     for _ in 0..64 {
         for host in ["a.example.com", "b.example.com"] {
             fake.push(
@@ -1013,7 +1033,36 @@ async fn max_total_attempts_still_caps_rate_limit_retries() {
     }
     let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
     assert_eq!(status, 429);
-    assert_eq!(fake.requests().len(), 4, "maxTotalAttempts 仍是独立硬上限");
+    assert_eq!(
+        fake.requests().len(),
+        6,
+        "出现过连接错误后，后续 429 轮恢复按轮数上限终止"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_rounds_respect_budgets_when_switch_disabled() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 30.0;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..128 {
+        for host in ["a.example.com", "b.example.com"] {
+            fake.push(
+                host,
+                Outcome::Status {
+                    status: 429,
+                    headers: vec![],
+                    chunks: vec![],
+                },
+            );
+        }
+    }
+    let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
+    assert_eq!(status, 429, "开关关闭时 429 在轮数耗尽后原样返回");
+    assert_eq!(fake.requests().len(), 6);
 }
 
 #[tokio::test]

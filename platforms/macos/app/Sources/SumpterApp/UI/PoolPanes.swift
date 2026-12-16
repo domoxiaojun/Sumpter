@@ -370,6 +370,10 @@ struct ProvidersPane: View {
                     : "已关闭"
             )
             ProviderPolicySummaryItem(
+                title: "429/503 限流持续重试",
+                value: retry.retryRateLimitUntilAvailable ? "已开启" : "关闭"
+            )
+            ProviderPolicySummaryItem(
                 title: "故障重试最大轮数",
                 value: retry.maxDeferredRounds == 0 ? "不限" : "\(retry.maxDeferredRounds)"
             )

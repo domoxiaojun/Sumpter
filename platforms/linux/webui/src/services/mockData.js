@@ -168,6 +168,7 @@ export const mockConfig = {
     failoverOn500: true,
     retryDelaySeconds: null,
     passThroughRetryDelay: true,
+    retryRateLimitUntilAvailable: false,
     sessionStickyRetries: 2,
     maxDeferredRounds: 3,
     crossRoundRetries: 3,

@@ -31,6 +31,7 @@ fn retry_policy_new_fields_keep_safe_defaults_and_wire_names() {
     assert_eq!(defaults.max_500_retries, 0);
     assert!(defaults.failover_on_500);
     assert!(defaults.pass_through_retry_delay);
+    assert!(!defaults.retry_rate_limit_until_available);
     assert_eq!(defaults.retry_delay_seconds, None);
 
     let mut configured = defaults;
@@ -39,6 +40,7 @@ fn retry_policy_new_fields_keep_safe_defaults_and_wire_names() {
     configured.max_500_retries = 3;
     configured.failover_on_500 = false;
     configured.pass_through_retry_delay = false;
+    configured.retry_rate_limit_until_available = true;
     configured.retry_delay_seconds = Some(2.5);
     let value = serde_json::to_value(configured).unwrap();
     assert_eq!(value["maxStreamErrorRetries"], 2);
@@ -46,6 +48,7 @@ fn retry_policy_new_fields_keep_safe_defaults_and_wire_names() {
     assert_eq!(value["max500Retries"], 3);
     assert_eq!(value["failoverOn500"], false);
     assert_eq!(value["passThroughRetryDelay"], false);
+    assert_eq!(value["retryRateLimitUntilAvailable"], true);
     assert_eq!(value["retryDelaySeconds"], 2.5);
     assert!(value.get("max_500_retries").is_none());
 }

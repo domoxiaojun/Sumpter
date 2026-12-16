@@ -46,7 +46,7 @@ test('shared onboarding facts stay in both USAGE files', () => {
   // 两份 USAGE 只在标记块内由工具同步，其余正文各自维护；这里按主题守住共同行为，
   // 避免只更新一侧（历史上 randomSticky、Live 选路与 Gemini wrapper 就只写了一侧）。
   const topics = [
-    'randomSticky', 'roundRobinSticky', 'failoverTimeoutSeconds', 'passThroughRetryDelay',
+    'randomSticky', 'roundRobinSticky', 'failoverTimeoutSeconds', 'passThroughRetryDelay', 'retryRateLimitUntilAvailable',
     'no_live_provider', 'X-Sumpter-Workspace', 'GOOGLE_GEMINI_BASE_URL', 'overrides',
   ];
   for (const path of ['USAGE.md', 'platforms/linux/USAGE.md']) {

@@ -53,6 +53,7 @@
     "responseTimeoutSeconds": 200,
     "retryDelaySeconds": null,
     "passThroughRetryDelay": true,
+    "retryRateLimitUntilAvailable": false,
     "sessionStickyRetries": 0,
     "streamIdleTimeoutSeconds": null
   },

@@ -24,6 +24,7 @@
     "responseTimeoutSeconds": null,
     "retryDelaySeconds": null,
     "passThroughRetryDelay": true,
+    "retryRateLimitUntilAvailable": false,
     "streamIdleTimeoutSeconds": null,
     "sessionStickyRetries": 2,
     "maxDeferredRounds": 0,

@@ -166,12 +166,13 @@ Realtime/Live WebSocket 在 relay 阶段收到首条 Text/Binary 业务消息后
 | `retryDelaySeconds` | 最终失败响应使用的 retry delay |
 | `passThroughRetryDelay` | 是否透传 `Retry-After` / `retry_delay` |
 | `sessionStickyRetries` | 粘性调度组遇到可重试故障时的额外尝试次数 |
-| `maxDeferredRounds` | 可重试故障最多跨越的轮数；0 不限；某轮全部为 429/503 限流类失败且设置了正数 `maxRetryDurationSeconds` 时改由时长闸决定 |
+| `maxDeferredRounds` | 可重试故障最多跨越的轮数；0 不限 |
 | `maxRetryDurationSeconds` | 可重试故障的总时长；0 不限 |
+| `retryRateLimitUntilAvailable` | 开启后整轮失败全部为 429/503 时持续退避重试且不透传，忽略轮数、时长与总尝试上限；默认关闭 |
 
 客户端断开会取消上游请求和等待。有限的轮数或总时长通常比两个值都为 0 更容易排障。代理尽量返回最终实际的上游状态和错误内容；尚未产生上游响应时，才会返回本地访问、路由、配置或连接错误。
 
-当某一轮的全部失败都是 429/503（上游限流或暂时不可用）且 `maxRetryDurationSeconds` 为正数时，跨轮重试由时长闸而不是 `maxDeferredRounds` 终止：轮数只是廉价轮询次数，不应在数秒内耗尽本应持续数分钟的限流等待而把 429 提前透传给客户端。同一轮内已返回 429 的入口也不会由 `sessionStickyRetries` 立即重复尝试，而是等本轮退避后的下一轮再访问；503 与连接错误、5xx 等混合失败仍按 `maxDeferredRounds` 终止。若希望 429 也严格受轮数上限约束，把 `maxRetryDurationSeconds` 设为 0 并依赖 `maxDeferredRounds` / `maxTotalAttempts`；`maxTotalAttempts`、`responseWaitTimeoutSeconds` 等独立上限仍可能更早终止请求。
+`retryRateLimitUntilAvailable` 默认关闭，轮数、时长与总尝试上限照常终止重试并返回最后状态；开启后，整轮失败全部为上游 429/503（限流或暂不可用）时持续指数退避重试且不把 429/503 透传给客户端，不受 `maxDeferredRounds`、`maxRetryDurationSeconds` 与 `requestPolicy.maxTotalAttempts` 限制，直到上游恢复或客户端断开。同一轮内已返回 429 的入口不会由 `sessionStickyRetries` 立即重复尝试，而是等本轮退避后的下一轮再访问；上游给出超过 5 分钟的 `Retry-After` 时仍按远期冷却快速失败；显式 `requestPolicy.responseWaitTimeoutSeconds` 仍可作为总等待截止返回本地 504。连接错误、5xx、凭据等非 429/503 失败或与它们混合出现的轮次仍按配置上限终止。
 
 HTTP 头、Responses SSE 结构化错误和 WebSocket 握手错误共用 `Retry-After` 解析，支持数字和 HTTP-date，HTTP 还支持 `retry-after-ms`；HTTP 结构化额度错误可提供 Google RetryInfo。单次提示上限为 300 秒；无上游提示时指数退避基数最多 30 秒，再加入不超过 20% 且最多 1 秒的正向抖动（总等待仍不超过 300 秒）。若一次等待不能完整落在 `maxRetryDurationSeconds` 内，结束重试并保留最终实际响应，不缩短等待后提前请求上游；每次后续尝试前也检查预算。该预算不截断已经开始的正常响应。
 

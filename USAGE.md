@@ -180,7 +180,8 @@ pi --provider sumpter --model your-enabled-model
 - `maxStreamErrorRetries` 控制 HTTP 200 Responses 流输出前的暂时性错误重试（限流、服务器错误、断流等）；默认前奏保护在首个业务输出前缓冲，避免客户端先收到空流或前奏失败，并在开始输出后实时转发（可在请求策略中切换为完整缓冲到终态）；`failoverOnStreamError` 控制耗尽后切换入口。默认 0 次且关闭切换；单次缓存上限 16 MiB，超出后恢复实时转发。
 - `max500Retries` 控制当前入口收到 500 后的额外重试；`failoverOn500` 决定耗尽后是否切换入口。
 - `sessionStickyRetries` 控制当前粘性调度组遇到非 500 可重试故障后的额外尝试。
-- `maxDeferredRounds` 与 `maxRetryDurationSeconds` 都为 `0` 时，可重试故障没有轮数和总时长上限；客户端断开会取消等待。希望请求尽快结束时，应设置有限上限。一轮的全部失败都是 429/503 且 `maxRetryDurationSeconds` 为正数时，跨轮重试由时长闸而非轮数上限终止，同轮已 429 的入口不再由 `sessionStickyRetries` 立即重复尝试；否则可出现 429 在数秒内透传给客户端、客户端又快速烧完自身重试的连锁反应。
+- `maxDeferredRounds` 与 `maxRetryDurationSeconds` 都为 `0` 时，可重试故障没有轮数和总时长上限；客户端断开会取消等待。希望请求尽快结束时，应设置有限上限。
+- `retryRateLimitUntilAvailable` 默认关闭；开启后整轮失败全部为 429/503 时持续指数退避重试且不把 429/503 透传给客户端，忽略故障重试最大轮数、跨轮最长时长和总尝试上限，直到上游恢复、客户端断开或达到请求策略的响应等待截止；同轮已 429 的入口不再被粘性重试立即重复命中，超过 5 分钟的 Retry-After 仍快速失败。
 - `requestPolicy.responseWaitTimeoutSeconds` 提供可选的代理响应总等待截止，覆盖排队、重试、退避和缓冲；默认 0 不限，开启后到时返回本地 504，已交付的长回答不截断。
 - `passThroughRetryDelay` 控制失败响应中的 `Retry-After` / `retry_delay` 是否继续传给客户端；它不是入口冷却时间开关。
 

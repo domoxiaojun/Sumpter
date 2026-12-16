@@ -1245,6 +1245,7 @@ export function PrimaryProvidersPage() {
     let failoverOn500 = retry.failoverOn500 ?? true;
     let retryDelaySeconds = retry.retryDelaySeconds ?? '';
     let passThroughRetryDelay = retry.passThroughRetryDelay ?? true;
+    let retryRateLimitUntilAvailable = retry.retryRateLimitUntilAvailable ?? false;
 
     openModal({
       title: '编辑全局转发与重试策略',
@@ -1423,6 +1424,20 @@ export function PrimaryProvidersPage() {
               />
               <span className="block text-[11px] text-muted-foreground">超时后停止重试并返回最后错误。</span>
             </div>
+
+            <div className="space-y-1.5 sm:col-span-2">
+              <span className="block text-xs font-medium text-muted-foreground">429/503 限流持续重试</span>
+              <LocalToggle
+                initial={retryRateLimitUntilAvailable}
+                label={(checked) => (checked ? '已开启' : '已关闭')}
+                title="开启后整轮失败全部为 429/503 时持续指数退避重试，不把 429/503 透传给客户端"
+                ariaLabel="429/503 限流持续重试"
+                onChange={(value) => { retryRateLimitUntilAvailable = value; }}
+              />
+              <span className="block text-[11px] text-muted-foreground">
+                开启后整轮失败全部为 429/503 时持续指数退避重试且不透传，忽略故障重试最大轮数、跨轮最长时长和总尝试上限，直到上游恢复、客户端断开或达到请求策略的响应等待截止；同轮已 429 的入口不再被粘性重试立即重复命中。上游给出超过 5 分钟的 Retry-After 仍快速失败。
+              </span>
+            </div>
           </div>
         </div>
       ),
@@ -1469,6 +1484,7 @@ export function PrimaryProvidersPage() {
               failoverOn500,
               retryDelaySeconds: retryDelaySecondsNumber,
               passThroughRetryDelay,
+              retryRateLimitUntilAvailable,
               sessionStickyRetries: stickyRetriesNumber,
               maxDeferredRounds: maxRoundsNumber,
               maxRetryDurationSeconds: maxDurationNumber,
@@ -2143,6 +2159,7 @@ export function PrimaryProvidersPage() {
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">流错误后切换入口</span><strong className="mt-0.5 block text-foreground">{(retry.failoverOnStreamError ?? false) ? '开启' : '关闭'}</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">入口内 500 重试</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{retry.max500Retries ?? 0} 次</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">retry_delay 透传</span><strong className="mt-0.5 block font-mono text-foreground">{(retry.passThroughRetryDelay ?? true) ? (retry.retryDelaySeconds ? `${retry.retryDelaySeconds}s` : '未配置') : '关闭'}</strong></div>
+              <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">429/503 限流持续重试</span><strong className="mt-0.5 block text-foreground">{(retry.retryRateLimitUntilAvailable ?? false) ? '开启' : '关闭'}</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">粘性入口重试</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{retry.sessionStickyRetries ?? 2} 次</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">会话粘性时长</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{stickyTTLEffective > 0 ? `${stickyTTLEffective}h` : '永不过期'}</strong></div>
               <div className="rounded-xl bg-muted/40 px-3 py-2"><span className="block text-[11px] text-muted-foreground">故障重试最大轮数</span><strong className="mt-0.5 block font-mono text-foreground tabular-nums">{formatRetryMaxRounds(retry.maxDeferredRounds ?? retry.crossRoundRetries ?? 0)}</strong></div>

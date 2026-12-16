@@ -12,6 +12,7 @@ struct RetryPolicySheet: View {
     @State private var failoverOn500: Bool
     @State private var retryDelaySeconds: String
     @State private var passThroughRetryDelay: Bool
+    @State private var retryRateLimitUntilAvailable: Bool
     @State private var deferredRounds: String
     @State private var retryMaxSeconds: String
     @State private var sessionStickyRetries: String
@@ -29,6 +30,7 @@ struct RetryPolicySheet: View {
         _failoverOn500 = State(initialValue: retry.failoverOn500)
         _retryDelaySeconds = State(initialValue: retry.retryDelaySeconds.map { String($0) } ?? "")
         _passThroughRetryDelay = State(initialValue: retry.passThroughRetryDelay)
+        _retryRateLimitUntilAvailable = State(initialValue: retry.retryRateLimitUntilAvailable)
         _deferredRounds = State(initialValue: "\(retry.maxDeferredRounds)")
         _retryMaxSeconds = State(initialValue: "\(retry.maxRetryDurationSeconds)")
         _sessionStickyRetries = State(initialValue: "\(retry.sessionStickyRetries)")
@@ -134,6 +136,20 @@ struct RetryPolicySheet: View {
                     TextField("秒；两项均为0=无限", text: $retryMaxSeconds)
                         .frame(width: 160)
                 }
+                FormLine(title: "429/503 限流持续重试") {
+                    HStack(spacing: 8) {
+                        Toggle("", isOn: $retryRateLimitUntilAvailable)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .accessibilityLabel("429/503 限流持续重试")
+                        Text(retryRateLimitUntilAvailable ? "已开启" : "已关闭")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("开启后，整轮失败全部为上游 429/503 时持续指数退避重试且不透传给客户端，忽略故障重试最大轮数、跨轮最长时长和总尝试上限，直到上游恢复、客户端断开或达到请求策略的响应等待截止；同轮已 429 的入口不再被粘性重试立即重复命中。上游给出超过 5 分钟的 Retry-After 仍快速失败。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 FormLine(title: "粘性入口额外重试") {
                     TextField("次数；0=立即切换", text: $sessionStickyRetries)
                         .frame(width: 160)
@@ -160,6 +176,7 @@ struct RetryPolicySheet: View {
                     failoverOn500: failoverOn500,
                     retryDelaySecondsText: retryDelaySeconds,
                     passThroughRetryDelay: passThroughRetryDelay,
+                    retryRateLimitUntilAvailable: retryRateLimitUntilAvailable,
                     maxDeferredRoundsText: deferredRounds,
                     maxRetryDurationSecondsText: retryMaxSeconds,
                     sessionStickyRetriesText: sessionStickyRetries

@@ -454,6 +454,7 @@ extension AppModel {
         failoverOn500: Bool = true,
         retryDelaySecondsText: String,
         passThroughRetryDelay: Bool = true,
+        retryRateLimitUntilAvailable: Bool = false,
         maxDeferredRoundsText: String,
         maxRetryDurationSecondsText: String,
         sessionStickyRetriesText: String
@@ -468,6 +469,7 @@ extension AppModel {
                 failoverOn500: failoverOn500,
                 retryDelaySecondsText: retryDelaySecondsText,
                 passThroughRetryDelay: passThroughRetryDelay,
+                retryRateLimitUntilAvailable: retryRateLimitUntilAvailable,
                 maxDeferredRoundsText: maxDeferredRoundsText,
                 maxRetryDurationSecondsText: maxRetryDurationSecondsText,
                 sessionStickyRetriesText: sessionStickyRetriesText
@@ -483,6 +485,7 @@ extension AppModel {
                 failoverOn500: tuning.failoverOn500,
                 retryDelaySeconds: tuning.retryDelaySeconds,
                 passThroughRetryDelay: tuning.passThroughRetryDelay,
+                retryRateLimitUntilAvailable: tuning.retryRateLimitUntilAvailable,
                 maxDeferredRounds: tuning.maxDeferredRounds,
                 maxRetryDurationSeconds: tuning.maxRetryDurationSeconds,
                 sessionStickyRetries: tuning.sessionStickyRetries
