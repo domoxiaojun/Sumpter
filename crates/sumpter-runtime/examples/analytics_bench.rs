@@ -89,7 +89,7 @@ fn make_event_pair(idx: u64, ts_apple: f64) -> (RuntimeEvent, RuntimeEvent, Runt
         failover,
         feature_rule_id: None,
         failure_detail: (!succeeded).then(|| "upstream_retryable_status".into()),
-        failure_kind: (!succeeded).then_some(RuntimeFailureKind::UpstreamHttpError),
+        failure_kind: (!succeeded).then_some(RuntimeFailureKind::UpstreamHttpStatus),
         failure_phase: (!succeeded).then_some(RuntimeFailurePhase::BeforeResponse),
         id: format!("EVT-U-{idx:08}"),
         kind: KIND_UPSTREAM.into(),
@@ -101,7 +101,7 @@ fn make_event_pair(idx: u64, ts_apple: f64) -> (RuntimeEvent, RuntimeEvent, Runt
             RuntimeEventOutcome::Failed
         }),
         phase: Some(RuntimeEventPhase::Completed),
-        request_purpose: Some(RequestPurpose::Conversation),
+        request_purpose: Some(RequestPurpose::Standard),
         request_id: Some(req_id),
         request_method: Some("POST".into()),
         request_path: Some("/v1/responses".into()),
@@ -140,12 +140,17 @@ fn make_event_pair(idx: u64, ts_apple: f64) -> (RuntimeEvent, RuntimeEvent, Runt
     let upstream = base.clone();
     base.id = format!("EVT-C-{idx:08}");
     base.kind = KIND_CLIENT.into();
+    let total_so_far = (idx + 1) as i64;
+    let failures_so_far = ((idx + 1) / 20) as i64;
+    let successes_so_far = total_so_far - failures_so_far;
     let counters = RuntimeCounters {
-        client_requests: (idx + 1) as i64,
-        client_failures: ((idx + 1) / 20) as i64,
+        client_requests: total_so_far,
+        client_successes: successes_so_far,
+        client_failures: failures_so_far,
         failovers: ((idx + 1) / 17) as i64,
-        upstream_attempts: (idx + 1) as i64,
-        upstream_failures: ((idx + 1) / 20) as i64,
+        upstream_attempts: total_so_far,
+        upstream_successes: successes_so_far,
+        upstream_failures: failures_so_far,
     };
     (upstream, base, counters)
 }
@@ -185,22 +190,24 @@ fn main() {
     let db_path = db_dir.join("runtime.sqlite3");
 
     let (store, _) = RuntimeStore::new(&db_path).unwrap();
-    let _ = store.set_retention(&sumpter_runtime::RuntimeRetentionUpdate {
+    let _ = store.set_retention(sumpter_runtime::RuntimeRetentionUpdate {
+        expected_revision: 0,
+        max_age_days: Some(365),
         storage_limit_bytes: Some(8 * 1024 * 1024 * 1024),
-        retention_max_age_days: Some(365),
     });
-    let _ = store.replace_pricing(&RuntimePricingUpdate {
-        currency: Some("USD".into()),
+    let _ = store.replace_pricing(RuntimePricingUpdate {
+        expected_revision: 0,
+        currency: "USD".into(),
         prices: vec![
             RuntimeModelPriceInput {
                 endpoint_id: None,
                 model_key: "claude-sonnet-4-5".into(),
                 effective_from: 0.0,
                 effective_to: None,
-                input_per_million_micros: 3_000_000,
-                output_per_million_micros: 15_000_000,
-                cache_read_per_million_micros: 300_000,
-                cache_creation_per_million_micros: 3_750_000,
+                input_per_million_micros: Some(3_000_000),
+                output_per_million_micros: Some(15_000_000),
+                cache_read_per_million_micros: Some(300_000),
+                cache_creation_per_million_micros: Some(3_750_000),
                 tiers: Vec::new(),
             },
             RuntimeModelPriceInput {
@@ -208,10 +215,10 @@ fn main() {
                 model_key: "gpt-5".into(),
                 effective_from: 0.0,
                 effective_to: None,
-                input_per_million_micros: 1_250_000,
-                output_per_million_micros: 10_000_000,
-                cache_read_per_million_micros: 125_000,
-                cache_creation_per_million_micros: 0,
+                input_per_million_micros: Some(1_250_000),
+                output_per_million_micros: Some(10_000_000),
+                cache_read_per_million_micros: Some(125_000),
+                cache_creation_per_million_micros: Some(0),
                 tiers: Vec::new(),
             },
         ],

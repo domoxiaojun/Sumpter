@@ -616,7 +616,7 @@ mod tests {
         let dummy = CachedPayload::Facets(Arc::new(RuntimeFacetSnapshot {
             api_version: 3,
             snapshot_seq: 1,
-            snapshot_change_seq: Some(1),
+            snapshot_change_seq: 1,
             history_generation: 0,
             retained_from_seq: 1,
             facets: Default::default(),
@@ -665,7 +665,7 @@ mod tests {
                     CachedPayload::Facets(Arc::new(RuntimeFacetSnapshot {
                         api_version: 3,
                         snapshot_seq: 7,
-                        snapshot_change_seq: Some(7),
+                        snapshot_change_seq: 7,
                         history_generation: 0,
                         retained_from_seq: 1,
                         facets: Default::default(),

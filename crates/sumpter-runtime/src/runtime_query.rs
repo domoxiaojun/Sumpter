@@ -2094,20 +2094,6 @@ fn merge_accounting_label(current: &mut Option<String>, next: Option<&str>) {
     }
 }
 
-/// Rollup prices are stored as a token*rate numerator where the rate is in
-/// micros per million tokens. Round only after merging buckets so a long
-/// range does not accumulate per-bucket truncation error.
-fn round_cost_numerator(numerator: i128) -> i64 {
-    if numerator <= 0 {
-        return 0;
-    }
-    numerator
-        .saturating_add(500_000)
-        .checked_div(1_000_000)
-        .unwrap_or(i128::MAX)
-        .min(i64::MAX as i128) as i64
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PriceCatalogCacheKey {
     identity: crate::database::FileIdentity,

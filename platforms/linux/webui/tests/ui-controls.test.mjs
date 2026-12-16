@@ -11,8 +11,9 @@ const workspace = await read('../src/components/AnalyticsV2Workspace.jsx');
 const paginate = await read('../src/components/PaginationBar.jsx');
 const rust = await read('../../../../crates/sumpter-runtime/src/runtime_query.rs');
 const sharedAdmin = await read('../../../../crates/sumpter-admin/src/runtime.rs');
+const sharedRoutes = await read('../../../../crates/sumpter-admin/src/routes.rs');
 const adapters = await Promise.all([
-  '../../../../adapters/linux/sumpter-linux-adapter/src/admin_runtime.rs',
+  '../../../../adapters/linux/sumpter-linux-adapter/src/admin.rs',
   '../../../../adapters/macos/sumpter-macos-adapter/src/admin.rs',
 ].map(read));
 const clickBody = table.match(/onClick=\{\(\) => onSortChange\(([\s\S]*?)\)\}/)[1];
@@ -35,10 +36,11 @@ test('every sortable usage column round-trips through both adapters and Rust ser
     assert.ok(entry, `shared admin accepts ${key}`);
     assert.equal(variants.get(entry[2]), key, `${key} must serialize back to the table key`);
   }
+  assert.ok(sharedRoutes.includes('runtime::runtime_dimensions('), 'shared routes delegate dimension queries to sumpter-admin');
+  assert.ok(sharedRoutes.includes('runtime::runtime_projects('), 'shared routes delegate project queries to sumpter-admin');
+  assert.ok(sharedRoutes.includes('runtime::runtime_sessions('), 'shared routes delegate session queries to sumpter-admin');
   for (const adapter of adapters) {
-    assert.ok(adapter.includes('runtime::runtime_dimensions('), 'adapter delegates dimension queries to sumpter-admin');
-    assert.ok(adapter.includes('runtime::runtime_projects('), 'adapter delegates project queries to sumpter-admin');
-    assert.ok(adapter.includes('runtime::runtime_sessions('), 'adapter delegates session queries to sumpter-admin');
+    assert.ok(adapter.includes('sumpter_admin::routes::shared_admin_routes('), 'adapter mounts shared_admin_routes from sumpter-admin');
   }
 });
 
