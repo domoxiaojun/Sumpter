@@ -607,10 +607,14 @@ mod tests {
     fn byte_bounded_lru_evicts_and_invalidates_by_epoch() {
         let mut lru = ByteBoundedLru::default();
         let path = Path::new("/tmp/nonexistent-sumpter-cache-test.sqlite3");
-        let mut f1 = RuntimeFilter::default();
-        f1.model = Some("m1".into());
-        let mut f2 = RuntimeFilter::default();
-        f2.model = Some("m2".into());
+        let f1 = RuntimeFilter {
+            model: Some("m1".into()),
+            ..Default::default()
+        };
+        let f2 = RuntimeFilter {
+            model: Some("m2".into()),
+            ..Default::default()
+        };
         let k1 = RollingCacheKey::new(path, "facets", "24h", "", false, &f1);
         let k2 = RollingCacheKey::new(path, "facets", "24h", "", false, &f2);
         let dummy = CachedPayload::Facets(Arc::new(RuntimeFacetSnapshot {
@@ -643,8 +647,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn singleflight_coalesces_and_survives_single_follower_drop() {
         let path = Path::new("/tmp/nonexistent-sumpter-sf-test.sqlite3");
-        let mut filter = RuntimeFilter::default();
-        filter.session_id = Some("sf-coalesce-1".into());
+        let filter = RuntimeFilter {
+            session_id: Some("sf-coalesce-1".into()),
+            ..Default::default()
+        };
         let key = RollingCacheKey::new(path, "facets", "24h", "", false, &filter);
         let cfg = CacheConfig {
             ttl: None,

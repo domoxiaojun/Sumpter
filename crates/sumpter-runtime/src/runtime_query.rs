@@ -2104,10 +2104,10 @@ struct PriceCatalogCacheKey {
     official_error: Option<String>,
 }
 
-fn price_catalog_cache() -> &'static Mutex<Vec<(PriceCatalogCacheKey, std::sync::Arc<PriceCatalog>)>>
-{
-    static CACHE: OnceLock<Mutex<Vec<(PriceCatalogCacheKey, std::sync::Arc<PriceCatalog>)>>> =
-        OnceLock::new();
+type PriceCatalogCacheEntries = Vec<(PriceCatalogCacheKey, std::sync::Arc<PriceCatalog>)>;
+
+fn price_catalog_cache() -> &'static Mutex<PriceCatalogCacheEntries> {
+    static CACHE: OnceLock<Mutex<PriceCatalogCacheEntries>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 

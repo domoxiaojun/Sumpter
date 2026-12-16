@@ -72,7 +72,7 @@ pub fn trends_on(connection: &mut Connection, request: &TrendRequest) -> QueryRe
         request.history_generation,
     )?;
     let prices = load_price_catalog(&transaction)?;
-    if let Some((points, totals, cache_read, rollup_used)) = try_stitched_hourly_rollup(
+    if let Some(stitched) = try_stitched_hourly_rollup(
         &transaction,
         &filters,
         seconds,
@@ -85,9 +85,9 @@ pub fn trends_on(connection: &mut Connection, request: &TrendRequest) -> QueryRe
     )? {
         transaction.commit()?;
         return Ok(TrendSeries {
-            cache_read,
+            cache_read: stitched.cache_read,
             api_version: API_VERSION,
-            rollup_used,
+            rollup_used: stitched.rollup_used,
             granularity,
             bucket_seconds: seconds,
             from: request.from,
@@ -97,8 +97,8 @@ pub fn trends_on(connection: &mut Connection, request: &TrendRequest) -> QueryRe
             history_generation: snapshot.history_generation,
             retained_from_seq: snapshot.retained_from_seq,
             thresholds: LatencyThresholds::default(),
-            points,
-            totals,
+            points: stitched.points,
+            totals: stitched.totals,
             filters,
         });
     }
@@ -246,6 +246,13 @@ fn scan_detail_range(
     Ok(())
 }
 
+struct StitchedTrendResult {
+    points: Vec<TrendPoint>,
+    totals: TrendPoint,
+    cache_read: CacheReadStatistics,
+    rollup_used: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_stitched_hourly_rollup(
     transaction: &Transaction<'_>,
@@ -257,7 +264,7 @@ fn try_stitched_hourly_rollup(
     explicit_snapshot: bool,
     snapshot: &HistorySnapshot,
     prices: &PriceCatalog,
-) -> QueryResult<Option<(Vec<TrendPoint>, TrendPoint, CacheReadStatistics, bool)>> {
+) -> QueryResult<Option<StitchedTrendResult>> {
     let only_time_filters = filters.reporting_aliases.is_empty()
         && filters.inbound_token_id.is_none()
         && !filters.has_agent_filter()
@@ -432,7 +439,12 @@ fn try_stitched_hourly_rollup(
         && clean_hours_used == total_full_hours;
     // Mark `rollup_used = true` whenever clean hourly rollups accelerated the query.
     let _ = pure_aligned_clean;
-    Ok(Some((points, totals, cache_read, true)))
+    Ok(Some(StitchedTrendResult {
+        points,
+        totals,
+        cache_read,
+        rollup_used: true,
+    }))
 }
 
 fn push_coalesced_range(ranges: &mut Vec<(i64, i64)>, start: i64, end: i64) {
