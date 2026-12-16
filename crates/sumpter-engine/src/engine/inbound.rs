@@ -1195,67 +1195,133 @@ impl Engine {
                 Some(inbound) => inbound.stream,
                 None => bridge_in::client_wants_stream(&parsed),
             };
-        let conversion_timer = StageTimer::new("protocol_conversion", body.len());
-        let converted = if compact {
-            parsed
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|model| !model.trim().is_empty())
-                .map(|model| json!({"model": model}))
-                .ok_or_else(|| "missing model".to_string())
-        } else {
-            match dialect {
-                ClientDialect::Chat => bridge_in::chat_to_anthropic(&parsed),
-                ClientDialect::Responses => {
-                    bridge_in::responses_to_anthropic(&parsed).or_else(|error| {
-                        // Native control-only requests need no convertible message.
-                        // The strict checker still guards every translated route.
-                        if bridge_in::check_responses_native_only(&parsed).is_ok() {
-                            return Err(error);
-                        }
-                        parsed
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .filter(|model| !model.trim().is_empty())
-                            .map(|model| json!({"model": model, "stream": client_stream}))
-                            .ok_or(error)
-                    })
+        let needs_inspector =
+            request_purpose.is_none() || config.feature_rules.iter().any(|rule| rule.enabled);
+
+        // Fast native-passthrough path: for OpenAI Chat & Responses, extract a
+        // lightweight `RoutingRequest` without cloning multi-megabyte messages
+        // or base64 images. Full `*_to_anthropic` translation runs lazily in
+        // `handle_planned` only when the route plan actually selects a
+        // cross-protocol (`RouteMode::Translated`) candidate.
+        let fast_routing_request = (!compact
+            && matches!(dialect, ClientDialect::Chat | ClientDialect::Responses))
+        .then(|| {
+            measure("routing_request", body.len(), || match dialect {
+                ClientDialect::Chat => {
+                    bridge_in::extract_chat_routing_request(&parsed, needs_inspector)
                 }
-                // 归一化只服务于路由:模型本来就在路径上,正文在原生路径上按字节
-                // 转发,所以这里不因正文不可转换就拦下整条请求 —— 转换候选会在
-                // `check_source_translation` 用真实正文再检一次,并回报具体原因。
-                ClientDialect::Gemini => match gemini.as_ref() {
-                    Some(inbound) => {
-                        Ok(bridge_gemini::gemini_to_anthropic(&parsed, &inbound.model)
-                            .unwrap_or_else(
-                                |_| json!({"model": inbound.model, "stream": inbound.stream}),
-                            ))
-                    }
-                    None if interaction => {
-                        let model = parsed["model"].as_str().unwrap_or_default();
-                        let model = model.strip_prefix("models/").unwrap_or(model);
-                        if model.is_empty() && parsed["agent"].is_string() {
-                            Ok(
-                                json!({"model":sumpter_core::routing::RESOURCE_ROUTING_MODEL,"stream":client_stream}),
-                            )
-                        } else if !crate::request_build::valid_gemini_model(model) {
-                            Err("Interactions requires a valid model or agent".into())
-                        } else {
-                            Ok(bridge_gemini::interaction_to_anthropic(&parsed, model)
-                                .unwrap_or_else(|_| json!({"model":model,"stream":client_stream})))
-                        }
-                    }
-                    None => Err("Gemini model is required in the request path".into()),
-                },
+                ClientDialect::Responses => bridge_in::extract_responses_routing_request(
+                    &parsed,
+                    client_stream,
+                    needs_inspector,
+                ),
+                ClientDialect::Gemini => unreachable!(),
+            })
+        });
+
+        let request = if let Some(fast_result) = fast_routing_request {
+            match fast_result {
+                Ok(req) => req,
+                Err(reason) => {
+                    let message = if reason == "body is not an object" {
+                        message_tokens::BODY_NOT_OBJECT.to_string()
+                    } else {
+                        format!("{}{reason}", message_tokens::INBOUND_CONVERT_FAILED_PREFIX)
+                    };
+                    self.record_rejected_client_with_metadata(
+                        400,
+                        &message,
+                        None,
+                        request_purpose,
+                        client_kind,
+                        codex_metadata.clone(),
+                        ClientDeclaredMetadata::from_headers(&headers),
+                        Some(source_format),
+                    );
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &[("error", "invalid_request"), ("message", &reason)],
+                    );
+                }
             }
-        };
-        drop(conversion_timer);
-        let converted = match converted {
-            Ok(value) => value,
-            Err(reason) => {
+        } else {
+            let conversion_timer = StageTimer::new("protocol_conversion", body.len());
+            let converted = if compact {
+                parsed
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.trim().is_empty())
+                    .map(|model| json!({"model": model}))
+                    .ok_or_else(|| "missing model".to_string())
+            } else {
+                match dialect {
+                    ClientDialect::Chat => bridge_in::chat_to_anthropic(&parsed),
+                    ClientDialect::Responses => {
+                        bridge_in::responses_to_anthropic(&parsed).or_else(|error| {
+                            if bridge_in::check_responses_native_only(&parsed).is_ok() {
+                                return Err(error);
+                            }
+                            parsed
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .filter(|model| !model.trim().is_empty())
+                                .map(|model| json!({"model": model, "stream": client_stream}))
+                                .ok_or(error)
+                        })
+                    }
+                    ClientDialect::Gemini => match gemini.as_ref() {
+                        Some(inbound) => {
+                            Ok(bridge_gemini::gemini_to_anthropic(&parsed, &inbound.model)
+                                .unwrap_or_else(
+                                    |_| json!({"model": inbound.model, "stream": inbound.stream}),
+                                ))
+                        }
+                        None if interaction => {
+                            let model = parsed["model"].as_str().unwrap_or_default();
+                            let model = model.strip_prefix("models/").unwrap_or(model);
+                            if model.is_empty() && parsed["agent"].is_string() {
+                                Ok(
+                                    json!({"model":sumpter_core::routing::RESOURCE_ROUTING_MODEL,"stream":client_stream}),
+                                )
+                            } else if !crate::request_build::valid_gemini_model(model) {
+                                Err("Interactions requires a valid model or agent".into())
+                            } else {
+                                Ok(bridge_gemini::interaction_to_anthropic(&parsed, model)
+                                    .unwrap_or_else(
+                                        |_| json!({"model":model,"stream":client_stream}),
+                                    ))
+                            }
+                        }
+                        None => Err("Gemini model is required in the request path".into()),
+                    },
+                }
+            };
+            drop(conversion_timer);
+            let converted = match converted {
+                Ok(value) => value,
+                Err(reason) => {
+                    self.record_rejected_client_with_metadata(
+                        400,
+                        &format!("{}{reason}", message_tokens::INBOUND_CONVERT_FAILED_PREFIX),
+                        None,
+                        request_purpose,
+                        client_kind,
+                        codex_metadata.clone(),
+                        ClientDeclaredMetadata::from_headers(&headers),
+                        Some(source_format),
+                    );
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &[("error", "invalid_request"), ("message", &reason)],
+                    );
+                }
+            };
+            let Some(request) = measure("routing_request", body.len(), || {
+                RoutingRequest::from_value_owned(converted)
+            }) else {
                 self.record_rejected_client_with_metadata(
                     400,
-                    &format!("{}{reason}", message_tokens::INBOUND_CONVERT_FAILED_PREFIX),
+                    message_tokens::BODY_NOT_OBJECT,
                     None,
                     request_purpose,
                     client_kind,
@@ -1265,30 +1331,13 @@ impl Engine {
                 );
                 return error_response(
                     StatusCode::BAD_REQUEST,
-                    &[("error", "invalid_request"), ("message", &reason)],
+                    &[
+                        ("error", "invalid_request"),
+                        ("message", "body is not an object"),
+                    ],
                 );
-            }
-        };
-        let Some(request) = measure("routing_request", body.len(), || {
-            RoutingRequest::from_value_owned(converted)
-        }) else {
-            self.record_rejected_client_with_metadata(
-                400,
-                message_tokens::BODY_NOT_OBJECT,
-                None,
-                request_purpose,
-                client_kind,
-                codex_metadata.clone(),
-                ClientDeclaredMetadata::from_headers(&headers),
-                Some(source_format),
-            );
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                &[
-                    ("error", "invalid_request"),
-                    ("message", "body is not an object"),
-                ],
-            );
+            };
+            request
         };
         self.handle_planned(
             config,

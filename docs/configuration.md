@@ -42,7 +42,7 @@ Sumpter 使用一份 JSON 配置文件，Linux 和 macOS 共用格式。新用�
 
 Compose 特例：容器内 `host` 应为 `0.0.0.0`，容器端口保持 57878；宿主机暴露地址和端口由 Compose `ports` 决定。Linux systemd / macOS 本机通常使用 `127.0.0.1`。
 
-Linux Admin 是独立监听，默认 `127.0.0.1:57879`，由 CLI 参数或环境变量设置，不写入 `listener`：`--admin-host`、`--admin-port`、`SUMPTER_ADMIN_HOST`、`SUMPTER_ADMIN_PORT`。管理密码默认是配置目录的 `admin-password`，可由 `--admin-password-file` 或 `SUMPTER_ADMIN_PASSWORD_FILE` 覆盖。
+Linux Admin 是独立监听，默认 `127.0.0.1:57879`，由 CLI 参数或环境变量设置，不写入 `listener`：`--admin-host`、`--admin-port`、`SUMPTER_ADMIN_HOST`、`SUMPTER_ADMIN_PORT`。管理密码默认是配置目录的 `admin-password`，可由 `--admin-password-file` 或 `SUMPTER_ADMIN_PASSWORD_FILE` 覆盖。双端后台统计/趋势查询默认实时计算（`SUMPTER_ANALYTICS_CACHE_TTL_SECONDS=0`），大规模高频看板可通过环境变量 `SUMPTER_ANALYTICS_CACHE_TTL_SECONDS`（`1..=30` 秒）与 `SUMPTER_ANALYTICS_CACHE_MAX_BYTES`（默认 `33554432` 即 32 MiB，范围 `1 MiB..=512 MiB`）启用进程内 LRU 结果缓存，数据库重置/清理/删会话或改价格时即时失效。
 
 ### 同时启用 HTTPS
 

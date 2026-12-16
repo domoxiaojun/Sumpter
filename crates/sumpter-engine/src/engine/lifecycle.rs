@@ -422,6 +422,7 @@ impl Engine {
             self.inner.transport.reset_cached_clients();
         }
         self.inner.otlp.wake();
+        sumpter_runtime::analytics_cache::invalidate_all();
         let _ = self.inner.notices.send(EngineNotice::ConfigReloaded {
             generation: generation.clone(),
         });

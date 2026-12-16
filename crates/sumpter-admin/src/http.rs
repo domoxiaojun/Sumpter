@@ -96,6 +96,22 @@ where
     .transpose()
 }
 
+pub fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "1" | "true" | "yes" => Ok(Some(true)),
+        "0" | "false" | "no" => Ok(Some(false)),
+        _ => Err(de::Error::custom("布尔参数必须是 true/false 或 1/0")),
+    }
+}
+
 pub fn listener_address(config: &AppConfig) -> Result<SocketAddr, String> {
     let port = u16::try_from(config.listener.port)
         .ok()

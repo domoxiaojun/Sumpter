@@ -757,6 +757,402 @@ pub fn try_responses_to_anthropic(body: &Value) -> Result<Value, TranslationErro
 ///
 /// 这是路由归一化所需的宽松转换，不负责能力决策。真正选择 Translated 候选前
 /// 必须先调用 [`check_chat_to_anthropic`]；Native 路径只使用本结果做模型/分流，
+/// Extract a lightweight routing projection directly from a native OpenAI Chat
+/// request without cloning base64 images, tool payloads, or full message trees.
+/// Preserves exact model(+effort), system prefix, user message prefixes (capped
+/// at 2,048 chars for sticky MD5 & inspector checks), and tool `name`/`type`
+/// stubs when `include_inspector_fields` is true.
+pub fn extract_chat_routing_request(
+    body: &Value,
+    include_inspector_fields: bool,
+) -> Result<crate::routing::RoutingRequest, String> {
+    let object = body.as_object().ok_or("body is not an object")?;
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or("missing model")?;
+    let inbound = object
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or("missing messages")?;
+    let has_any_message = inbound.iter().any(|message| {
+        match message.get("role").and_then(Value::as_str).unwrap_or("") {
+            "user" => !normalize_blocks(message.get("content"), "").is_empty(),
+            "assistant" => {
+                !normalize_blocks(message.get("content"), "").is_empty()
+                    || message
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| {
+                            calls.iter().any(|call| {
+                                call.get("type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("function")
+                                    == "function"
+                                    && call
+                                        .get("function")
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|n| !n.is_empty())
+                            })
+                        })
+            }
+            "tool" => true,
+            _ => false,
+        }
+    });
+    if !has_any_message {
+        return Err("no convertible messages".into());
+    }
+
+    let effort = object.get("reasoning_effort").and_then(Value::as_str);
+    let normalized_model = {
+        let parsed = model_name::parse(&apply_effort_suffix(model, effort));
+        match parsed.effort {
+            Some(eff) => format!("{}({})", parsed.base_name, eff.as_str()),
+            None => parsed.base_name,
+        }
+    };
+
+    let mut raw = Map::new();
+    raw.insert("model".into(), Value::String(normalized_model.clone()));
+    raw.insert("stream".into(), json!(true));
+    if let Some(bg) = object.get("background") {
+        raw.insert("background".into(), bg.clone());
+    }
+
+    let mut system = None;
+    let mut messages = Vec::new();
+    let mut tools = Vec::new();
+
+    if include_inspector_fields {
+        let mut sys_buf = String::new();
+        for message in inbound {
+            let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "system" | "developer" => {
+                    if sys_buf.chars().count() < 4_200 {
+                        let piece = text_prefix_of_content(message.get("content"), 4_200);
+                        if !piece.is_empty() {
+                            if !sys_buf.is_empty() {
+                                sys_buf.push_str("\n\n");
+                            }
+                            sys_buf.push_str(&piece);
+                        }
+                    }
+                }
+                "user" | "assistant" => {
+                    let piece = text_prefix_of_content(message.get("content"), 2_048);
+                    messages.push(crate::routing::RoutingMessage {
+                        role: role.to_string(),
+                        content: Value::String(piece),
+                    });
+                }
+                "tool" => {
+                    messages.push(crate::routing::RoutingMessage {
+                        role: "user".into(),
+                        content: Value::String(String::new()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !sys_buf.is_empty() {
+            system = Some(Value::String(sys_buf));
+        }
+        if let Some(items) = object.get("tools").and_then(Value::as_array) {
+            for t in items {
+                if t.get("type").and_then(Value::as_str).unwrap_or("function") == "function"
+                    && let Some(name) = t
+                        .get("function")
+                        .unwrap_or(t)
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|n| !n.is_empty())
+                {
+                    let mut stub = Map::new();
+                    stub.insert("name".into(), Value::String(name.to_string()));
+                    tools.push(stub);
+                }
+            }
+        }
+        if let Some(choice) =
+            tool_choice_with_parallel(object.get("tool_choice"), object.get("parallel_tool_calls"))
+        {
+            raw.insert("tool_choice".into(), choice);
+        }
+    }
+
+    Ok(crate::routing::RoutingRequest {
+        model: normalized_model,
+        system,
+        messages,
+        tools,
+        raw,
+    })
+}
+
+/// Extract a lightweight routing projection directly from a native OpenAI
+/// Responses request without cloning multi-megabyte conversation histories or
+/// base64 image payloads.
+pub fn extract_responses_routing_request(
+    body: &Value,
+    client_stream: bool,
+    include_inspector_fields: bool,
+) -> Result<crate::routing::RoutingRequest, String> {
+    let object = body.as_object().ok_or("body is not an object")?;
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or("missing model")?;
+
+    let has_convertible_input = match object.get("input") {
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => items.iter().any(|item| {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_else(|| {
+                if item.get("role").is_some() {
+                    "message"
+                } else {
+                    ""
+                }
+            });
+            match item_type {
+                "message" => {
+                    matches!(
+                        item.get("role").and_then(Value::as_str).unwrap_or(""),
+                        "user" | "assistant"
+                    ) && !has_empty_normalized_blocks(item.get("content"))
+                }
+                "function_call" => item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !n.is_empty()),
+                "function_call_output" => true,
+                "reasoning" => item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .and_then(decode_reasoning_envelope)
+                    .is_some_and(|decoded| match decoded {
+                        DecodedReasoning::Thinking { signature, .. } => {
+                            is_valid_anthropic_signature(Some(&signature))
+                        }
+                        DecodedReasoning::Redacted { .. } => true,
+                    }),
+                _ => false,
+            }
+        }),
+        _ => false,
+    };
+    if !has_convertible_input && check_responses_native_only(body).is_ok() {
+        return Err("no convertible input".into());
+    }
+
+    let effort = if has_convertible_input {
+        object
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+    } else {
+        None
+    };
+    let normalized_model = {
+        let parsed = model_name::parse(&apply_effort_suffix(model, effort));
+        match parsed.effort {
+            Some(eff) => format!("{}({})", parsed.base_name, eff.as_str()),
+            None => parsed.base_name,
+        }
+    };
+
+    let mut raw = Map::new();
+    raw.insert("model".into(), Value::String(normalized_model.clone()));
+    raw.insert(
+        "stream".into(),
+        json!(if has_convertible_input {
+            true
+        } else {
+            client_stream
+        }),
+    );
+    if let Some(bg) = object.get("background") {
+        raw.insert("background".into(), bg.clone());
+    }
+
+    let mut system = None;
+    let mut messages = Vec::new();
+    let mut tools = Vec::new();
+
+    if include_inspector_fields && has_convertible_input {
+        let mut sys_buf = String::new();
+        if let Some(instructions) = object.get("instructions").and_then(Value::as_str)
+            && !instructions.trim().is_empty()
+        {
+            sys_buf.extend(instructions.chars().take(4_200));
+        }
+        match object.get("input") {
+            Some(Value::String(text)) if !text.is_empty() => {
+                messages.push(crate::routing::RoutingMessage {
+                    role: "user".into(),
+                    content: Value::String(text.chars().take(2_048).collect()),
+                });
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_else(|| {
+                        if item.get("role").is_some() {
+                            "message"
+                        } else {
+                            ""
+                        }
+                    });
+                    match item_type {
+                        "message" => {
+                            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                            match role {
+                                "system" | "developer" => {
+                                    if sys_buf.chars().count() < 4_200 {
+                                        let piece =
+                                            text_prefix_of_content(item.get("content"), 4_200);
+                                        if !piece.is_empty() {
+                                            if !sys_buf.is_empty() {
+                                                sys_buf.push_str("\n\n");
+                                            }
+                                            sys_buf.push_str(&piece);
+                                        }
+                                    }
+                                }
+                                "user" | "assistant" => {
+                                    let piece = text_prefix_of_content(item.get("content"), 2_048);
+                                    messages.push(crate::routing::RoutingMessage {
+                                        role: role.to_string(),
+                                        content: Value::String(piece),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        "function_call" => {
+                            if item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|n| !n.is_empty())
+                            {
+                                messages.push(crate::routing::RoutingMessage {
+                                    role: "assistant".into(),
+                                    content: Value::String(String::new()),
+                                });
+                            }
+                        }
+                        "function_call_output" => {
+                            messages.push(crate::routing::RoutingMessage {
+                                role: "user".into(),
+                                content: Value::String(String::new()),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !sys_buf.is_empty() {
+            system = Some(Value::String(sys_buf));
+        }
+        if let Some(items) = object.get("tools").and_then(Value::as_array) {
+            for t in items {
+                if t.get("type").and_then(Value::as_str).unwrap_or("function") == "function"
+                    && let Some(name) = t
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|n| !n.is_empty())
+                {
+                    let mut stub = Map::new();
+                    stub.insert("name".into(), Value::String(name.to_string()));
+                    tools.push(stub);
+                }
+            }
+        }
+        if let Some(choice) =
+            tool_choice_with_parallel(object.get("tool_choice"), object.get("parallel_tool_calls"))
+        {
+            raw.insert("tool_choice".into(), choice);
+        }
+    }
+
+    Ok(crate::routing::RoutingRequest {
+        model: normalized_model,
+        system,
+        messages,
+        tools,
+        raw,
+    })
+}
+
+fn has_empty_normalized_blocks(content: Option<&Value>) -> bool {
+    match content {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Array(parts)) => !parts.iter().any(|part| {
+            let Some(obj) = part.as_object() else {
+                return false;
+            };
+            match obj.get("type").and_then(Value::as_str).unwrap_or("text") {
+                "text" | "input_text" | "output_text" => obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty()),
+                "refusal" => obj
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty()),
+                "image_url" | "input_image" => image_part_url(obj).is_some_and(|url| {
+                    url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url
+                            .strip_prefix("data:")
+                            .and_then(|r| r.split_once(','))
+                            .is_some_and(|(m, d)| {
+                                m.strip_suffix(";base64").is_some_and(|mt| !mt.is_empty())
+                                    && !d.is_empty()
+                            })
+                }),
+                _ => false,
+            }
+        }),
+        Some(_) => true,
+    }
+}
+
+fn text_prefix_of_content(content: Option<&Value>, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    match content {
+        Some(Value::String(text)) => {
+            out.extend(text.chars().take(remaining));
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                if remaining == 0 {
+                    break;
+                }
+                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
+                if matches!(part_type, "text" | "input_text" | "output_text")
+                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                {
+                    let taken: String = text.chars().take(remaining).collect();
+                    remaining = remaining.saturating_sub(taken.chars().count());
+                    out.push_str(&taken);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// 上游仍发送原始 body。
 pub fn chat_to_anthropic(body: &Value) -> Result<Value, String> {
     let object = body.as_object().ok_or("body is not an object")?;

@@ -129,6 +129,12 @@ impl Deref for Engine {
     }
 }
 
+impl axum::extract::FromRef<Engine> for sumpter_engine::Engine {
+    fn from_ref(engine: &Engine) -> Self {
+        engine.inner.clone()
+    }
+}
+
 #[async_trait::async_trait]
 impl EngineCapabilities for Engine {
     fn runtime_snapshot(&self) -> RuntimeSnapshot {

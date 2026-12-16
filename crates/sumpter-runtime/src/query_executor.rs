@@ -59,7 +59,17 @@ impl Drop for ResetContext {
 pub async fn run<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    execute(work, true).await
+    execute(work, true, None).await
+}
+
+/// Run sync SQL work with an external cancellation watch channel (e.g. from a
+/// refcounted singleflight group) so the query only aborts when both any local
+/// drop *and* the shared cancel trigger fire.
+pub async fn run_with_cancel<T: Send + 'static>(
+    cancel_rx: watch::Receiver<bool>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    execute(work, true, Some(cancel_rx)).await
 }
 
 /// Once admitted, a mutation completes even if its HTTP client disconnects;
@@ -67,12 +77,13 @@ pub async fn run<T: Send + 'static>(
 pub async fn run_mutation<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    execute(work, false).await
+    execute(work, false, None).await
 }
 
 async fn execute<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     cancellable: bool,
+    external_cancel: Option<watch::Receiver<bool>>,
 ) -> Result<T, String> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let permit = SLOTS
@@ -81,8 +92,9 @@ async fn execute<T: Send + 'static>(
         .acquire_owned()
         .await
         .map_err(|error| error.to_string())?;
-    let (sender, receiver) = watch::channel(false);
+    let (sender, default_receiver) = watch::channel(false);
     let _cancel = CancelOnDrop(sender);
+    let receiver = external_cancel.unwrap_or(default_receiver);
     executor()
         .spawn_blocking(move || {
             let _permit = permit;

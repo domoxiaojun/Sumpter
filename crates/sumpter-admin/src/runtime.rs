@@ -19,7 +19,10 @@ use sumpter_engine::runtime_store::{
     AnalyticsFilter, RuntimeModelPriceInput, RuntimePricingUpdate, RuntimeRetentionUpdate,
 };
 
-use crate::http::{JsonPayload, api_error, deserialize_optional_f64, json_ok, require_json};
+use crate::http::{
+    JsonPayload, api_error, deserialize_optional_bool, deserialize_optional_f64, json_ok,
+    require_json,
+};
 
 pub async fn runtime_summary(engine: &Engine) -> Response {
     json_ok(&engine.runtime_summary_value())
@@ -303,6 +306,10 @@ pub struct RuntimeTrendQuery {
     #[serde(rename = "snapshotChangeSeq", alias = "snapshot_change_seq")]
     snapshot_change_seq: Option<i64>,
     history_generation: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    rolling: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    refresh: Option<bool>,
     #[serde(flatten)]
     filters: RuntimeFilterQuery,
 }
@@ -311,8 +318,25 @@ pub struct RuntimeTrendQuery {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeFacetsQuery {
     range: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    rolling: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    refresh: Option<bool>,
     #[serde(flatten)]
     filters: RuntimeFilterQuery,
+}
+
+fn is_rolling_range_window(
+    range: &str,
+    explicit_rolling: Option<bool>,
+    raw_from: Option<f64>,
+    raw_to: Option<f64>,
+) -> bool {
+    match explicit_rolling {
+        Some(false) => false,
+        Some(true) => raw_to.is_none() && (raw_from.is_none() || range == "today"),
+        None => raw_to.is_none() && (raw_from.is_none() || range == "today"),
+    }
 }
 
 pub async fn runtime_facets(engine: &Engine, query: RuntimeFacetsQuery) -> Response {
@@ -336,10 +360,16 @@ pub async fn runtime_facets(engine: &Engine, query: RuntimeFacetsQuery) -> Respo
             );
         }
     };
+    let rolling =
+        is_rolling_range_window(range, query.rolling, query.filters.from, query.filters.to);
+    let force_refresh = query.refresh == Some(true);
     let mut filter: RuntimeFilter = query.filters.into();
     filter.from = merge_range_lower_bound(range, filter.from, range_from);
     filter.to = Some(filter.to.map_or(now, |value| value.min(now)));
-    match engine.runtime_facets_async(&filter).await {
+    match engine
+        .runtime_facets_cached_async(range, &filter, rolling, force_refresh)
+        .await
+    {
         Ok(value) => json_ok(&value),
         Err(error) => runtime_query_error_response(error),
     }
@@ -347,7 +377,8 @@ pub async fn runtime_facets(engine: &Engine, query: RuntimeFacetsQuery) -> Respo
 
 pub async fn runtime_trends(engine: &Engine, query: RuntimeTrendQuery) -> Response {
     let now = admin_apple_timestamp();
-    let (default_from, default_to) = match query.range.as_deref().unwrap_or("24h") {
+    let range_str = query.range.as_deref().unwrap_or("24h");
+    let (default_from, default_to) = match range_str {
         "1h" => (now - 3_600.0, now),
         "24h" => (now - 86_400.0, now),
         // The client-provided local midnight wins when present; otherwise use
@@ -364,7 +395,8 @@ pub async fn runtime_trends(engine: &Engine, query: RuntimeTrendQuery) -> Respon
             );
         }
     };
-    let granularity = match query.granularity.as_deref().unwrap_or("auto") {
+    let granularity_str = query.granularity.as_deref().unwrap_or("auto");
+    let granularity = match granularity_str {
         "auto" => TrendGranularity::Auto,
         "hour" => TrendGranularity::Hour,
         "day" => TrendGranularity::Day,
@@ -376,6 +408,13 @@ pub async fn runtime_trends(engine: &Engine, query: RuntimeTrendQuery) -> Respon
             );
         }
     };
+    let rolling = is_rolling_range_window(
+        range_str,
+        query.rolling,
+        query.filters.from,
+        query.filters.to,
+    );
+    let force_refresh = query.refresh == Some(true);
     let filters = RuntimeFilter::from(query.filters);
     let request = TrendQuery {
         from: filters.from.unwrap_or(default_from),
@@ -386,7 +425,10 @@ pub async fn runtime_trends(engine: &Engine, query: RuntimeTrendQuery) -> Respon
         history_generation: query.history_generation,
         filter: filters,
     };
-    match engine.runtime_trends_async(&request).await {
+    match engine
+        .runtime_trends_cached_async(range_str, granularity_str, &request, rolling, force_refresh)
+        .await
+    {
         Ok(value) => json_ok(&value),
         Err(error) => runtime_query_error_response(error),
     }
@@ -995,6 +1037,10 @@ pub struct RuntimeAnalyticsQuery {
     from: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_optional_f64")]
     to: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    rolling: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    refresh: Option<bool>,
 }
 
 pub fn analytics_filter_value(value: Option<String>) -> Option<String> {
@@ -1013,6 +1059,8 @@ pub async fn runtime_analytics(engine: &Engine, query: RuntimeAnalyticsQuery) ->
             "range 必须是 today、1h、24h、7d、30d 或 all",
         );
     }
+    let rolling = is_rolling_range_window(range, query.rolling, query.from, query.to);
+    let force_refresh = query.refresh == Some(true);
     let filter = AnalyticsFilter {
         inbound_token_id: analytics_filter_value(query.inbound_token_id),
         client_kind: analytics_filter_value(query.client_kind),
@@ -1033,7 +1081,13 @@ pub async fn runtime_analytics(engine: &Engine, query: RuntimeAnalyticsQuery) ->
         to: query.to,
     };
     match engine
-        .runtime_analytics_view_async(range, &filter, diagnostics_only)
+        .runtime_analytics_view_cached_async(
+            range,
+            &filter,
+            diagnostics_only,
+            rolling,
+            force_refresh,
+        )
         .await
     {
         Ok(value) => json_ok(&value),

@@ -7,7 +7,6 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-pub use sumpter_admin::diagnostics::{ProviderModelsBody, ProviderModelsQuery};
 pub use sumpter_admin::http::{validate_config, validate_config_identity};
 use sumpter_core::config::{AppConfig, SCHEMA_VERSION};
 use sumpter_core::config_store::validate_config_wire;
@@ -378,20 +377,6 @@ pub(crate) fn apply_secrets(
     }
     draft.listener.validate_inbound_tokens(true)?;
     Ok(())
-}
-
-pub(crate) async fn provider_models_get(
-    State(state): State<AdminState>,
-    query: Result<Query<ProviderModelsQuery>, QueryRejection>,
-) -> Response {
-    sumpter_admin::diagnostics::provider_models_get(state.inner.engine.shared(), query).await
-}
-
-pub(crate) async fn provider_models(
-    State(state): State<AdminState>,
-    payload: JsonPayload<ProviderModelsBody>,
-) -> Response {
-    sumpter_admin::diagnostics::provider_models_post(state.inner.engine.shared(), payload).await
 }
 
 pub(crate) async fn endpoint_secret(

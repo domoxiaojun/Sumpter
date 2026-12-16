@@ -500,7 +500,7 @@ pub struct TrendPoint {
     pub cost: CostCoverage,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrendSeries {
     pub cache_read: sumpter_core::cache_read::CacheReadStatistics,
@@ -625,7 +625,7 @@ pub struct RuntimeFacetSnapshot {
     pub facets: AnalyticsFacets,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexRequestStatistics {
     pub counts: BTreeMap<String, i64>,
@@ -633,7 +633,7 @@ pub struct CodexRequestStatistics {
     pub unobserved_frames: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyticsSummary {
     pub codex_requests: CodexRequestStatistics,
@@ -1160,6 +1160,69 @@ impl TokenAccumulator {
         self.metrics.token_accounting_quality = self.quality.unwrap_or_else(|| "unknown".into());
         self.metrics
     }
+
+    fn merge_from(&mut self, other: &Self) {
+        merge_accounting_label(&mut self.semantics, other.semantics.as_deref());
+        merge_label(&mut self.quality, other.quality.as_deref());
+        macro_rules! add_m {
+            ($field:ident) => {
+                self.metrics.$field = self.metrics.$field.saturating_add(other.metrics.$field);
+            };
+        }
+        add_m!(input_tokens);
+        add_m!(output_tokens);
+        add_m!(cache_read_input_tokens);
+        add_m!(cache_creation_input_tokens);
+        add_m!(reasoning_tokens);
+        add_m!(uncached_input_tokens);
+        add_m!(processed_input_tokens);
+        add_m!(processed_total_tokens);
+        add_m!(observed_requests);
+        add_m!(accounting_known_requests);
+        add_m!(accounting_unknown_requests);
+        add_m!(cache_read_reported_requests);
+        add_m!(cache_read_hit_requests);
+        add_m!(cache_read_token_eligible_requests);
+        add_m!(cache_read_token_unknown_requests);
+        self.metrics.usage_field_presence.input_tokens = self
+            .metrics
+            .usage_field_presence
+            .input_tokens
+            .saturating_add(other.metrics.usage_field_presence.input_tokens);
+        self.metrics.usage_field_presence.output_tokens = self
+            .metrics
+            .usage_field_presence
+            .output_tokens
+            .saturating_add(other.metrics.usage_field_presence.output_tokens);
+        self.metrics.usage_field_presence.cache_read_input_tokens = self
+            .metrics
+            .usage_field_presence
+            .cache_read_input_tokens
+            .saturating_add(other.metrics.usage_field_presence.cache_read_input_tokens);
+        self.metrics
+            .usage_field_presence
+            .cache_creation_input_tokens = self
+            .metrics
+            .usage_field_presence
+            .cache_creation_input_tokens
+            .saturating_add(
+                other
+                    .metrics
+                    .usage_field_presence
+                    .cache_creation_input_tokens,
+            );
+        self.metrics.usage_field_presence.reasoning_tokens = self
+            .metrics
+            .usage_field_presence
+            .reasoning_tokens
+            .saturating_add(other.metrics.usage_field_presence.reasoning_tokens);
+        self.cache_read_token_numerator = self
+            .cache_read_token_numerator
+            .saturating_add(other.cache_read_token_numerator);
+        self.cache_read_token_denominator = self
+            .cache_read_token_denominator
+            .saturating_add(other.cache_read_token_denominator);
+    }
 }
 
 #[derive(Default)]
@@ -1202,6 +1265,17 @@ impl LatencyAccumulator {
                 },
             ],
         }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.sum_ms = self.sum_ms.saturating_add(other.sum_ms);
+        self.observed_requests = self
+            .observed_requests
+            .saturating_add(other.observed_requests);
+        self.slow_requests = self.slow_requests.saturating_add(other.slow_requests);
+        self.critical_requests = self
+            .critical_requests
+            .saturating_add(other.critical_requests);
     }
 }
 
@@ -1312,6 +1386,48 @@ impl TrendAccumulator {
             duration_ms: self.duration.finish(DURATION_SLOW_MS, DURATION_CRITICAL_MS),
             cost: self.cost.finish(prices),
         }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.client_requests = self.client_requests.saturating_add(other.client_requests);
+        self.client_successes = self.client_successes.saturating_add(other.client_successes);
+        self.client_failures = self.client_failures.saturating_add(other.client_failures);
+        self.client_cancelled = self.client_cancelled.saturating_add(other.client_cancelled);
+        self.client_unknown_results = self
+            .client_unknown_results
+            .saturating_add(other.client_unknown_results);
+        self.failovers = self.failovers.saturating_add(other.failovers);
+        self.failover_terminal_requests = self
+            .failover_terminal_requests
+            .saturating_add(other.failover_terminal_requests);
+        self.failover_recovered_requests = self
+            .failover_recovered_requests
+            .saturating_add(other.failover_recovered_requests);
+        self.upstream_attempts = self
+            .upstream_attempts
+            .saturating_add(other.upstream_attempts);
+        self.upstream_successes = self
+            .upstream_successes
+            .saturating_add(other.upstream_successes);
+        self.upstream_failures = self
+            .upstream_failures
+            .saturating_add(other.upstream_failures);
+        self.tokens.merge_from(&other.tokens);
+        self.output_speed.tokens = self
+            .output_speed
+            .tokens
+            .saturating_add(other.output_speed.tokens);
+        self.output_speed.generation_ms = self
+            .output_speed
+            .generation_ms
+            .saturating_add(other.output_speed.generation_ms);
+        self.output_speed.requests = self
+            .output_speed
+            .requests
+            .saturating_add(other.output_speed.requests);
+        self.ttfb.merge_from(&other.ttfb);
+        self.duration.merge_from(&other.duration);
+        self.cost.merge_from(&other.cost);
     }
 }
 
@@ -1741,6 +1857,17 @@ impl CostAccumulator {
             price_version: prices.revision,
         }
     }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.cost_numerator = self.cost_numerator.saturating_add(other.cost_numerator);
+        self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
+        self.unpriced_requests = self
+            .unpriced_requests
+            .saturating_add(other.unpriced_requests);
+        self.unknown_accounting_requests = self
+            .unknown_accounting_requests
+            .saturating_add(other.unknown_accounting_requests);
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1981,7 +2108,70 @@ fn round_cost_numerator(numerator: i128) -> i64 {
         .min(i64::MAX as i128) as i64
 }
 
-fn load_price_catalog(transaction: &Transaction<'_>) -> QueryResult<PriceCatalog> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PriceCatalogCacheKey {
+    identity: crate::database::FileIdentity,
+    epoch: u64,
+    reset_generation: i64,
+    revision: i64,
+    official_digest: String,
+    official_error: Option<String>,
+}
+
+fn price_catalog_cache() -> &'static Mutex<Vec<(PriceCatalogCacheKey, std::sync::Arc<PriceCatalog>)>>
+{
+    static CACHE: OnceLock<Mutex<Vec<(PriceCatalogCacheKey, std::sync::Arc<PriceCatalog>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn load_price_catalog(transaction: &Transaction<'_>) -> QueryResult<std::sync::Arc<PriceCatalog>> {
+    if let Some((_, identity, epoch)) = transaction.pool_identity()
+        && let Ok(Some((revision, digest, last_error))) = transaction
+            .query_row(
+                "SELECT revision,COALESCE(official_digest,''),official_sync_error \
+                 FROM runtime_pricing_meta WHERE id=1",
+                crate::database::params![],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+    {
+        let reset_generation = meta_i64(transaction, "reset_generation")?.unwrap_or(0);
+        let key = PriceCatalogCacheKey {
+            identity: *identity,
+            epoch: *epoch,
+            reset_generation,
+            revision,
+            official_digest: digest,
+            official_error: last_error,
+        };
+        if let Ok(cache) = price_catalog_cache().lock()
+            && let Some((_, hit)) = cache.iter().find(|(k, _)| k == &key)
+        {
+            return Ok(hit.clone());
+        }
+        let built = std::sync::Arc::new(load_price_catalog_uncached(transaction)?);
+        if let Ok(mut cache) = price_catalog_cache().lock() {
+            cache.retain(|(k, _)| k.identity != key.identity || k == &key);
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push((key, built.clone()));
+        }
+        return Ok(built);
+    }
+    Ok(std::sync::Arc::new(load_price_catalog_uncached(
+        transaction,
+    )?))
+}
+
+fn load_price_catalog_uncached(transaction: &Transaction<'_>) -> QueryResult<PriceCatalog> {
     let meta_columns = transaction
         .prepare("PRAGMA table_info(runtime_pricing_meta)")?
         .query_map(crate::database::params![], |row| row.get::<_, String>(1))?
@@ -2192,7 +2382,12 @@ pub fn pricing(path: &Path) -> QueryResult<Pricing> {
 pub fn pricing_on(connection: &mut Connection) -> QueryResult<Pricing> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let catalog = load_price_catalog(&transaction)?;
-    let mut prices = catalog.by_model.into_values().flatten().collect::<Vec<_>>();
+    let mut prices = catalog
+        .by_model
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
     prices.sort_by(|left, right| {
         left.model_key
             .cmp(&right.model_key)
@@ -2202,9 +2397,9 @@ pub fn pricing_on(connection: &mut Connection) -> QueryResult<Pricing> {
     let result = Pricing {
         api_version: API_VERSION,
         revision: catalog.revision.unwrap_or(0),
-        currency: catalog.currency.unwrap_or_else(|| "USD".into()),
+        currency: catalog.currency.clone().unwrap_or_else(|| "USD".into()),
         prices,
-        official_catalog: catalog.official_catalog,
+        official_catalog: catalog.official_catalog.clone(),
     };
     transaction.commit()?;
     Ok(result)

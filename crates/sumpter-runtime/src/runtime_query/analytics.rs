@@ -1,15 +1,22 @@
 //! Runtime query analytics domain.
+//!
+//! Computes the complete `/runtime/analytics` summary and all 20 dimension
+//! leaderboards using one single-pass upstream projection scan and one
+//! single-pass client projection scan (plus `facets` when `!diagnostics_only`
+//! and the optional `runtime_codex_requests` join), replacing the previous
+//! ~28 independent SQL full-range scans.
+
+use std::collections::BTreeSet;
+
+use sumpter_core::cache_read::{CacheReadState, CacheReadStatistics};
 
 use super::facets_queries::analytics_facets_for_filter;
-
 use crate::database::params_from_iter;
-
-use super::csv_values;
 
 use super::{
     API_VERSION, AnalyticsAppliedFilters, AnalyticsDimensionRow, AnalyticsSummary, BTreeMap,
-    Connection, HashMap, Path, QueryResult, RuntimeFilter, RuntimeQueryError, SqlFilter,
-    TokenAccumulator, TokenMetrics, ToolCallRow, Transaction, TransactionBehavior, TrendRow,
+    Connection, HashMap, OutputSpeedTotals, Path, QueryResult, RuntimeFilter, RuntimeQueryError,
+    SqlFilter, TokenAccumulator, ToolCallRow, TransactionBehavior, TrendRow,
     analytics_client_builder, analytics_upstream_builder, history_snapshot,
     merge_range_lower_bound, ratio, read_connection, require_projection,
 };
@@ -53,9 +60,6 @@ pub fn analytics_view_on(
     let from = match range {
         "1h" => Some(now - 3_600.0),
         "24h" => Some(now - 86_400.0),
-        // HTTP callers may provide a local-midnight `from`; when they do not,
-        // use a deterministic UTC calendar-day boundary rather than querying
-        // the entire database.
         "today" => Some(utc_today_start(now)),
         "7d" => Some(now - 7.0 * 86_400.0),
         "30d" => Some(now - 30.0 * 86_400.0),
@@ -69,266 +73,567 @@ pub fn analytics_view_on(
     let mut filters = filter.normalized()?;
     filters.from = merge_range_lower_bound(range, filters.from, from);
     filters.to = Some(filters.to.map_or(now, |value| value.min(now)));
+
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
     require_projection(&transaction)?;
     let snapshot = history_snapshot(&transaction, None, None, None)?;
     let client_builder = analytics_client_builder(&filters, &snapshot);
-    let client_where_sql = client_builder.where_sql();
-    let aggregate_sql = format!(
-        "SELECT COUNT(*),\
-           SUM(CASE WHEN outcome='succeeded' THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN outcome='cancelled' THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN failover=1 THEN 1 ELSE 0 END),\
-           AVG(CASE WHEN duration_ms>=0 THEN duration_ms END),\
-           AVG(CASE WHEN ttfb_ms>=0 THEN ttfb_ms END),\
-           SUM(CASE WHEN duration_ms<1000 THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN duration_ms>=1000 AND duration_ms<3000 THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN duration_ms>=3000 AND duration_ms<6000 THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN duration_ms>=6000 THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN codex_metadata_present=1 THEN 1 ELSE 0 END),\
-           SUM(CASE WHEN attribution_scope='internal_feature' THEN 1 ELSE 0 END)\
-         FROM runtime_events{client_where_sql}"
-    );
-    let (
-        client_requests,
-        client_successes,
-        client_failures,
-        client_cancelled,
-        failovers,
-        average_duration_ms,
-        average_ttfb_ms,
-        latency_under_1s,
-        latency_1s_to_3s,
-        latency_3s_to_6s,
-        latency_over_6s,
-        codex_metadata_present,
-        internal_feature_requests,
-    ) = transaction.query_row(
-        &aggregate_sql,
-        params_from_iter(client_builder.values.iter()),
-        |row| {
-            Ok((
-                row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                row.get::<_, Option<f64>>(5)?,
-                row.get::<_, Option<f64>>(6)?,
-                row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(10)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-            ))
-        },
-    )?;
     let upstream_builder = analytics_upstream_builder(&filters, &snapshot);
-    let upstream_sql = format!(
-        "SELECT COUNT(*),SUM(CASE WHEN outcome='succeeded' THEN 1 ELSE 0 END),\
-                SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END)\
-         FROM runtime_events{}",
-        upstream_builder.where_sql()
-    );
-    let (upstream_attempts, upstream_successes, upstream_failures) = transaction.query_row(
-        &upstream_sql,
-        params_from_iter(upstream_builder.values.iter()),
-        |row| {
-            Ok((
-                row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            ))
-        },
-    )?;
+
+    // -----------------------------------------------------------------------
+    // Pass 1: Single scan over filtered upstream rows
+    //   - upstream_attempts / successes / failures
+    //   - upstream_cache_read
+    //   - upstream_statuses dimension
+    //   - endpoint_dimensions attempt counters & winning upstream per request_id
+    // -----------------------------------------------------------------------
+    let mut upstream_attempts = 0_i64;
+    let mut upstream_successes = 0_i64;
+    let mut upstream_failures = 0_i64;
+    let mut upstream_cache_read = CacheReadStatistics::default();
+    let mut upstream_statuses_acc = BTreeMap::<String, DimensionAccumulator>::new();
+
+    let mut endpoint_accumulators = BTreeMap::<String, EndpointAccumulator>::new();
+    let mut endpoint_labels = Vec::<String>::new();
+    let mut endpoint_label_ids = HashMap::<String, usize>::new();
+    let mut winning_by_request = HashMap::<String, (bool, i64, Option<usize>)>::new();
+
+    let reported_client_expr = filters.reported_client_expression();
+    {
+        let upstream_sql = format!(
+            "SELECT seq,request_id,outcome,endpoint_id,endpoint_name,COALESCE(failover,0),\
+                    phase,cache_read_state,cache_read_reason,\
+                    COALESCE(CAST(upstream_status_code AS TEXT),'none'),\
+                    COALESCE(project_name,project_id,'unidentified_project'),\
+                    COALESCE({reported_client_expr},'unrecorded_client'),\
+                    project_source,workspace_paths_json,\
+                    request_purpose,COALESCE(usage_present,0),\
+                    input_tokens,output_tokens,cache_read_input_tokens,\
+                    cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
+                    processed_input_tokens,processed_total_tokens,token_accounting_semantics \
+             FROM runtime_events{} ORDER BY seq ASC",
+            upstream_builder.where_sql()
+        );
+        let mut statement = transaction.prepare(&upstream_sql)?;
+        let mut rows = statement.query(params_from_iter(upstream_builder.values.iter()))?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let request_id: Option<String> = row.get(1)?;
+            let outcome: Option<String> = row.get(2)?;
+            let endpoint_id: Option<String> = row.get(3)?;
+            let endpoint_name: Option<String> = row.get(4)?;
+            let failover: i64 = row.get(5)?;
+            let phase: Option<String> = row.get(6)?;
+            let cache_state_raw: Option<String> = row.get(7)?;
+            let cache_reason_raw: Option<String> = row.get(8)?;
+            let status_key: String = row.get(9)?;
+            let project_label: String = row.get(10)?;
+            let client_label: String = row.get(11)?;
+            let project_source: Option<String> = row.get(12)?;
+            let workspace_paths_json: Option<String> = row.get(13)?;
+
+            upstream_attempts = upstream_attempts.saturating_add(1);
+            match outcome.as_deref() {
+                Some("succeeded") => upstream_successes = upstream_successes.saturating_add(1),
+                Some("failed") => upstream_failures = upstream_failures.saturating_add(1),
+                _ => {}
+            }
+            if phase.as_deref() == Some("completed") {
+                upstream_cache_read.add(
+                    super::decode_projection_enum(cache_state_raw)
+                        .unwrap_or(CacheReadState::Unknown),
+                    super::decode_projection_enum(cache_reason_raw),
+                    1,
+                );
+            }
+
+            let u_sample = DimensionRowSample {
+                is_client: false,
+                outcome: outcome.as_deref(),
+                failover: failover != 0,
+                request_purpose: row
+                    .get::<_, Option<String>>(14)?
+                    .as_deref()
+                    .map(str::to_owned),
+                usage_present: row.get::<_, i64>(15)? != 0,
+                input_tokens: row.get(16)?,
+                output_tokens: row.get(17)?,
+                cache_read_input_tokens: row.get(18)?,
+                cache_creation_input_tokens: row.get(19)?,
+                reasoning_tokens: row.get(20)?,
+                uncached_input_tokens: row.get(21)?,
+                processed_input_tokens: row.get(22)?,
+                processed_total_tokens: row.get(23)?,
+                token_accounting_semantics: row.get(24)?,
+                output_span_ms: None,
+                output_speed_tokens: None,
+                project_source: project_source.as_deref(),
+                workspace_paths_json: workspace_paths_json.as_deref(),
+                project_label: &project_label,
+                client_label: &client_label,
+            };
+            upstream_statuses_acc
+                .entry(status_key)
+                .or_default()
+                .observe(&u_sample);
+
+            if !diagnostics_only {
+                let label = endpoint_id
+                    .as_ref()
+                    .map(|id| endpoint_name.unwrap_or_else(|| id.clone()));
+                let label_idx = if let Some(ref lbl) = label {
+                    let acc = endpoint_accumulators.entry(lbl.clone()).or_default();
+                    acc.attempts = acc.attempts.saturating_add(1);
+                    match outcome.as_deref() {
+                        Some("succeeded") => acc.successes = acc.successes.saturating_add(1),
+                        Some("failed") => acc.failures = acc.failures.saturating_add(1),
+                        Some("cancelled") => acc.cancelled = acc.cancelled.saturating_add(1),
+                        _ => {}
+                    }
+                    acc.failovers = acc.failovers.saturating_add(i64::from(failover != 0));
+                    if let Some(&idx) = endpoint_label_ids.get(lbl) {
+                        Some(idx)
+                    } else {
+                        let idx = endpoint_labels.len();
+                        endpoint_labels.push(lbl.clone());
+                        endpoint_label_ids.insert(lbl.clone(), idx);
+                        Some(idx)
+                    }
+                } else {
+                    None
+                };
+                if let Some(req_id) = request_id {
+                    let succeeded = outcome.as_deref() == Some("succeeded");
+                    winning_by_request
+                        .entry(req_id)
+                        .and_modify(|cur| {
+                            if (succeeded && !cur.0) || (succeeded == cur.0 && seq >= cur.1) {
+                                *cur = (succeeded, seq, label_idx);
+                            }
+                        })
+                        .or_insert((succeeded, seq, label_idx));
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 2: Single scan over filtered client rows
+    //   - top-level counts, averages, latency buckets, codex/internal flags
+    //   - output_speed, token_usage, cache_read, tool_calls
+    //   - endpoint_dimensions client token attribution
+    //   - all 18 client-side dimension leaderboards in one loop
+    // -----------------------------------------------------------------------
+    let mut client_requests = 0_i64;
+    let mut client_successes = 0_i64;
+    let mut client_failures = 0_i64;
+    let mut client_cancelled = 0_i64;
+    let mut failovers = 0_i64;
+    let mut duration_sum = 0_i128;
+    let mut duration_count = 0_i64;
+    let mut ttfb_sum = 0_i128;
+    let mut ttfb_count = 0_i64;
+    let mut latency_under_1s = 0_i64;
+    let mut latency_1s_to_3s = 0_i64;
+    let mut latency_3s_to_6s = 0_i64;
+    let mut latency_over_6s = 0_i64;
+    let mut codex_metadata_present = 0_i64;
+    let mut internal_feature_requests = 0_i64;
+
+    let mut output_speed = OutputSpeedTotals::default();
+    let mut token_acc = TokenAccumulator::default();
+    let mut cache_read = CacheReadStatistics::default();
+    let mut tool_call_counts = BTreeMap::<String, i64>::new();
+
+    let mut models_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut request_kinds_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut client_variants_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut agent_roles_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut agent_names_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut parent_threads_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut parent_turns_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut root_turns_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut client_kinds_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut request_purposes_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut feature_rules_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut protocol_routes_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut failure_kinds_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut failure_phases_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut stream_terminals_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut projects_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut internal_features_acc = BTreeMap::<String, DimensionAccumulator>::new();
+    let mut sessions_acc = BTreeMap::<String, DimensionAccumulator>::new();
+
+    {
+        let client_sql = format!(
+            "SELECT request_id,outcome,endpoint_id,endpoint_name,COALESCE(failover,0),\
+                    duration_ms,ttfb_ms,request_purpose,COALESCE(usage_present,0),\
+                    input_tokens,output_tokens,cache_read_input_tokens,\
+                    cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
+                    processed_input_tokens,processed_total_tokens,token_accounting_semantics,\
+                    token_accounting_quality,output_span_ms,output_speed_tokens,\
+                    COALESCE(codex_metadata_present,0),attribution_scope,phase,\
+                    cache_read_state,cache_read_reason,tool_calls_json,\
+                    COALESCE(effective_model,client_model,upstream_model,'unrecorded'),\
+                    COALESCE(request_kind,'unrecorded'),\
+                    COALESCE(client_variant,'unknown'),\
+                    COALESCE(agent_role,'unknown'),\
+                    COALESCE(agent_name,'unknown'),\
+                    COALESCE(parent_thread_id,'unknown'),\
+                    COALESCE(parent_turn_id,'unknown'),\
+                    COALESCE(root_turn_id,'unknown'),\
+                    COALESCE({reported_client_expr},'unrecorded_client'),\
+                    COALESCE(feature_rule_id,'none'),\
+                    COALESCE(source_format,'unrecorded') || '->' || COALESCE(target_format,'unrecorded') || ':' || COALESCE(route_mode,'unrecorded'),\
+                    COALESCE(failure_kind,'unclassified'),\
+                    COALESCE(failure_phase,'unclassified'),\
+                    COALESCE(stream_terminal,'unobserved'),\
+                    COALESCE(project_name,project_id,'unidentified_project'),\
+                    COALESCE(codex_thread_class,'unknown'),\
+                    COALESCE(session_key,'unidentified_session'),\
+                    project_source,workspace_paths_json,timestamp,effective_model \
+             FROM runtime_events{} ORDER BY seq ASC",
+            client_builder.where_sql()
+        );
+        let mut statement = transaction.prepare(&client_sql)?;
+        let mut rows = statement.query(params_from_iter(client_builder.values.iter()))?;
+        while let Some(row) = rows.next()? {
+            let request_id: Option<String> = row.get(0)?;
+            let outcome: Option<String> = row.get(1)?;
+            let endpoint_id: Option<String> = row.get(2)?;
+            let endpoint_name: Option<String> = row.get(3)?;
+            let failover_i64: i64 = row.get(4)?;
+            let duration_ms: Option<i64> = row.get(5)?;
+            let ttfb_ms: Option<i64> = row.get(6)?;
+            let request_purpose: Option<String> = row.get(7)?;
+            let usage_present: i64 = row.get(8)?;
+            let input_tokens: Option<i64> = row.get(9)?;
+            let output_tokens: Option<i64> = row.get(10)?;
+            let cache_read_input_tokens: Option<i64> = row.get(11)?;
+            let cache_creation_input_tokens: Option<i64> = row.get(12)?;
+            let reasoning_tokens: Option<i64> = row.get(13)?;
+            let uncached_input_tokens: Option<i64> = row.get(14)?;
+            let processed_input_tokens: Option<i64> = row.get(15)?;
+            let processed_total_tokens: Option<i64> = row.get(16)?;
+            let token_accounting_semantics: Option<String> = row.get(17)?;
+            let token_accounting_quality: Option<String> = row.get(18)?;
+            let output_span_ms: Option<i64> = row.get(19)?;
+            let output_speed_tokens: Option<i64> = row.get(20)?;
+            let codex_present: i64 = row.get(21)?;
+            let attribution_scope: Option<String> = row.get(22)?;
+            let phase: Option<String> = row.get(23)?;
+            let cache_state_raw: Option<String> = row.get(24)?;
+            let cache_reason_raw: Option<String> = row.get(25)?;
+            let tool_calls_raw: Option<String> = row.get(26)?;
+
+            let model_key: String = row.get(27)?;
+            let request_kind_key: String = row.get(28)?;
+            let client_variant_key: String = row.get(29)?;
+            let agent_role_key: String = row.get(30)?;
+            let agent_name_key: String = row.get(31)?;
+            let parent_thread_key: String = row.get(32)?;
+            let parent_turn_key: String = row.get(33)?;
+            let root_turn_key: String = row.get(34)?;
+            let client_kind_key: String = row.get(35)?;
+            let feature_rule_key: String = row.get(36)?;
+            let protocol_route_key: String = row.get(37)?;
+            let failure_kind_key: String = row.get(38)?;
+            let failure_phase_key: String = row.get(39)?;
+            let stream_terminal_key: String = row.get(40)?;
+            let project_key: String = row.get(41)?;
+            let internal_feature_key: String = row.get(42)?;
+            let session_key: String = row.get(43)?;
+            let project_source: Option<String> = row.get(44)?;
+            let workspace_paths_json: Option<String> = row.get(45)?;
+            let timestamp: f64 = row.get(46)?;
+            let effective_model: Option<String> = row.get(47)?;
+
+            client_requests = client_requests.saturating_add(1);
+            match outcome.as_deref() {
+                Some("succeeded") => client_successes = client_successes.saturating_add(1),
+                Some("failed") => client_failures = client_failures.saturating_add(1),
+                Some("cancelled") => client_cancelled = client_cancelled.saturating_add(1),
+                _ => {}
+            }
+            if failover_i64 == 1 {
+                failovers = failovers.saturating_add(1);
+            }
+            if let Some(d) = duration_ms {
+                if d >= 0 {
+                    duration_sum += d as i128;
+                    duration_count += 1;
+                }
+                if d < 1000 {
+                    latency_under_1s += 1;
+                } else if d < 3000 {
+                    latency_1s_to_3s += 1;
+                } else if d < 6000 {
+                    latency_3s_to_6s += 1;
+                } else {
+                    latency_over_6s += 1;
+                }
+            }
+            if let Some(t) = ttfb_ms
+                && t >= 0
+            {
+                ttfb_sum += t as i128;
+                ttfb_count += 1;
+            }
+            if codex_present == 1 {
+                codex_metadata_present += 1;
+            }
+            let is_internal_feature = attribution_scope.as_deref() == Some("internal_feature");
+            if is_internal_feature {
+                internal_feature_requests += 1;
+            }
+
+            if phase.as_deref() == Some("completed") {
+                cache_read.add(
+                    super::decode_projection_enum(cache_state_raw)
+                        .unwrap_or(CacheReadState::Unknown),
+                    super::decode_projection_enum(cache_reason_raw),
+                    1,
+                );
+            }
+            if let Some(raw) = tool_calls_raw
+                && let Ok(names) = serde_json::from_str::<Vec<String>>(&raw)
+            {
+                for name in names {
+                    *tool_call_counts.entry(name).or_default() += 1;
+                }
+            }
+
+            if outcome.as_deref() == Some("succeeded") {
+                output_speed.observe(super::output_generation_sample(
+                    "client",
+                    outcome.as_deref(),
+                    false,
+                    request_purpose.as_deref(),
+                    output_speed_tokens.or(output_tokens),
+                    output_span_ms,
+                ));
+            }
+
+            token_acc.add(&TrendRow {
+                kind: "client".into(),
+                timestamp,
+                outcome: outcome.clone(),
+                failover: failover_i64,
+                duration_ms,
+                ttfb_ms,
+                output_span_ms,
+                output_speed_tokens,
+                request_purpose: request_purpose.clone(),
+                endpoint_id: None,
+                effective_model,
+                upstream_model: None,
+                usage_present,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+                reasoning_tokens,
+                uncached_input_tokens,
+                processed_input_tokens,
+                processed_total_tokens,
+                token_accounting_semantics: token_accounting_semantics.clone(),
+                token_accounting_quality: token_accounting_quality.clone(),
+            });
+
+            if !diagnostics_only {
+                let crow = EndpointProjectionRow {
+                    request_id,
+                    outcome: outcome.clone(),
+                    endpoint_id,
+                    endpoint_name,
+                    failover: failover_i64,
+                    duration_ms,
+                    ttfb_ms,
+                    output_span_ms,
+                    output_speed_tokens,
+                    request_purpose: request_purpose.clone(),
+                    usage_present,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_input_tokens,
+                    cache_creation_input_tokens,
+                    reasoning_tokens,
+                    uncached_input_tokens,
+                    processed_input_tokens,
+                    processed_total_tokens,
+                    token_accounting_semantics: token_accounting_semantics.clone(),
+                    token_accounting_quality,
+                };
+                match crow.request_id.as_ref() {
+                    None => {
+                        if let Some(label) = endpoint_label(&crow) {
+                            let acc = endpoint_accumulators.entry(label).or_default();
+                            acc.add_attempt(&crow);
+                            acc.add_tokens(&crow);
+                        }
+                    }
+                    Some(req_id) => match winning_by_request.get(req_id) {
+                        None => {
+                            if let Some(label) = endpoint_label(&crow) {
+                                let acc = endpoint_accumulators.entry(label).or_default();
+                                acc.add_attempt(&crow);
+                                acc.add_tokens(&crow);
+                            }
+                        }
+                        Some(&(_, _, winning_idx)) => {
+                            if let Some(label) = winning_idx
+                                .map(|idx| endpoint_labels[idx].clone())
+                                .or_else(|| endpoint_label(&crow))
+                            {
+                                endpoint_accumulators
+                                    .entry(label)
+                                    .or_default()
+                                    .add_tokens(&crow);
+                            }
+                        }
+                    },
+                }
+            }
+
+            let c_sample = DimensionRowSample {
+                is_client: true,
+                outcome: outcome.as_deref(),
+                failover: failover_i64 == 1,
+                request_purpose,
+                usage_present: usage_present == 1,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+                reasoning_tokens,
+                uncached_input_tokens,
+                processed_input_tokens,
+                processed_total_tokens,
+                token_accounting_semantics,
+                output_span_ms,
+                output_speed_tokens,
+                project_source: project_source.as_deref(),
+                workspace_paths_json: workspace_paths_json.as_deref(),
+                project_label: &project_key,
+                client_label: &client_kind_key,
+            };
+
+            models_acc.entry(model_key).or_default().observe(&c_sample);
+            request_kinds_acc
+                .entry(request_kind_key)
+                .or_default()
+                .observe(&c_sample);
+            let purpose_key = c_sample
+                .request_purpose
+                .clone()
+                .unwrap_or_else(|| "unrecorded".into());
+            request_purposes_acc
+                .entry(purpose_key)
+                .or_default()
+                .observe(&c_sample);
+            feature_rules_acc
+                .entry(feature_rule_key)
+                .or_default()
+                .observe(&c_sample);
+            protocol_routes_acc
+                .entry(protocol_route_key)
+                .or_default()
+                .observe(&c_sample);
+            if c_sample.outcome == Some("failed") {
+                failure_kinds_acc
+                    .entry(failure_kind_key)
+                    .or_default()
+                    .observe(&c_sample);
+                failure_phases_acc
+                    .entry(failure_phase_key)
+                    .or_default()
+                    .observe(&c_sample);
+            }
+            stream_terminals_acc
+                .entry(stream_terminal_key)
+                .or_default()
+                .observe(&c_sample);
+            if is_internal_feature {
+                internal_features_acc
+                    .entry(internal_feature_key)
+                    .or_default()
+                    .observe(&c_sample);
+            }
+
+            if !diagnostics_only {
+                client_variants_acc
+                    .entry(client_variant_key)
+                    .or_default()
+                    .observe(&c_sample);
+                agent_roles_acc
+                    .entry(agent_role_key)
+                    .or_default()
+                    .observe(&c_sample);
+                agent_names_acc
+                    .entry(agent_name_key)
+                    .or_default()
+                    .observe(&c_sample);
+                parent_threads_acc
+                    .entry(parent_thread_key)
+                    .or_default()
+                    .observe(&c_sample);
+                parent_turns_acc
+                    .entry(parent_turn_key)
+                    .or_default()
+                    .observe(&c_sample);
+                root_turns_acc
+                    .entry(root_turn_key)
+                    .or_default()
+                    .observe(&c_sample);
+                client_kinds_acc
+                    .entry(client_kind_key.clone())
+                    .or_default()
+                    .observe(&c_sample);
+                if !is_internal_feature {
+                    projects_acc
+                        .entry(project_key.clone())
+                        .or_default()
+                        .observe(&c_sample);
+                }
+                sessions_acc
+                    .entry(session_key)
+                    .or_default()
+                    .observe(&c_sample);
+            }
+        }
+    }
+
     let codex_requests = codex_request_statistics(&transaction, &client_builder)?;
-    let output_speed = output_speed_totals(&transaction, &client_builder)?;
-    let token_usage = analytics_token_metrics(&transaction, &client_builder)?;
-    let cache_read = cache_read_statistics(&transaction, &client_builder)?;
-    let upstream_cache_read = cache_read_statistics(&transaction, &upstream_builder)?;
-    let dimensions = AnalyticsDimensions {
-        endpoints: if diagnostics_only {
-            Vec::new()
-        } else {
-            endpoint_dimensions(&transaction, &client_builder, &upstream_builder)?
-        },
-        models: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(effective_model,client_model,upstream_model,'unrecorded')",
-            Some("kind='client'"),
-        )?,
-        request_kinds: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(request_kind,'unrecorded')",
-            None,
-        )?,
-        client_variants: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(client_variant,'unknown')",
-                None,
-            )?
-        },
-        agent_roles: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(agent_role,'unknown')",
-                None,
-            )?
-        },
-        agent_names: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(agent_name,'unknown')",
-                None,
-            )?
-        },
-        parent_threads: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(parent_thread_id,'unknown')",
-                None,
-            )?
-        },
-        parent_turns: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(parent_turn_id,'unknown')",
-                None,
-            )?
-        },
-        root_turns: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(root_turn_id,'unknown')",
-                None,
-            )?
-        },
-        client_kinds: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                &format!(
-                    "COALESCE({},'unrecorded_client')",
-                    filters.reported_client_expression()
-                ),
-                Some("kind='client'"),
-            )?
-        },
-        request_purposes: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(request_purpose,'unrecorded')",
-            Some("kind='client'"),
-        )?,
-        feature_rules: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(feature_rule_id,'none')",
-            Some("kind='client'"),
-        )?,
-        protocol_routes: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(source_format,'unrecorded') || '->' || \
-             COALESCE(target_format,'unrecorded') || ':' || COALESCE(route_mode,'unrecorded')",
-            Some("kind='client'"),
-        )?,
-        failure_kinds: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(failure_kind,'unclassified')",
-            Some("outcome='failed'"),
-        )?,
-        failure_phases: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(failure_phase,'unclassified')",
-            Some("outcome='failed'"),
-        )?,
-        upstream_statuses: analytics_dimension(
-            &transaction,
-            &upstream_builder,
-            "COALESCE(CAST(upstream_status_code AS TEXT),'none')",
-            Some("kind='upstream'"),
-        )?,
-        stream_terminals: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(stream_terminal,'unobserved')",
-            Some("kind='client'"),
-        )?,
-        projects: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(project_name,project_id,'unidentified_project')",
-                Some(
-                    "kind='client' AND COALESCE(attribution_scope,'unknown') != 'internal_feature'",
-                ),
-            )?
-        },
-        internal_features: analytics_dimension(
-            &transaction,
-            &client_builder,
-            "COALESCE(codex_thread_class,'unknown')",
-            Some("kind='client' AND attribution_scope='internal_feature'"),
-        )?,
-        sessions: if diagnostics_only {
-            Vec::new()
-        } else {
-            analytics_dimension(
-                &transaction,
-                &client_builder,
-                "COALESCE(session_key,'unidentified_session')",
-                Some("kind='client'"),
-            )?
-        },
-    };
     let facets = if diagnostics_only {
         super::AnalyticsFacets::default()
     } else {
         analytics_facets_for_filter(&transaction, &filters, &snapshot)?
     };
-    let tool_calls = analytics_tool_calls(&transaction, &client_builder)?;
     transaction.commit()?;
+
+    let average_duration_ms =
+        (duration_count > 0).then(|| duration_sum as f64 / duration_count as f64);
+    let average_ttfb_ms = (ttfb_count > 0).then(|| ttfb_sum as f64 / ttfb_count as f64);
+    let token_usage = token_acc.finish();
+    let endpoints = if diagnostics_only {
+        Vec::new()
+    } else {
+        finish_endpoint_dimensions(endpoint_accumulators)
+    };
+    let tool_calls = tool_call_counts
+        .into_iter()
+        .map(|(name, count)| ToolCallRow { name, count })
+        .collect();
     let completed = client_successes
         .saturating_add(client_failures)
         .saturating_add(client_cancelled);
+
     Ok(AnalyticsSummary {
         codex_requests,
         cache_read,
         upstream_cache_read,
         api_version: API_VERSION,
         range: range.to_owned(),
-        // Report the effective lower bound after applying the caller's
-        // explicit local-midnight filter and the range guard.
         from: filters.from,
         to: Some(now),
         client_requests,
@@ -353,30 +658,65 @@ pub fn analytics_view_on(
             ("over6s".into(), latency_over_6s),
         ]),
         token_usage,
-        endpoints: dimensions.endpoints,
-        models: dimensions.models,
-        client_kinds: dimensions.client_kinds,
-        request_kinds: dimensions.request_kinds,
-        client_variants: dimensions.client_variants,
-        agent_roles: dimensions.agent_roles,
-        agent_names: dimensions.agent_names,
-        parent_threads: dimensions.parent_threads,
-        parent_turns: dimensions.parent_turns,
-        root_turns: dimensions.root_turns,
-
-        request_purposes: dimensions.request_purposes,
-        feature_rules: dimensions.feature_rules,
-        protocol_routes: dimensions.protocol_routes,
-        failure_kinds: dimensions.failure_kinds,
-        failure_phases: dimensions.failure_phases,
-        upstream_statuses: dimensions.upstream_statuses,
-        stream_terminals: dimensions.stream_terminals,
-        projects: dimensions.projects,
-        sessions: dimensions.sessions,
+        endpoints,
+        models: finish_dimension_map(models_acc),
+        client_kinds: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(client_kinds_acc)
+        },
+        request_kinds: finish_dimension_map(request_kinds_acc),
+        client_variants: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(client_variants_acc)
+        },
+        agent_roles: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(agent_roles_acc)
+        },
+        agent_names: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(agent_names_acc)
+        },
+        parent_threads: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(parent_threads_acc)
+        },
+        parent_turns: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(parent_turns_acc)
+        },
+        root_turns: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(root_turns_acc)
+        },
+        request_purposes: finish_dimension_map(request_purposes_acc),
+        feature_rules: finish_dimension_map(feature_rules_acc),
+        protocol_routes: finish_dimension_map(protocol_routes_acc),
+        failure_kinds: finish_dimension_map(failure_kinds_acc),
+        failure_phases: finish_dimension_map(failure_phases_acc),
+        upstream_statuses: finish_dimension_map(upstream_statuses_acc),
+        stream_terminals: finish_dimension_map(stream_terminals_acc),
+        projects: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(projects_acc)
+        },
+        sessions: if diagnostics_only {
+            Vec::new()
+        } else {
+            finish_dimension_map(sessions_acc)
+        },
         tool_calls,
         codex_metadata_present,
         internal_feature_requests,
-        internal_features: dimensions.internal_features,
+        internal_features: finish_dimension_map(internal_features_acc),
         facets,
         skipped_events: 0,
         truncated: false,
@@ -400,50 +740,220 @@ pub fn analytics_view_on(
     })
 }
 
-pub(super) fn cache_read_statistics(
-    connection: &Connection,
-    builder: &SqlFilter,
-) -> QueryResult<sumpter_core::cache_read::CacheReadStatistics> {
-    use sumpter_core::cache_read::{CacheReadState, CacheReadStatistics};
-    let sql = format!(
-        "SELECT cache_read_state,cache_read_reason,COUNT(*) FROM runtime_events{} AND phase='completed' GROUP BY cache_read_state,cache_read_reason",
-        builder.where_sql()
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query(params_from_iter(builder.values.iter()))?;
-    let mut stats = CacheReadStatistics::default();
-    while let Some(row) = rows.next()? {
-        stats.add(
-            super::decode_projection_enum(row.get(0)?).unwrap_or(CacheReadState::Unknown),
-            super::decode_projection_enum(row.get(1)?),
-            row.get(2)?,
-        );
-    }
-    Ok(stats)
+struct DimensionRowSample<'a> {
+    is_client: bool,
+    outcome: Option<&'a str>,
+    failover: bool,
+    request_purpose: Option<String>,
+    usage_present: bool,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    uncached_input_tokens: Option<i64>,
+    processed_input_tokens: Option<i64>,
+    processed_total_tokens: Option<i64>,
+    token_accounting_semantics: Option<String>,
+    output_span_ms: Option<i64>,
+    output_speed_tokens: Option<i64>,
+    project_source: Option<&'a str>,
+    workspace_paths_json: Option<&'a str>,
+    project_label: &'a str,
+    client_label: &'a str,
 }
 
-struct AnalyticsDimensions {
-    request_kinds: Vec<AnalyticsDimensionRow>,
-    endpoints: Vec<AnalyticsDimensionRow>,
-    models: Vec<AnalyticsDimensionRow>,
-    client_kinds: Vec<AnalyticsDimensionRow>,
-    client_variants: Vec<AnalyticsDimensionRow>,
-    agent_roles: Vec<AnalyticsDimensionRow>,
-    agent_names: Vec<AnalyticsDimensionRow>,
-    parent_threads: Vec<AnalyticsDimensionRow>,
-    parent_turns: Vec<AnalyticsDimensionRow>,
-    root_turns: Vec<AnalyticsDimensionRow>,
+#[derive(Default)]
+struct DimensionAccumulator {
+    attempts: i64,
+    successes: i64,
+    failures: i64,
+    cancelled: i64,
+    pending: i64,
+    failovers: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_input_tokens: i64,
+    cache_creation_input_tokens: i64,
+    reasoning_tokens: i64,
+    uncached_input_tokens: i64,
+    processed_input_tokens: i64,
+    processed_total_tokens: i64,
+    cache_read_reported_requests: i64,
+    cache_read_hit_requests: i64,
+    cache_read_token_eligible_requests: i64,
+    cache_read_token_unknown_requests: i64,
+    cache_read_token_numerator: i128,
+    cache_read_token_denominator: i128,
+    max_project_source: Option<String>,
+    max_workspace_paths_json: Option<String>,
+    projects: BTreeSet<String>,
+    client_kinds: BTreeSet<String>,
+    output_speed: OutputSpeedTotals,
+}
 
-    request_purposes: Vec<AnalyticsDimensionRow>,
-    feature_rules: Vec<AnalyticsDimensionRow>,
-    protocol_routes: Vec<AnalyticsDimensionRow>,
-    failure_kinds: Vec<AnalyticsDimensionRow>,
-    failure_phases: Vec<AnalyticsDimensionRow>,
-    upstream_statuses: Vec<AnalyticsDimensionRow>,
-    stream_terminals: Vec<AnalyticsDimensionRow>,
-    projects: Vec<AnalyticsDimensionRow>,
-    internal_features: Vec<AnalyticsDimensionRow>,
-    sessions: Vec<AnalyticsDimensionRow>,
+impl DimensionAccumulator {
+    fn observe(&mut self, s: &DimensionRowSample<'_>) {
+        self.attempts = self.attempts.saturating_add(1);
+        match s.outcome {
+            Some("succeeded") => self.successes = self.successes.saturating_add(1),
+            Some("failed") => self.failures = self.failures.saturating_add(1),
+            Some("cancelled") => self.cancelled = self.cancelled.saturating_add(1),
+            None => self.pending = self.pending.saturating_add(1),
+            Some(_) => {}
+        }
+        if s.failover {
+            self.failovers = self.failovers.saturating_add(1);
+        }
+        let non_token_count = s.request_purpose.as_deref() != Some("token_count");
+        if non_token_count {
+            self.input_tokens = self
+                .input_tokens
+                .saturating_add(s.input_tokens.unwrap_or(0));
+            self.output_tokens = self
+                .output_tokens
+                .saturating_add(s.output_tokens.unwrap_or(0));
+            self.cache_read_input_tokens = self
+                .cache_read_input_tokens
+                .saturating_add(s.cache_read_input_tokens.unwrap_or(0));
+            self.cache_creation_input_tokens = self
+                .cache_creation_input_tokens
+                .saturating_add(s.cache_creation_input_tokens.unwrap_or(0));
+            self.reasoning_tokens = self
+                .reasoning_tokens
+                .saturating_add(s.reasoning_tokens.unwrap_or(0));
+            self.uncached_input_tokens = self
+                .uncached_input_tokens
+                .saturating_add(s.uncached_input_tokens.unwrap_or(0));
+            self.processed_input_tokens = self
+                .processed_input_tokens
+                .saturating_add(s.processed_input_tokens.unwrap_or(0));
+            self.processed_total_tokens = self
+                .processed_total_tokens
+                .saturating_add(s.processed_total_tokens.unwrap_or(0));
+
+            if s.usage_present {
+                if let Some(cr) = s.cache_read_input_tokens {
+                    self.cache_read_reported_requests =
+                        self.cache_read_reported_requests.saturating_add(1);
+                    if cr > 0 {
+                        self.cache_read_hit_requests =
+                            self.cache_read_hit_requests.saturating_add(1);
+                    }
+                }
+                let known_sem = matches!(
+                    s.token_accounting_semantics.as_deref(),
+                    Some("subset" | "independent")
+                );
+                if known_sem
+                    && let (Some(cr), Some(pi)) =
+                        (s.cache_read_input_tokens, s.processed_input_tokens)
+                {
+                    self.cache_read_token_eligible_requests =
+                        self.cache_read_token_eligible_requests.saturating_add(1);
+                    self.cache_read_token_numerator = self
+                        .cache_read_token_numerator
+                        .saturating_add(cr.max(0) as i128);
+                    self.cache_read_token_denominator = self
+                        .cache_read_token_denominator
+                        .saturating_add(pi.max(0) as i128);
+                } else {
+                    self.cache_read_token_unknown_requests =
+                        self.cache_read_token_unknown_requests.saturating_add(1);
+                }
+            }
+        }
+        if let Some(src) = s.project_source
+            && self
+                .max_project_source
+                .as_deref()
+                .is_none_or(|cur| src > cur)
+        {
+            self.max_project_source = Some(src.to_owned());
+        }
+        if let Some(wp) = s.workspace_paths_json
+            && self
+                .max_workspace_paths_json
+                .as_deref()
+                .is_none_or(|cur| wp > cur)
+        {
+            self.max_workspace_paths_json = Some(wp.to_owned());
+        }
+        if !s.project_label.is_empty() {
+            self.projects.insert(s.project_label.to_owned());
+        }
+        if !s.client_label.is_empty() {
+            self.client_kinds.insert(s.client_label.to_owned());
+        }
+        if s.is_client && s.outcome == Some("succeeded") {
+            self.output_speed.observe(super::output_generation_sample(
+                "client",
+                s.outcome,
+                false,
+                s.request_purpose.as_deref(),
+                s.output_speed_tokens.or(s.output_tokens),
+                s.output_span_ms,
+            ));
+        }
+    }
+
+    fn into_row(self, name: String) -> AnalyticsDimensionRow {
+        let workspace_paths = self
+            .max_workspace_paths_json
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        AnalyticsDimensionRow {
+            name,
+            attempts: self.attempts,
+            successes: self.successes,
+            failures: self.failures,
+            cancelled: self.cancelled,
+            pending: self.pending,
+            failovers: self.failovers,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            uncached_input_tokens: self.uncached_input_tokens,
+            processed_input_tokens: self.processed_input_tokens,
+            processed_total_tokens: self.processed_total_tokens,
+            total_tokens: self.input_tokens.saturating_add(self.output_tokens),
+            cache_read_reported_requests: self.cache_read_reported_requests,
+            cache_read_hit_requests: self.cache_read_hit_requests,
+            cache_read_token_eligible_requests: self.cache_read_token_eligible_requests,
+            cache_read_token_unknown_requests: self.cache_read_token_unknown_requests,
+            cache_read_token_rate: ratio(
+                self.cache_read_token_numerator.max(0),
+                self.cache_read_token_denominator.max(0),
+            ),
+            cache_read_request_rate: ratio(
+                self.cache_read_hit_requests.max(0) as i128,
+                self.cache_read_reported_requests.max(0) as i128,
+            ),
+            output_tokens_per_second: self.output_speed.rate(),
+            output_speed_requests: self.output_speed.requests,
+            project_source: self.max_project_source,
+            workspace_paths,
+            projects: self.projects.into_iter().collect(),
+            client_kinds: self.client_kinds.into_iter().collect(),
+        }
+    }
+}
+
+fn finish_dimension_map(map: BTreeMap<String, DimensionAccumulator>) -> Vec<AnalyticsDimensionRow> {
+    let mut rows = map
+        .into_iter()
+        .map(|(name, acc)| acc.into_row(name))
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .attempts
+            .cmp(&left.attempts)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    rows.truncate(50);
+    rows
 }
 
 #[derive(Debug, Clone)]
@@ -479,7 +989,7 @@ struct EndpointAccumulator {
     cancelled: i64,
     failovers: i64,
     tokens: TokenAccumulator,
-    output_speed: super::OutputSpeedTotals,
+    output_speed: OutputSpeedTotals,
 }
 
 impl EndpointAccumulator {
@@ -578,134 +1088,9 @@ fn endpoint_label(row: &EndpointProjectionRow) -> Option<String> {
     )
 }
 
-fn endpoint_dimensions(
-    transaction: &Transaction<'_>,
-    client_builder: &SqlFilter,
-    upstream_builder: &SqlFilter,
-) -> QueryResult<Vec<AnalyticsDimensionRow>> {
-    let mut accumulators = BTreeMap::<String, EndpointAccumulator>::new();
-    let mut labels = Vec::<String>::new();
-    let mut label_ids = HashMap::<String, usize>::new();
-    // (succeeded, max_seq, Option<label_idx>) — 流式归约每个 request_id 的胜出上游 attempt，
-    // 无需把几十万条 24 列原始行整批驻留内存。
-    let mut winning_by_request = HashMap::<String, (bool, i64, Option<usize>)>::new();
-
-    {
-        let upstream_sql = format!(
-            "SELECT seq,request_id,outcome,endpoint_id,endpoint_name,COALESCE(failover,0) \
-             FROM runtime_events{} ORDER BY seq ASC",
-            upstream_builder.where_sql()
-        );
-        let mut statement = transaction.prepare(&upstream_sql)?;
-        let mut rows = statement.query(params_from_iter(upstream_builder.values.iter()))?;
-        while let Some(row) = rows.next()? {
-            let seq: i64 = row.get(0)?;
-            let request_id: Option<String> = row.get(1)?;
-            let outcome: Option<String> = row.get(2)?;
-            let endpoint_id: Option<String> = row.get(3)?;
-            let endpoint_name: Option<String> = row.get(4)?;
-            let failover: i64 = row.get(5)?;
-            let label = endpoint_id
-                .as_ref()
-                .map(|id| endpoint_name.unwrap_or_else(|| id.clone()));
-            let label_idx = if let Some(ref lbl) = label {
-                let acc = accumulators.entry(lbl.clone()).or_default();
-                acc.attempts = acc.attempts.saturating_add(1);
-                match outcome.as_deref() {
-                    Some("succeeded") => acc.successes = acc.successes.saturating_add(1),
-                    Some("failed") => acc.failures = acc.failures.saturating_add(1),
-                    Some("cancelled") => acc.cancelled = acc.cancelled.saturating_add(1),
-                    _ => {}
-                }
-                acc.failovers = acc.failovers.saturating_add(i64::from(failover != 0));
-                if let Some(&idx) = label_ids.get(lbl) {
-                    Some(idx)
-                } else {
-                    let idx = labels.len();
-                    labels.push(lbl.clone());
-                    label_ids.insert(lbl.clone(), idx);
-                    Some(idx)
-                }
-            } else {
-                None
-            };
-            if let Some(req_id) = request_id {
-                let succeeded = outcome.as_deref() == Some("succeeded");
-                winning_by_request
-                    .entry(req_id)
-                    .and_modify(|cur| {
-                        if (succeeded && !cur.0) || (succeeded == cur.0 && seq >= cur.1) {
-                            *cur = (succeeded, seq, label_idx);
-                        }
-                    })
-                    .or_insert((succeeded, seq, label_idx));
-            }
-        }
-    }
-
-    {
-        let client_sql = format!(
-            "SELECT request_id,outcome,endpoint_id,endpoint_name,COALESCE(failover,0),\
-                    duration_ms,ttfb_ms,request_purpose,COALESCE(usage_present,0),\
-                    input_tokens,output_tokens,cache_read_input_tokens,\
-                    cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
-                    processed_input_tokens,processed_total_tokens,token_accounting_semantics,\
-                    token_accounting_quality,output_span_ms,output_speed_tokens \
-             FROM runtime_events{} ORDER BY seq ASC",
-            client_builder.where_sql()
-        );
-        let mut statement = transaction.prepare(&client_sql)?;
-        let mut rows = statement.query(params_from_iter(client_builder.values.iter()))?;
-        while let Some(row) = rows.next()? {
-            let crow = EndpointProjectionRow {
-                request_id: row.get(0)?,
-                outcome: row.get(1)?,
-                endpoint_id: row.get(2)?,
-                endpoint_name: row.get(3)?,
-                failover: row.get(4)?,
-                duration_ms: row.get(5)?,
-                ttfb_ms: row.get(6)?,
-                request_purpose: row.get(7)?,
-                usage_present: row.get(8)?,
-                input_tokens: row.get(9)?,
-                output_tokens: row.get(10)?,
-                cache_read_input_tokens: row.get(11)?,
-                cache_creation_input_tokens: row.get(12)?,
-                reasoning_tokens: row.get(13)?,
-                uncached_input_tokens: row.get(14)?,
-                processed_input_tokens: row.get(15)?,
-                processed_total_tokens: row.get(16)?,
-                token_accounting_semantics: row.get(17)?,
-                token_accounting_quality: row.get(18)?,
-                output_span_ms: row.get(19)?,
-                output_speed_tokens: row.get(20)?,
-            };
-            let Some(request_id) = crow.request_id.as_ref() else {
-                let Some(label) = endpoint_label(&crow) else {
-                    continue;
-                };
-                let accumulator = accumulators.entry(label).or_default();
-                accumulator.add_attempt(&crow);
-                accumulator.add_tokens(&crow);
-                continue;
-            };
-            let Some(&(_, _, winning_idx)) = winning_by_request.get(request_id) else {
-                let Some(label) = endpoint_label(&crow) else {
-                    continue;
-                };
-                let accumulator = accumulators.entry(label).or_default();
-                accumulator.add_attempt(&crow);
-                accumulator.add_tokens(&crow);
-                continue;
-            };
-            if let Some(label) = winning_idx
-                .map(|idx| labels[idx].clone())
-                .or_else(|| endpoint_label(&crow))
-            {
-                accumulators.entry(label).or_default().add_tokens(&crow);
-            }
-        }
-    }
+fn finish_endpoint_dimensions(
+    accumulators: BTreeMap<String, EndpointAccumulator>,
+) -> Vec<AnalyticsDimensionRow> {
     let mut rows = accumulators
         .into_iter()
         .map(|(name, accumulator)| accumulator.into_row(name))
@@ -717,242 +1102,7 @@ fn endpoint_dimensions(
             .then_with(|| left.name.cmp(&right.name))
     });
     rows.truncate(50);
-    Ok(rows)
-}
-
-fn output_speed_totals(
-    transaction: &Transaction<'_>,
-    base: &SqlFilter,
-) -> QueryResult<super::OutputSpeedTotals> {
-    let sql = format!(
-        "SELECT COALESCE(SUM(CASE WHEN {pred} THEN COALESCE(output_speed_tokens, output_tokens) ELSE 0 END),0),\
-                COALESCE(SUM(CASE WHEN {pred} THEN output_span_ms ELSE 0 END),0),\
-                COALESCE(SUM(CASE WHEN {pred} THEN 1 ELSE 0 END),0)\
-         FROM runtime_events{}",
-        base.where_sql(),
-        pred = super::OUTPUT_SPEED_PREDICATE,
-    );
-    let (tokens, generation_ms, requests) =
-        transaction.query_row(&sql, params_from_iter(base.values.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-    Ok(super::OutputSpeedTotals {
-        tokens,
-        generation_ms,
-        requests,
-    })
-}
-
-fn analytics_dimension(
-    transaction: &Transaction<'_>,
-    base: &SqlFilter,
-    expression: &str,
-    extra: Option<&'static str>,
-) -> QueryResult<Vec<AnalyticsDimensionRow>> {
-    let mut clauses = base.clauses.clone();
-    if let Some(extra) = extra {
-        clauses.push(extra.into());
-    }
-    let where_sql = format!(" WHERE {}", clauses.join(" AND "));
-    let output_speed_predicate = super::OUTPUT_SPEED_PREDICATE;
-    let reported_client = base.client_expression.as_deref().unwrap_or("client_kind");
-    let sql = format!(
-        r#"SELECT {expression} AS name,
-                      COUNT(*),
-                      SUM(CASE WHEN outcome='succeeded' THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN outcome='cancelled' THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN outcome IS NULL THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN failover=1 THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(input_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(output_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(cache_read_input_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(cache_creation_input_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(reasoning_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(uncached_input_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(processed_input_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                               THEN COALESCE(processed_total_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                                    AND usage_present=1
-                                    AND cache_read_input_tokens IS NOT NULL
-                               THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                                    AND usage_present=1
-                                    AND cache_read_input_tokens > 0
-                               THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                                    AND usage_present=1
-                                    AND token_accounting_semantics IN ('subset', 'independent')
-                                    AND cache_read_input_tokens IS NOT NULL
-                                    AND processed_input_tokens IS NOT NULL
-                               THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                                    AND usage_present=1
-                                    AND (
-                                      token_accounting_semantics IS NULL
-                                      OR token_accounting_semantics NOT IN ('subset', 'independent')
-                                      OR cache_read_input_tokens IS NULL
-                                      OR processed_input_tokens IS NULL
-                                    )
-                               THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                                    AND usage_present=1
-                                    AND token_accounting_semantics IN ('subset', 'independent')
-                                    AND cache_read_input_tokens IS NOT NULL
-                                    AND processed_input_tokens IS NOT NULL
-                               THEN MAX(cache_read_input_tokens, 0) ELSE 0 END),
-                      SUM(CASE WHEN (request_purpose != 'token_count' OR request_purpose IS NULL)
-                                    AND usage_present=1
-                                    AND token_accounting_semantics IN ('subset', 'independent')
-                                    AND cache_read_input_tokens IS NOT NULL
-                                    AND processed_input_tokens IS NOT NULL
-                      THEN MAX(processed_input_tokens, 0) ELSE 0 END),
-                      MAX(project_source),
-                      MAX(workspace_paths_json),
-                      GROUP_CONCAT(DISTINCT COALESCE(project_name,project_id,'unidentified_project')),
-                      GROUP_CONCAT(DISTINCT COALESCE({reported_client},'unrecorded_client')),
-                      SUM(CASE WHEN {output_speed_predicate} THEN COALESCE(output_speed_tokens, output_tokens) ELSE 0 END),
-                      SUM(CASE WHEN {output_speed_predicate} THEN output_span_ms ELSE 0 END),
-                      SUM(CASE WHEN {output_speed_predicate} THEN 1 ELSE 0 END)
-               FROM runtime_events{where_sql}
-              GROUP BY name
-              ORDER BY COUNT(*) DESC, name ASC
-              LIMIT 50"#
-    );
-    let mut statement = transaction.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(base.values.iter()), |row| {
-        let input_tokens = row.get::<_, i64>(7)?;
-        let output_tokens = row.get::<_, i64>(8)?;
-        Ok(AnalyticsDimensionRow {
-            name: row.get(0)?,
-            attempts: row.get(1)?,
-            successes: row.get(2)?,
-            failures: row.get(3)?,
-            cancelled: row.get(4)?,
-            pending: row.get(5)?,
-            failovers: row.get(6)?,
-            input_tokens,
-            output_tokens,
-            cache_read_input_tokens: row.get(9)?,
-            cache_creation_input_tokens: row.get(10)?,
-            reasoning_tokens: row.get(11)?,
-            uncached_input_tokens: row.get(12)?,
-            processed_input_tokens: row.get(13)?,
-            processed_total_tokens: row.get(14)?,
-            total_tokens: input_tokens.saturating_add(output_tokens),
-            cache_read_reported_requests: row.get(15)?,
-            cache_read_hit_requests: row.get(16)?,
-            cache_read_token_eligible_requests: row.get(17)?,
-            cache_read_token_unknown_requests: row.get(18)?,
-            cache_read_token_rate: ratio(
-                row.get::<_, i64>(19)?.max(0) as i128,
-                row.get::<_, i64>(20)?.max(0) as i128,
-            ),
-            cache_read_request_rate: ratio(
-                row.get::<_, i64>(16)?.max(0) as i128,
-                row.get::<_, i64>(15)?.max(0) as i128,
-            ),
-            project_source: row.get(21)?,
-            workspace_paths: row
-                .get::<_, Option<String>>(22)?
-                .and_then(|value| serde_json::from_str(&value).ok())
-                .unwrap_or_default(),
-            projects: csv_values(row.get(23)?),
-            client_kinds: csv_values(row.get(24)?),
-            output_tokens_per_second: super::output_speed_rate(row.get(25)?, row.get(26)?),
-            output_speed_requests: row.get(27)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-fn analytics_tool_calls(
-    transaction: &Transaction<'_>,
-    base: &SqlFilter,
-) -> QueryResult<Vec<ToolCallRow>> {
-    let mut clauses = base.clauses.clone();
-    clauses.push("kind='client'".into());
-    let sql = format!(
-        "SELECT tool_calls_json FROM runtime_events WHERE {}",
-        clauses.join(" AND ")
-    );
-    let mut counts = BTreeMap::<String, i64>::new();
-    let mut statement = transaction.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(base.values.iter()), |row| {
-        row.get::<_, Option<String>>(0)
-    })?;
-    for row in rows {
-        let Some(raw) = row? else { continue };
-        let Ok(names) = serde_json::from_str::<Vec<String>>(&raw) else {
-            continue;
-        };
-        for name in names {
-            *counts.entry(name).or_default() += 1;
-        }
-    }
-    Ok(counts
-        .into_iter()
-        .map(|(name, count)| ToolCallRow { name, count })
-        .collect())
-}
-
-fn analytics_token_metrics(
-    transaction: &Transaction<'_>,
-    base: &SqlFilter,
-) -> QueryResult<TokenMetrics> {
-    let mut clauses = base.clauses.clone();
-    clauses.push("kind='client'".into());
-    let sql = format!(
-        "SELECT timestamp,outcome,failover,duration_ms,ttfb_ms,upstream_duration_ms,upstream_ttfb_ms,request_purpose,effective_model,\
-                usage_present,input_tokens,output_tokens,cache_read_input_tokens,\
-                cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,\
-                processed_input_tokens,processed_total_tokens,token_accounting_semantics,\
-                token_accounting_quality,output_span_ms FROM runtime_events WHERE {}",
-        clauses.join(" AND ")
-    );
-    let mut accumulator = TokenAccumulator::default();
-    let mut statement = transaction.prepare(&sql)?;
-    let mut rows = statement.query(params_from_iter(base.values.iter()))?;
-    while let Some(row) = rows.next()? {
-        accumulator.add(&TrendRow {
-            kind: "client".into(),
-            timestamp: row.get(0)?,
-            outcome: row.get(1)?,
-            failover: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            duration_ms: row.get(3)?,
-            ttfb_ms: row.get(4)?,
-            output_span_ms: row.get(20)?,
-            output_speed_tokens: None,
-            request_purpose: row.get(7)?,
-            endpoint_id: None,
-            effective_model: row.get(8)?,
-            upstream_model: None,
-            usage_present: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-            input_tokens: row.get(10)?,
-            output_tokens: row.get(11)?,
-            cache_read_input_tokens: row.get(12)?,
-            cache_creation_input_tokens: row.get(13)?,
-            reasoning_tokens: row.get(14)?,
-            uncached_input_tokens: row.get(15)?,
-            processed_input_tokens: row.get(16)?,
-            processed_total_tokens: row.get(17)?,
-            token_accounting_semantics: row.get(18)?,
-            token_accounting_quality: row.get(19)?,
-        });
-    }
-    Ok(accumulator.finish())
+    rows
 }
 
 fn current_apple_timestamp() -> f64 {
@@ -970,12 +1120,15 @@ fn utc_today_start(now: f64) -> f64 {
     unix - unix.rem_euclid(DAY_SECS) - APPLE_EPOCH_OFFSET_SECS
 }
 
-// Aggregate the fixed-width projection, not potentially large event JSON.
 fn codex_request_statistics(
     connection: &Connection,
     builder: &SqlFilter,
 ) -> QueryResult<super::CodexRequestStatistics> {
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runtime_codex_requests' AND type='table')", crate::database::params![], |row| row.get(0))?;
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runtime_codex_requests' AND type='table')",
+        crate::database::params![],
+        |row| row.get(0),
+    )?;
     if !exists {
         return Ok(Default::default());
     }

@@ -1964,7 +1964,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "http",
- "hyper",
  "rand 0.9.5",
  "reqwest",
  "serde",
@@ -1977,7 +1976,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tower-http",
- "tracing",
 ]
 
 [[package]]
@@ -1991,7 +1989,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "http",
- "hyper",
  "rand 0.9.5",
  "reqwest",
  "serde",
@@ -2001,8 +1998,6 @@ dependencies = [
  "sumpter-engine",
  "tokio",
  "tokio-tungstenite",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

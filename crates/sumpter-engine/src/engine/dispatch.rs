@@ -882,6 +882,36 @@ impl Engine {
             .as_ref()
             .is_none_or(|client| client.dialect.is_some())
         {
+            // Lazy cross-protocol conversion: OpenAI Chat / Responses requests
+            // arrive with a lightweight `RoutingRequest` when planned; only
+            // execute full `*_to_anthropic` conversion when at least one
+            // candidate uses `RouteMode::Translated`.
+            if plan
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.route_mode == RouteMode::Translated)
+                && let Some(body) = translation_body
+                && matches!(
+                    source_format,
+                    ProviderProtocol::OpenAI | ProviderProtocol::OpenAIResponses
+                )
+            {
+                let conversion_timer = StageTimer::new("protocol_conversion", inbound_body.len());
+                let converted = match source_format {
+                    ProviderProtocol::OpenAI => sumpter_core::bridge_in::chat_to_anthropic(body),
+                    ProviderProtocol::OpenAIResponses => {
+                        sumpter_core::bridge_in::responses_to_anthropic(body)
+                    }
+                    _ => unreachable!(),
+                };
+                drop(conversion_timer);
+                if let Ok(value) = converted
+                    && let Some(mut full_req) = RoutingRequest::from_value_owned(value)
+                {
+                    full_req.model = request.model;
+                    request = full_req;
+                }
+            }
             if source_format == ProviderProtocol::OpenAIResponses
                 && let Some(body) = translation_body
                 && let Err(bridge::TranslationError::UnsupportedField(field)) =
@@ -1519,6 +1549,8 @@ impl Engine {
                     .as_bytes(),
             ])
         });
+        let mut passthrough_body_digest: Option<(usize, usize, super::no_response::Fingerprint)> =
+            None;
         // Only a Codex Live/Quicksilver bootstrap is safe to replay inside
         // the same admitted request.  Public Realtime control/sideband
         // requests must remain single-shot because replaying them can create
@@ -1923,6 +1955,7 @@ impl Engine {
                     )
                     .filter(|profile| profile.has_any_denial())
                 {
+                    let _policy_timer = StageTimer::new("policy_check", build.request.body.len());
                     let is_passthrough = client_out
                         .as_ref()
                         .and_then(|client| client.passthrough.as_ref())
@@ -1944,12 +1977,30 @@ impl Engine {
                 }
                 // Hash the actual outgoing body, so changing context or a replayed
                 // signature can recover without inheriting the previous payload's block.
+                // Cache the SHA-256 digest across retries when the outgoing `Bytes`
+                // buffer is identical (`(ptr, len)` match).
                 let no_response_key = no_response_scope.map(|scope| {
+                    let _fp_timer =
+                        StageTimer::new("request_fingerprint", build.request.body.len());
+                    let ptr = build.request.body.as_ptr() as usize;
+                    let len = build.request.body.len();
+                    let body_digest = match passthrough_body_digest {
+                        Some((cached_ptr, cached_len, digest))
+                            if cached_ptr == ptr && cached_len == len =>
+                        {
+                            digest
+                        }
+                        _ => {
+                            let digest = fingerprint(&[&build.request.body]);
+                            passthrough_body_digest = Some((ptr, len, digest));
+                            digest
+                        }
+                    };
                     fingerprint(&[
                         &scope,
                         endpoint.endpoint_id.as_bytes(),
                         endpoint.protocol.token().as_bytes(),
-                        &build.request.body,
+                        &body_digest,
                     ])
                 });
                 if let Some(blocked) = no_response_key

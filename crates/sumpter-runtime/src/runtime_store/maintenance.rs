@@ -33,6 +33,7 @@ pub(super) fn reconcile_rotation_state(
     if rotation.deleted_event_ids.is_empty() {
         return Ok(());
     }
+    crate::analytics_cache::invalidate_all();
     let refreshed = load_state(connection)?;
     let rotated = rotation.deleted_event_ids.iter().collect::<HashSet<_>>();
     let mut state = inner.state.lock().unwrap();
@@ -310,6 +311,7 @@ pub(super) fn replace_pricing_database(
     // complete.  The original event projections remain untouched.
     invalidate_hourly_rollups_for_pricing_change(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
+    crate::analytics_cache::invalidate_all();
     Ok(RuntimePricingMutation {
         revision: next_revision,
         currency,
@@ -529,6 +531,7 @@ pub(super) fn sync_official_pricing_database(
     .map_err(|error| error.to_string())?;
     invalidate_hourly_rollups_for_pricing_change(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
+    crate::analytics_cache::invalidate_all();
     Ok(crate::pricing_matcher::OfficialPricingSyncMutation {
         revision: next_revision,
         changed: true,
@@ -577,6 +580,7 @@ pub(super) fn reset_database(
     }
     transaction.commit()?;
     crate::database::invalidate_read_pool(&inner.path);
+    crate::analytics_cache::invalidate_all();
     refresh_cached_storage(inner, connection, true)?;
     inner.state.lock().unwrap().last_commit_at = Some(now());
     Ok(generation)
@@ -757,6 +761,7 @@ pub(super) fn cleanup_before_database(
     )?;
     transaction.commit()?;
     crate::database::invalidate_read_pool(&inner.path);
+    crate::analytics_cache::invalidate_all();
     refresh_cached_storage(inner, connection, true)?;
     Ok(RuntimeCleanupMutation {
         older_than,
@@ -777,6 +782,7 @@ pub(super) fn recreate_database(
     crate::database::invalidate_read_pool(&inner.path);
     let generation = rebuild_schema(connection)?;
     crate::database::invalidate_read_pool(&inner.path);
+    crate::analytics_cache::invalidate_all();
     refresh_cached_storage(inner, connection, true)?;
     inner.state.lock().unwrap().last_commit_at = Some(now());
     Ok(generation)

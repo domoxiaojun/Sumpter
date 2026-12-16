@@ -862,7 +862,10 @@ impl Engine {
                             );
                         }
                         let transformed = st.bridge.is_some() || st.client_bridge.is_some();
-                        let decoded_output = st.decode_observation(Some(&chunk));
+                        let decoded_output =
+                            super::performance::measure("response_observe", chunk.len(), || {
+                                st.decode_observation(Some(&chunk))
+                            });
                         if let Some(error) = st.bridge_observation_error() {
                             return Some((Err(error), st));
                         }

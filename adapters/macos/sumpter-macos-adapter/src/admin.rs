@@ -11,8 +11,9 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{ConnectInfo, Path, Query, State};
+#[cfg(test)]
+use axum::extract::Query;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::Response;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -23,19 +24,12 @@ use serde_json::json;
 
 use crate::engine::{Engine, EngineNotice};
 use crate::health;
-use sumpter_admin::diagnostics::{
-    self, DiagnosticCaptureBody, ProviderModelsBody, ProviderModelsQuery,
-};
+use sumpter_admin::diagnostics;
 pub use sumpter_admin::http::validate_config;
 use sumpter_admin::http::{
     JsonPayload, api_error, json_ok, require_json, require_optional_json_object,
 };
-use sumpter_admin::runtime::{
-    self, ProjectStickyBody, RuntimeAnalyticsQuery, RuntimeCleanupPayload, RuntimeEventsQuery,
-    RuntimeExportQuery, RuntimeFacetsQuery, RuntimePagedQuery, RuntimePricingPayload,
-    RuntimeRequestChainQuery, RuntimeRetentionPayload, RuntimeSessionQuery, RuntimeTrendQuery,
-    SessionStickyBody, admin_sse_event, sse_notice_payload,
-};
+use sumpter_admin::runtime::{self, admin_sse_event, sse_notice_payload};
 use sumpter_engine::PlatformNotice;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -327,78 +321,12 @@ pub fn admin_router_with_proxy(engine: Engine, proxy: ProxySupervisor) -> Router
 fn build_admin_router(engine: Engine, proxy: Option<ProxySupervisor>) -> Router {
     let mut router = Router::new()
         .route("/admin/status", get(status))
-        .route("/admin/runtime/summary", get(runtime_summary))
-        .route("/admin/runtime/events", get(runtime_events))
-        .route("/admin/runtime/events/{id}", get(runtime_event_detail))
-        .route("/admin/runtime/request-chain", get(runtime_request_chain))
-        .route("/admin/runtime/analytics", get(runtime_analytics))
-        .route("/admin/runtime/facets", get(runtime_facets))
-        .route("/admin/runtime/trends", get(runtime_trends))
-        .route("/admin/runtime/errors", get(runtime_errors))
-        .route("/admin/runtime/dimensions", get(runtime_dimensions))
-        .route("/admin/runtime/projects", get(runtime_projects))
-        .route("/admin/runtime/sessions", get(runtime_sessions))
-        .route("/admin/runtime/storage", get(runtime_storage))
-        .route(
-            "/admin/runtime/retention",
-            get(runtime_retention).put(runtime_retention_update),
-        )
-        .route(
-            "/admin/runtime/pricing",
-            get(runtime_pricing).put(runtime_pricing_update),
-        )
-        .route("/admin/runtime/pricing/sync", post(runtime_pricing_sync))
-        .route(
-            "/admin/runtime/export/estimate",
-            get(runtime_export_estimate),
-        )
-        .route("/admin/runtime/export", get(runtime_export))
-        .route(
-            "/admin/runtime/session",
-            axum::routing::delete(delete_runtime_session),
-        )
-        .route("/admin/runtime/session/export", get(export_runtime_session))
-        .route(
-            "/admin/runtime/projects/sticky-clear",
-            post(clear_project_sticky),
-        )
-        .route(
-            "/admin/runtime/sessions/sticky-clear",
-            post(clear_runtime_session_sticky),
-        )
-        .route(
-            "/admin/runtime/cleanup/preview",
-            post(runtime_cleanup_preview),
-        )
-        .route("/admin/runtime/cleanup", post(runtime_cleanup))
-        .route("/admin/runtime/reset", post(reset_runtime))
+        .merge(sumpter_admin::routes::shared_admin_routes("/admin", false))
         .route("/admin/runtime/recreate", post(recreate_runtime))
         .route("/admin/reload", post(reload))
         .route("/admin/config", axum::routing::put(save_config))
-        .route(
-            "/admin/provider-models",
-            get(provider_models_get).post(provider_models),
-        )
-        .route(
-            "/admin/model-catalog/status",
-            get(model_catalog_status).post(model_catalog_refresh),
-        )
         .route("/admin/events", get(events))
         .route("/admin/diagnostics", get(diagnostics))
-        .route(
-            "/admin/diagnostic-capture",
-            get(diagnostic_capture)
-                .put(set_diagnostic_capture)
-                .delete(clear_diagnostic_capture),
-        )
-        .route(
-            "/admin/diagnostic-capture/export",
-            get(diagnostic_capture_export),
-        )
-        .route(
-            "/admin/diagnostic-capture/{request_id}",
-            get(diagnostic_capture_detail),
-        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(engine.clone(), guard))
@@ -493,18 +421,6 @@ async fn status(
         "lastError": engine.last_error(),
         "statsWritable": engine.stats_writable(),
     }))
-}
-
-async fn model_catalog_status(State(engine): State<Engine>) -> Response {
-    diagnostics::model_catalog_status(engine.shared()).await
-}
-
-async fn model_catalog_refresh(State(engine): State<Engine>) -> Response {
-    diagnostics::model_catalog_refresh(engine.shared()).await
-}
-
-async fn runtime_summary(State(engine): State<Engine>) -> Response {
-    runtime::runtime_summary(engine.shared()).await
 }
 
 #[derive(Deserialize)]
@@ -669,177 +585,6 @@ async fn reload(
     }
 }
 
-async fn provider_models_get(
-    State(engine): State<Engine>,
-    query: Result<Query<ProviderModelsQuery>, QueryRejection>,
-) -> Response {
-    diagnostics::provider_models_get(engine.shared(), query).await
-}
-
-async fn provider_models(
-    State(engine): State<Engine>,
-    payload: JsonPayload<ProviderModelsBody>,
-) -> Response {
-    diagnostics::provider_models_post(engine.shared(), payload).await
-}
-
-async fn runtime_events(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeEventsQuery>,
-) -> Response {
-    runtime::runtime_events(engine.shared(), query).await
-}
-
-async fn runtime_event_detail(State(engine): State<Engine>, Path(id): Path<String>) -> Response {
-    runtime::runtime_event_detail(engine.shared(), &id).await
-}
-
-async fn runtime_request_chain(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeRequestChainQuery>,
-) -> Response {
-    runtime::runtime_request_chain(engine.shared(), query).await
-}
-
-async fn runtime_facets(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeFacetsQuery>,
-) -> Response {
-    runtime::runtime_facets(engine.shared(), query).await
-}
-
-async fn runtime_trends(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeTrendQuery>,
-) -> Response {
-    runtime::runtime_trends(engine.shared(), query).await
-}
-
-async fn runtime_errors(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimePagedQuery>,
-) -> Response {
-    runtime::runtime_errors(engine.shared(), query).await
-}
-
-async fn runtime_projects(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimePagedQuery>,
-) -> Response {
-    runtime::runtime_projects(engine.shared(), query).await
-}
-
-async fn runtime_sessions(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimePagedQuery>,
-) -> Response {
-    runtime::runtime_sessions(engine.shared(), query).await
-}
-
-async fn runtime_dimensions(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimePagedQuery>,
-) -> Response {
-    runtime::runtime_dimensions(engine.shared(), query).await
-}
-
-async fn runtime_storage(State(engine): State<Engine>) -> Response {
-    runtime::runtime_storage(engine.shared()).await
-}
-
-async fn runtime_retention(State(engine): State<Engine>) -> Response {
-    runtime::runtime_retention(engine.shared()).await
-}
-
-async fn runtime_cleanup_preview(
-    State(engine): State<Engine>,
-    payload: JsonPayload<RuntimeCleanupPayload>,
-) -> Response {
-    runtime::runtime_cleanup_preview(engine.shared(), payload).await
-}
-
-async fn runtime_cleanup(
-    State(engine): State<Engine>,
-    payload: JsonPayload<RuntimeCleanupPayload>,
-) -> Response {
-    runtime::runtime_cleanup(engine.shared(), payload).await
-}
-
-async fn runtime_retention_update(
-    State(engine): State<Engine>,
-    payload: JsonPayload<RuntimeRetentionPayload>,
-) -> Response {
-    runtime::runtime_retention_update(engine.shared(), payload).await
-}
-
-async fn runtime_pricing(State(engine): State<Engine>) -> Response {
-    runtime::runtime_pricing(engine.shared()).await
-}
-
-async fn runtime_pricing_update(
-    State(engine): State<Engine>,
-    payload: JsonPayload<RuntimePricingPayload>,
-) -> Response {
-    runtime::runtime_pricing_update(engine.shared(), payload).await
-}
-
-async fn runtime_pricing_sync(State(engine): State<Engine>) -> Response {
-    runtime::runtime_pricing_sync(engine.shared()).await
-}
-
-async fn runtime_export_estimate(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeExportQuery>,
-) -> Response {
-    runtime::runtime_export_estimate(engine.shared(), query).await
-}
-
-async fn runtime_export(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeExportQuery>,
-) -> Response {
-    runtime::runtime_export(engine.shared(), query).await
-}
-
-async fn runtime_analytics(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeAnalyticsQuery>,
-) -> Response {
-    runtime::runtime_analytics(engine.shared(), query).await
-}
-
-async fn delete_runtime_session(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeSessionQuery>,
-) -> Response {
-    runtime::delete_runtime_session(engine.shared(), query).await
-}
-
-async fn export_runtime_session(
-    State(engine): State<Engine>,
-    Query(query): Query<RuntimeSessionQuery>,
-) -> Response {
-    runtime::export_runtime_session(engine.shared(), query).await
-}
-
-async fn clear_project_sticky(
-    State(engine): State<Engine>,
-    payload: JsonPayload<ProjectStickyBody>,
-) -> Response {
-    runtime::clear_project_sticky(engine.shared(), payload).await
-}
-
-async fn clear_runtime_session_sticky(
-    State(engine): State<Engine>,
-    payload: JsonPayload<SessionStickyBody>,
-) -> Response {
-    runtime::clear_runtime_session_sticky(engine.shared(), payload).await
-}
-
-async fn reset_runtime(State(engine): State<Engine>) -> Response {
-    runtime::reset_runtime(engine.shared()).await
-}
-
 async fn recreate_runtime(
     State(engine): State<Engine>,
     proxy: Option<axum::Extension<ProxySupervisor>>,
@@ -987,6 +732,7 @@ async fn diagnostics(State(engine): State<Engine>) -> Response {
     }))
 }
 
+#[cfg(test)]
 use sumpter_engine::diagnostic_export::DiagnosticCaptureExportQuery;
 #[cfg(test)]
 use sumpter_engine::diagnostic_redaction::{
@@ -1007,46 +753,12 @@ fn diagnostic_test_state(dir: sumpter_core::config_store::ConfigDir) -> Engine {
     )
 }
 
-async fn diagnostic_capture(State(engine): State<Engine>) -> Response {
-    diagnostics::diagnostic_capture(engine.shared()).await
-}
-
-async fn diagnostic_capture_detail(
-    State(engine): State<Engine>,
-    Path(request_id): Path<String>,
-    query: Result<Query<diagnostics::DiagnosticCaptureDetailQuery>, QueryRejection>,
-) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(rejection) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_query",
-                &rejection.to_string(),
-            );
-        }
-    };
-    diagnostics::diagnostic_capture_detail_with_query(engine.shared(), &request_id, query).await
-}
-
-/// 按记录流式编码并使用有界 channel 背压。默认是源数据；只有调用方主动
-/// 选择 `privacy=redacted` 才生成脱敏副本。raw 仍要求显式风险确认。
+#[cfg(test)]
 async fn diagnostic_capture_export(
     State(engine): State<Engine>,
     Query(query): Query<DiagnosticCaptureExportQuery>,
 ) -> Response {
     diagnostics::diagnostic_capture_export(engine.shared(), query).await
-}
-
-async fn set_diagnostic_capture(
-    State(engine): State<Engine>,
-    payload: JsonPayload<DiagnosticCaptureBody>,
-) -> Response {
-    diagnostics::set_diagnostic_capture(engine.shared(), payload).await
-}
-
-async fn clear_diagnostic_capture(State(engine): State<Engine>) -> Response {
-    diagnostics::clear_diagnostic_capture(engine.shared()).await
 }
 
 async fn not_found() -> Response {

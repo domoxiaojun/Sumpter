@@ -943,12 +943,16 @@ fn rewrite_passthrough_model(
     let may_sanitize_responses = matches!(
         kind,
         PassthroughKind::Responses | PassthroughKind::ResponsesCompact
-    ) && (raw
-        .windows(envelope_prefix.len())
-        .any(|window| window == envelope_prefix)
-        || raw
-            .windows(synthetic_prefix.len())
-            .any(|window| window == synthetic_prefix));
+    ) && match parsed_json {
+        Some(value) => sumpter_core::thinking_compat::responses_input_needs_sanitization(value),
+        None => {
+            raw.windows(envelope_prefix.len())
+                .any(|window| window == envelope_prefix)
+                || raw
+                    .windows(synthetic_prefix.len())
+                    .any(|window| window == synthetic_prefix)
+        }
+    };
     if upstream_model.is_empty() && !may_sanitize_responses {
         return raw.clone();
     }

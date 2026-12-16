@@ -4,5 +4,6 @@
 
 pub mod diagnostics;
 pub mod http;
+pub mod routes;
 pub mod runtime;
 pub mod server;

@@ -81,6 +81,8 @@ system 服务的开机启动由管理员通过 `sudo systemctl enable sumpter.se
 | `SUMPTER_ADMIN_PORT` | `57879` |
 | `SUMPTER_ADMIN_PASSWORD_FILE` | 配置目录的 `admin-password` |
 | `SUMPTER_WEB_ROOT` | 自动查找 WebUI；安装器提供正确位置 |
+| `SUMPTER_ANALYTICS_CACHE_TTL_SECONDS` | `0`（实时无缓存；设为 `1..=30` 秒时启用滑动窗口统计/趋势 LRU 结果缓存） |
+| `SUMPTER_ANALYTICS_CACHE_MAX_BYTES` | `33554432`（32 MiB，统计/趋势进程内缓存字节上限，范围 1~512 MiB） |
 
 ## 升级、备份与卸载
 

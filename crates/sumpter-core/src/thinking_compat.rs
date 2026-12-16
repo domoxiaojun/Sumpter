@@ -41,6 +41,31 @@ pub fn is_sumpter_reasoning_envelope(encrypted: &str) -> bool {
         .starts_with(REASONING_ENVELOPE_PREFIX)
 }
 
+/// Quick structural check (without scanning raw JSON bytes) for whether a
+/// parsed Responses payload contains any Sumpter-synthesized reasoning items
+/// (`sumpter.v1.` envelopes or `rs_resp_*` synthetic IDs) that must be stripped
+/// before forwarding to a native OpenAI/Codex upstream.
+pub fn responses_input_needs_sanitization(body: &Value) -> bool {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return false;
+        }
+        obj.get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(is_sumpter_reasoning_envelope)
+            || obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with(SYNTHETIC_REASONING_ID_PREFIX))
+    })
+}
+
 /// Drop gateway-synthesized reasoning items (`sumpter.v1.` envelopes or
 /// `rs_resp_*` synthetic IDs) before sending a Responses payload to a native
 /// OpenAI/Codex upstream so it never rejects unfamiliar `encrypted_content` or

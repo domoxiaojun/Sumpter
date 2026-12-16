@@ -2,8 +2,9 @@ use super::{
     AnalyticsAggregate, Arc, BTreeSet, Connection, HashSet, Inner, KIND_CLIENT, KIND_NOTIFY,
     KIND_UPSTREAM, OpenFlags, Path, PathBuf, RuntimeChange, RuntimeCounters, RuntimeEvent,
     RuntimeSnapshot, SessionMutation, Value, build_project_keys, build_request_endpoints,
-    client_key, dimension_value, json, mark_request_hourly_rollups_dirty, meta_i64, now, params,
-    project_key, refresh_cached_storage, set_meta,
+    client_key, dimension_value, hourly_bucket_start, json, mark_hourly_rollup_bucket,
+    mark_request_hourly_rollups_dirty, meta_i64, now, params, project_key, refresh_cached_storage,
+    set_meta,
 };
 
 pub(super) fn decode_runtime_event(payload: &str) -> crate::database::Result<RuntimeEvent> {
@@ -66,6 +67,18 @@ pub(super) fn delete_session_database(
         return Err(crate::database::Error::QueryReturnedNoRows);
     }
     let mut delete_ids = client_event_ids.clone();
+    {
+        let mut ts_stmt = transaction.prepare(
+            "SELECT timestamp FROM runtime_events
+             WHERE kind=?1 AND session_key=?2 AND is_in_flight=0",
+        )?;
+        let timestamps = ts_stmt
+            .query_map(params![KIND_CLIENT, session_id], |row| row.get::<_, f64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for ts in timestamps {
+            mark_hourly_rollup_bucket(&transaction, hourly_bucket_start(ts))?;
+        }
+    }
     for request_id in &request_ids {
         mark_request_hourly_rollups_dirty(&transaction, request_id)?;
         let mut statement =
@@ -123,6 +136,7 @@ pub(super) fn delete_session_database(
         history_generation,
     )?;
     transaction.commit()?;
+    crate::analytics_cache::invalidate_all();
     {
         let mut state = inner.state.lock().unwrap();
         state

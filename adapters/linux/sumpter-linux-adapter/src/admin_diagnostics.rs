@@ -1,8 +1,10 @@
-use super::{AdminState, JsonPayload, json_ok};
-use axum::extract::{Path, Query, State};
+use super::{AdminState, json_ok};
+#[cfg(test)]
+use axum::extract::Query;
+use axum::extract::State;
 use axum::response::Response;
 use serde_json::json;
-pub(crate) use sumpter_admin::diagnostics::DiagnosticCaptureBody;
+#[cfg(test)]
 use sumpter_engine::diagnostic_export::DiagnosticCaptureExportQuery;
 #[cfg(test)]
 pub(super) use sumpter_engine::diagnostic_export::{
@@ -58,52 +60,10 @@ fn diagnostic_test_state(dir: sumpter_core::config_store::ConfigDir) -> AdminSta
     )
 }
 
-pub(crate) async fn diagnostic_capture(State(state): State<AdminState>) -> Response {
-    sumpter_admin::diagnostics::diagnostic_capture(state.inner.engine.shared()).await
-}
-
-pub(crate) async fn diagnostic_capture_detail(
-    State(state): State<AdminState>,
-    Path(request_id): Path<String>,
-    query: Result<
-        Query<sumpter_admin::diagnostics::DiagnosticCaptureDetailQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(rejection) => {
-            return super::api_error(
-                axum::http::StatusCode::BAD_REQUEST,
-                "invalid_query",
-                &rejection.to_string(),
-            );
-        }
-    };
-    sumpter_admin::diagnostics::diagnostic_capture_detail_with_query(
-        state.inner.engine.shared(),
-        &request_id,
-        query,
-    )
-    .await
-}
-
-/// 全量捕获导出必须走最近一次原子落盘文件的流式响应，不能经过 `json_ok` 或
-/// WebUI 的 `response.text()`，否则会把接近 512 MiB 的正文再次聚合到内存。
-pub(crate) async fn diagnostic_capture_export(
+#[cfg(test)]
+async fn diagnostic_capture_export(
     State(state): State<AdminState>,
     Query(query): Query<DiagnosticCaptureExportQuery>,
 ) -> Response {
     sumpter_admin::diagnostics::diagnostic_capture_export(state.inner.engine.shared(), query).await
-}
-
-pub(crate) async fn set_diagnostic_capture(
-    State(state): State<AdminState>,
-    payload: JsonPayload<DiagnosticCaptureBody>,
-) -> Response {
-    sumpter_admin::diagnostics::set_diagnostic_capture(state.inner.engine.shared(), payload).await
-}
-
-pub(crate) async fn clear_diagnostic_capture(State(state): State<AdminState>) -> Response {
-    sumpter_admin::diagnostics::clear_diagnostic_capture(state.inner.engine.shared()).await
 }

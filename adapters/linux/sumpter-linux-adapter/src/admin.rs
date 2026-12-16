@@ -49,29 +49,18 @@ pub(crate) use autostart_routes::{get_autostart, put_autostart};
 use config_routes::SecretUpdates;
 pub use config_routes::validate_config;
 pub(crate) use config_routes::{
-    PutConfigBody, apply_secrets, config_view, endpoint_secret, get_config, provider_models,
-    provider_models_get, put_config, reload, validate_config_identity,
+    PutConfigBody, apply_secrets, config_view, endpoint_secret, get_config, put_config, reload,
+    validate_config_identity,
 };
+pub(crate) use diagnostics_routes::diagnostics;
 #[cfg(test)]
 use diagnostics_routes::{
     DiagnosticCaptureFormat, parse_diagnostic_capture_format, redact_capture_value,
 };
-pub(crate) use diagnostics_routes::{
-    clear_diagnostic_capture, diagnostic_capture, diagnostic_capture_detail,
-    diagnostic_capture_export, diagnostics, set_diagnostic_capture,
-};
 #[cfg(test)]
 use runtime_routes::RuntimeEventsQuery;
 
-pub(crate) use runtime_routes::{
-    JsonPayload, clear_project_sticky, clear_runtime_session_sticky, delete_runtime_session,
-    export_runtime_session, proxy_start, proxy_stop, recreate_runtime, require_json, reset_runtime,
-    runtime_analytics, runtime_cleanup, runtime_cleanup_preview, runtime_dimensions,
-    runtime_errors, runtime_event_detail, runtime_events, runtime_export, runtime_export_estimate,
-    runtime_facets, runtime_pricing, runtime_pricing_sync, runtime_pricing_update,
-    runtime_projects, runtime_request_chain, runtime_retention, runtime_retention_update,
-    runtime_sessions, runtime_storage, runtime_summary, runtime_trends, status,
-};
+pub(crate) use runtime_routes::{JsonPayload, proxy_start, proxy_stop, require_json, status};
 
 pub const DEFAULT_ADMIN_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ADMIN_PORT: u16 = 57_879;
@@ -407,6 +396,12 @@ pub struct AdminState {
     inner: Arc<AdminInner>,
 }
 
+impl axum::extract::FromRef<AdminState> for sumpter_engine::Engine {
+    fn from_ref(state: &AdminState) -> Self {
+        state.inner.engine.shared().clone()
+    }
+}
+
 impl AdminState {
     pub fn new(
         engine: Engine,
@@ -610,71 +605,16 @@ pub fn admin_router(state: AdminState) -> Router {
         .route("/status", get(status))
         .route("/proxy/start", post(proxy_start))
         .route("/proxy/stop", post(proxy_stop))
-        .route("/runtime/summary", get(runtime_summary))
-        .route("/runtime/events", get(runtime_events))
-        .route("/runtime/events/{id}", get(runtime_event_detail))
-        .route("/runtime/request-chain", get(runtime_request_chain))
-        .route("/runtime/analytics", get(runtime_analytics))
-        .route("/runtime/facets", get(runtime_facets))
-        .route("/runtime/trends", get(runtime_trends))
-        .route("/runtime/errors", get(runtime_errors))
-        .route("/runtime/dimensions", get(runtime_dimensions))
-        .route("/runtime/projects", get(runtime_projects))
-        .route("/runtime/sessions", get(runtime_sessions))
-        .route("/runtime/storage", get(runtime_storage))
-        .route(
-            "/runtime/retention",
-            get(runtime_retention).put(runtime_retention_update),
-        )
-        .route(
-            "/runtime/pricing",
-            get(runtime_pricing).put(runtime_pricing_update),
-        )
-        .route("/runtime/pricing/sync", post(runtime_pricing_sync))
-        .route("/runtime/export/estimate", get(runtime_export_estimate))
-        .route("/runtime/export", get(runtime_export))
-        .route(
-            "/runtime/session",
-            axum::routing::delete(delete_runtime_session),
-        )
-        .route("/runtime/session/export", get(export_runtime_session))
-        .route("/runtime/projects/sticky-clear", post(clear_project_sticky))
-        .route(
-            "/runtime/sessions/sticky-clear",
-            post(clear_runtime_session_sticky),
-        )
-        .route("/runtime/cleanup/preview", post(runtime_cleanup_preview))
-        .route("/runtime/cleanup", post(runtime_cleanup))
-        .route("/runtime/reset", post(reset_runtime))
-        .route("/runtime/recreate", post(recreate_runtime))
+        .merge(sumpter_admin::routes::shared_admin_routes("", true))
         .route("/events", get(events))
         .route("/config", get(get_config).put(put_config))
         .route("/reload", post(reload))
-        .route(
-            "/provider-models",
-            get(provider_models_get).post(provider_models),
-        )
-        .route(
-            "/model-catalog/status",
-            get(model_catalog_status).post(model_catalog_refresh),
-        )
         .route("/endpoint-secret", get(endpoint_secret))
         .route(
             "/inbound-token-secret",
             post(config_routes::inbound_token_secret),
         )
         .route("/diagnostics", get(diagnostics))
-        .route(
-            "/diagnostic-capture",
-            get(diagnostic_capture)
-                .put(set_diagnostic_capture)
-                .delete(clear_diagnostic_capture),
-        )
-        .route("/diagnostic-capture/export", get(diagnostic_capture_export))
-        .route(
-            "/diagnostic-capture/{request_id}",
-            get(diagnostic_capture_detail),
-        )
         .route("/autostart", get(get_autostart).put(put_autostart))
         .route("/auth/logout", post(auth_logout))
         .route(
@@ -807,14 +747,6 @@ pub(crate) async fn events(
         }
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-async fn model_catalog_status(State(state): State<AdminState>) -> Response {
-    sumpter_admin::diagnostics::model_catalog_status(state.inner.engine.shared()).await
-}
-
-async fn model_catalog_refresh(State(state): State<AdminState>) -> Response {
-    sumpter_admin::diagnostics::model_catalog_refresh(state.inner.engine.shared()).await
 }
 
 pub(crate) async fn autostart_status(scope: SystemdScope) -> Value {

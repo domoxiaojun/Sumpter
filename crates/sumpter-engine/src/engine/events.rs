@@ -166,6 +166,7 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     pub(super) fn record_event(&self, mut event: RuntimeEvent) {
+        let _event_timer = super::performance::StageTimer::new("event_record", 0);
         apply_current_request_context(&mut event);
         let _runtime_write = self.inner.runtime_write.lock().unwrap();
         event.refresh_cache_read();

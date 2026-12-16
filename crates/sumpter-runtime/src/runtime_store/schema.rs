@@ -80,7 +80,8 @@ pub(super) fn setup_connection_with_preflight(
         let tx = connection.transaction()?;
         let hourly_rollup_meta_exists = meta_i64(&tx, "hourly_rollup_complete")?.is_some();
         let output_generation_ready = meta_i64(&tx, "output_generation_rollup")? == Some(3);
-        let rollup_labels_ready = meta_i64(&tx, "rollup_accounting_labels")? == Some(1);
+        let rollup_labels_ready = meta_i64(&tx, "rollup_accounting_labels")? == Some(1)
+            && meta_i64(&tx, "rollup_cache_stats")? == Some(1);
         let pricing_matcher_ready = meta_i64(&tx, "pricing_matcher_rollup")?
             == Some(crate::pricing_matcher::PRICING_MATCHER_VERSION);
         let unprojected_exists = tx.query_row(
@@ -193,6 +194,7 @@ pub(super) fn setup_connection_with_preflight(
         set_meta(&tx, "schema_version", SCHEMA_VERSION)?;
         set_meta(&tx, "output_generation_rollup", 3)?;
         set_meta(&tx, "rollup_accounting_labels", 1)?;
+        set_meta(&tx, "rollup_cache_stats", 1)?;
         set_meta(
             &tx,
             "pricing_matcher_rollup",
@@ -249,6 +251,30 @@ fn ensure_output_generation_columns(connection: &Connection) -> crate::database:
         (
             "token_accounting_quality",
             "ALTER TABLE runtime_hourly_rollups ADD COLUMN token_accounting_quality TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "cache_stat_hit_requests",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN cache_stat_hit_requests INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cache_stat_miss_requests",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN cache_stat_miss_requests INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cache_stat_unknown_requests",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN cache_stat_unknown_requests INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cache_stat_pending_requests",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN cache_stat_pending_requests INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cache_stat_not_applicable_requests",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN cache_stat_not_applicable_requests INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "cache_stat_applicability_unknown_requests",
+            "ALTER TABLE runtime_hourly_rollups ADD COLUMN cache_stat_applicability_unknown_requests INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if !columns.contains(name) {
@@ -719,6 +745,12 @@ pub(super) struct HourlyRollupAccumulator {
     output_generation_requests: i64,
     token_accounting_semantics: Option<String>,
     token_accounting_quality: Option<String>,
+    cache_stat_hit_requests: i64,
+    cache_stat_miss_requests: i64,
+    cache_stat_unknown_requests: i64,
+    cache_stat_pending_requests: i64,
+    cache_stat_not_applicable_requests: i64,
+    cache_stat_applicability_unknown_requests: i64,
 }
 
 #[cfg(test)]
@@ -948,7 +980,8 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
                     input_tokens,output_tokens,cache_read_input_tokens,
                     cache_creation_input_tokens,reasoning_tokens,uncached_input_tokens,
                     processed_input_tokens,processed_total_tokens,
-                    token_accounting_semantics,token_accounting_quality,endpoint_id,timestamp,effective_model,output_span_ms,upstream_model,COALESCE(output_speed_tokens, output_tokens)
+                    token_accounting_semantics,token_accounting_quality,endpoint_id,timestamp,effective_model,output_span_ms,upstream_model,COALESCE(output_speed_tokens, output_tokens),
+                    phase,cache_read_state,cache_read_reason
              FROM runtime_events
              WHERE projection_version=?1 AND is_in_flight=0 AND kind IN ('client','upstream')
                AND timestamp>=?2 AND timestamp<?3
@@ -978,6 +1011,38 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
                 continue;
             }
             accumulator.client_requests = accumulator.client_requests.saturating_add(1);
+            if row.get::<_, Option<String>>(26)?.as_deref() == Some("completed") {
+                match row.get::<_, Option<String>>(27)?.as_deref() {
+                    Some("hit") => {
+                        accumulator.cache_stat_hit_requests =
+                            accumulator.cache_stat_hit_requests.saturating_add(1);
+                    }
+                    Some("miss") => {
+                        accumulator.cache_stat_miss_requests =
+                            accumulator.cache_stat_miss_requests.saturating_add(1);
+                    }
+                    Some("pending") => {
+                        accumulator.cache_stat_pending_requests =
+                            accumulator.cache_stat_pending_requests.saturating_add(1);
+                    }
+                    Some("not_applicable") => {
+                        accumulator.cache_stat_not_applicable_requests = accumulator
+                            .cache_stat_not_applicable_requests
+                            .saturating_add(1);
+                    }
+                    _ => match row.get::<_, Option<String>>(28)?.as_deref() {
+                        None | Some("unknown_applicability") => {
+                            accumulator.cache_stat_applicability_unknown_requests = accumulator
+                                .cache_stat_applicability_unknown_requests
+                                .saturating_add(1);
+                        }
+                        Some(_) => {
+                            accumulator.cache_stat_unknown_requests =
+                                accumulator.cache_stat_unknown_requests.saturating_add(1);
+                        }
+                    },
+                }
+            }
             let outcome = row.get::<_, Option<String>>(2)?;
             match outcome.as_deref() {
                 Some("succeeded") => {
@@ -1204,12 +1269,15 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
                 cost_accounting_complete_requests,cost_unknown_accounting_requests,
                 cost_numerator,cost_priced_requests,cost_unpriced_requests,cost_unknown_requests,
                 cost_price_revision,output_generation_tokens,output_generation_ms,
-                output_generation_requests,token_accounting_semantics,token_accounting_quality,updated_at
+                output_generation_requests,token_accounting_semantics,token_accounting_quality,
+                cache_stat_hit_requests,cache_stat_miss_requests,cache_stat_unknown_requests,
+                cache_stat_pending_requests,cache_stat_not_applicable_requests,
+                cache_stat_applicability_unknown_requests,updated_at
              ) VALUES(
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
                 ?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,
                 ?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,
-                ?48,?49,?50,?51,?52,?53,?54,?55,?56,?57)",
+                ?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63)",
             params![
                 bucket_start,
                 bucket_end,
@@ -1269,6 +1337,12 @@ pub(super) fn rebuild_hourly_rollup_bucket_with_prices(
                 accumulator.output_generation_requests,
                 accumulator.token_accounting_semantics.unwrap_or_default(),
                 accumulator.token_accounting_quality.unwrap_or_default(),
+                accumulator.cache_stat_hit_requests,
+                accumulator.cache_stat_miss_requests,
+                accumulator.cache_stat_unknown_requests,
+                accumulator.cache_stat_pending_requests,
+                accumulator.cache_stat_not_applicable_requests,
+                accumulator.cache_stat_applicability_unknown_requests,
                 now(),
             ],
         )?;
@@ -1433,6 +1507,10 @@ pub(super) fn advance_projection_indexes(connection: &Connection) -> crate::data
         (
             "runtime_events_failure_time_v2",
             "CREATE INDEX runtime_events_failure_time_v2 ON runtime_events(failure_kind,failure_phase,timestamp DESC,seq DESC) WHERE is_in_flight=0 AND outcome='failed'",
+        ),
+        (
+            "runtime_events_kind_time_seq_v2",
+            "CREATE INDEX runtime_events_kind_time_seq_v2 ON runtime_events(kind,timestamp ASC,seq ASC) WHERE is_in_flight=0",
         ),
     ];
     for (name, sql) in indexes {

@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, HttpBody};
-use axum::extract::WebSocketUpgrade;
-use axum::http::{Request, StatusCode};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use futures_util::StreamExt;
 use sumpter_core::access;
 use sumpter_engine::Engine;
+use sumpter_engine::engine::inbound::is_realtime_websocket_path;
 use sumpter_engine::inbound_tls;
 use tokio_util::sync::CancellationToken;
 
@@ -208,6 +210,83 @@ pub fn bind_address(host: &str, port: u16) -> SocketAddr {
         trimmed.parse().unwrap_or(IpAddr::from([127, 0, 0, 1]))
     };
     SocketAddr::new(ip, port)
+}
+
+/// 共享入站数据面 Router：全路径委托引擎处理，仅 GET Realtime/Live 升级走原生 WebSocket。
+pub fn proxy_router(engine: Engine) -> Router {
+    Router::new()
+        .fallback(dispatch_proxy_request)
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(engine)
+}
+
+/// 绑定并启动共享代理数据面（自动协商可选入站 HTTPS listener）。
+pub async fn serve_proxy_engine(
+    engine: Engine,
+    address: SocketAddr,
+) -> std::io::Result<(SocketAddr, ServerHandle)> {
+    let https = inbound_tls::prepare_https(address, &engine.config().listener)?;
+    let listeners = inbound_tls::bind_proxy_listeners(address, https).await?;
+    let (local, _) = listeners.addresses()?;
+    Ok((local, serve_bound_proxy(proxy_router(engine), listeners)))
+}
+
+async fn dispatch_proxy_request(
+    State(engine): State<Engine>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    request: Request<Body>,
+) -> Response {
+    let pairs = sumpter_engine::engine::inbound::header_pairs(&headers);
+    let remote_ip = Some(remote.ip());
+    // RFC 6455 upgrades are GET requests. A POST Live/Realtime bootstrap may
+    // carry upgrade-like headers from an intermediary, but it must retain its
+    // HTTP method and reach the engine's bootstrap path.
+    if request.method() == Method::GET
+        && is_realtime_websocket_path(uri.path())
+        && let Ok(upgrade) = upgrade
+    {
+        let (websocket_guard, graceful_shutdown, force_shutdown) =
+            track_websocket_shutdown_pair(&request);
+        let path_and_query = sumpter_engine::engine::inbound::path_and_query(&uri);
+        if !engine.authorize_realtime_websocket(remote_ip, &pairs) {
+            return reject_websocket_auth(&engine, remote_ip, &path_and_query, &pairs);
+        }
+        let prepared = match engine
+            .prepare_realtime_websocket(remote_ip, &path_and_query, &pairs)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return sumpter_engine::engine::websocket_prepare_error_response(&error);
+            }
+        };
+        let upgrade = select_websocket_protocol(upgrade, &pairs)
+            .max_frame_size(prepared.max_frame_bytes())
+            .max_message_size(prepared.max_message_bytes());
+        let ws_engine = engine.clone();
+        return upgrade.on_upgrade(move |socket| async move {
+            let _guard = websocket_guard;
+            ws_engine
+                .handle_prepared_websocket_with_graceful_shutdown(
+                    socket,
+                    remote_ip,
+                    prepared,
+                    graceful_shutdown,
+                    force_shutdown,
+                )
+                .await;
+        });
+    }
+
+    let method = request.method().as_str().to_string();
+    let path_and_query = sumpter_engine::engine::inbound::path_and_query(&uri);
+    let body = request.into_body();
+    engine
+        .handle_request(remote_ip, &method, &path_and_query, pairs, body)
+        .await
 }
 
 /// 通用 Router 监听(admin listener 复用)。

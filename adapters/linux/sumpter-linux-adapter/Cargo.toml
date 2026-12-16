@@ -16,8 +16,6 @@ axum = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }
-reqwest = { workspace = true }
-tracing = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 argon2 = { workspace = true }
@@ -28,6 +26,6 @@ tower-http = { workspace = true }
 [dev-dependencies]
 flate2 = "1"
 http = { workspace = true }
-hyper = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }

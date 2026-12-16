@@ -20,21 +20,57 @@ impl Engine {
         &self,
         query: &TrendQuery,
     ) -> Result<Value, RuntimeQueryError> {
+        self.runtime_trends_cached_async("", "", query, false, false)
+            .await
+    }
+    pub async fn runtime_trends_cached_async(
+        &self,
+        range_label: &str,
+        granularity_label: &str,
+        query: &TrendQuery,
+        rolling: bool,
+        force_refresh: bool,
+    ) -> Result<Value, RuntimeQueryError> {
         let path = self.runtime_query_path()?.to_path_buf();
         let mut query = query.clone();
         query.filter = self.identity_filter(&query.filter);
         let aliases = query.filter.reporting_aliases.clone();
-        let value = runtime_query::asynchronous::trends(path, query).await?;
+        let value = sumpter_runtime::analytics_cache::cached_trends(
+            path,
+            range_label.to_owned(),
+            granularity_label.to_owned(),
+            query,
+            rolling,
+            force_refresh,
+        )
+        .await?;
         Self::identity_query_value_with_aliases(value, &aliases)
     }
     pub async fn runtime_facets_async(
         &self,
         filter: &RuntimeFilter,
     ) -> Result<Value, RuntimeQueryError> {
+        self.runtime_facets_cached_async("", filter, false, false)
+            .await
+    }
+    pub async fn runtime_facets_cached_async(
+        &self,
+        range_label: &str,
+        filter: &RuntimeFilter,
+        rolling: bool,
+        force_refresh: bool,
+    ) -> Result<Value, RuntimeQueryError> {
         let path = self.runtime_query_path()?.to_path_buf();
         let filter = self.identity_filter(filter);
         let aliases = filter.reporting_aliases.clone();
-        let value = runtime_query::asynchronous::facets(path, filter).await?;
+        let value = sumpter_runtime::analytics_cache::cached_facets(
+            path,
+            range_label.to_owned(),
+            filter,
+            rolling,
+            force_refresh,
+        )
+        .await?;
         Self::identity_query_value_with_aliases(value, &aliases)
     }
     pub async fn runtime_error_groups_async(
@@ -163,14 +199,27 @@ impl Engine {
         filter: &AnalyticsFilter,
         diagnostics_only: bool,
     ) -> Result<Value, String> {
+        self.runtime_analytics_view_cached_async(range, filter, diagnostics_only, false, false)
+            .await
+    }
+    pub async fn runtime_analytics_view_cached_async(
+        &self,
+        range: &str,
+        filter: &AnalyticsFilter,
+        diagnostics_only: bool,
+        rolling: bool,
+        force_refresh: bool,
+    ) -> Result<Value, String> {
         if let Some(store) = self.inner.runtime_store.get() {
             let filter = self.identity_filter(&filter.normalized().to_runtime_filter());
             let aliases = filter.reporting_aliases.clone();
-            return runtime_query::asynchronous::analytics_view(
+            return sumpter_runtime::analytics_cache::cached_analytics_view(
                 store.database_path().to_path_buf(),
                 range.to_owned(),
                 filter,
                 diagnostics_only,
+                rolling,
+                force_refresh,
             )
             .await
             .map_err(|error| error.to_string())

@@ -184,8 +184,8 @@ impl StreamTrait for Session {
 const MAX_READ_POOL_PATHS: usize = 8;
 const MAX_READ_POOL_CONNS_PER_PATH: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -196,7 +196,7 @@ struct FileIdentity {
     modified_nanos: u128,
 }
 
-fn file_identity(path: &Path) -> Option<FileIdentity> {
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     {
@@ -548,6 +548,12 @@ impl OpenFlags {
 }
 
 impl Connection {
+    pub(crate) fn pool_identity(&self) -> Option<(PathBuf, FileIdentity, u64)> {
+        self.read_pool_meta
+            .as_ref()
+            .map(|meta| (meta.key.clone(), meta.identity, meta.epoch))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::connect(path.as_ref(), false, false)
     }
@@ -737,6 +743,7 @@ impl Connection {
                 cancel_slot: self.cancel_slot.clone(),
                 read_pool_meta: None,
             },
+            pool_identity: self.pool_identity(),
             parent: PhantomData,
         })
     }
@@ -818,7 +825,13 @@ pub enum TransactionBehavior {
 }
 pub struct Transaction<'a> {
     connection: Connection,
+    pool_identity: Option<(PathBuf, FileIdentity, u64)>,
     parent: PhantomData<&'a mut Connection>,
+}
+impl Transaction<'_> {
+    pub(crate) fn pool_identity(&self) -> Option<&(PathBuf, FileIdentity, u64)> {
+        self.pool_identity.as_ref()
+    }
 }
 impl Deref for Transaction<'_> {
     type Target = Connection;
