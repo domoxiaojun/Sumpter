@@ -62,7 +62,7 @@ WebSocket 在连接上游前申请共享连接配额，超额返回 429 + Retry-
 
 responseWaitTimeoutSeconds 可设为 0–86400 秒，默认 0 禁用。显式开启后，从路由完成开始转发计时，排队、上游连接与响应头等待、错误正文探测、退避和 Responses 缓冲共用截止；到时取消未完成工作，返回本地 HTTP 504，failureKind=response_wait_timeout、timeoutMS=配置值，不冒充上游 504 或客户端取消。提交客户端响应后解除这个截止，正常长回答不截断；WebSocket 不受影响。
 
-retry.responseTimeoutSeconds 则是每次上游请求的响应头超时，超时后仍按重试策略继续；retry.maxRetryDurationSeconds 只在重试边界检查，不强制截断正在等待的尝试。显式选择无限循环时，将 maxDeferredRounds、maxRetryDurationSeconds、maxTotalAttempts、responseWaitTimeoutSeconds 和 maxConsecutiveNoResponse 均设为 0。显式正值限制仍会结束重试；客户端关闭连接也会终止当前工作。
+retry.responseTimeoutSeconds 则是每次上游请求的响应头超时，超时后仍按重试策略继续；retry.maxRetryDurationSeconds 只在重试边界检查，不强制截断正在等待的尝试。显式选择无限循环时，将 maxDeferredRounds、maxRetryDurationSeconds、maxTotalAttempts、responseWaitTimeoutSeconds 和 maxConsecutiveNoResponse 均设为 0。显式正值限制仍会结束重试（但一轮全部为 429/503 时，正数 maxRetryDurationSeconds 优先于 maxDeferredRounds）；客户端关闭连接也会终止当前工作。
 
 HTTP 请求处理或响应体提前释放记为 client_disconnected，保留 499 和 cancelled 计数兼容性，两端显示“连接中断（原因未确定）”。它不能证明用户主动取消，也可能来自客户端超时/自动重试、连接丢失或服务取消；旧 client_cancelled 记录不迁移、不删除。
 
@@ -83,6 +83,8 @@ HTTP 请求处理或响应体提前释放记为 client_disconnected，保留 499
 仅识别可确认的结构化错误用于诊断：insufficient_quota、billing_hard_limit_reached、Google 日额度等仍按 429/503 的首响应前重试策略留在代理内部，不向客户端透传中间错误；已知 invalid_api_key / authentication_error / invalid_grant 与模型不支持仍停止同入口重试。无法确认的错误保持原状态码策略。Codex Live 的既有鉴权隔离和有界 bootstrap 行为保留。
 
 Retry-After、retry-after-ms 和 Google RetryInfo 统一取有效等待提示，并加正向抖动。等待仍受既有 300 秒提示上限和请求重试预算约束；超大提示不会导致等待数小时。总尝试预算只统计单个入站请求内 Sumpter 的尝试；连续无响应保护可跨客户端重发，但都不能控制 CPA 在一次上游连接内部的重试。
+
+当某一轮的全部失败都是 429/503 且设置了正数 `maxRetryDurationSeconds` 时，跨轮重试以时长闸为准而非 `maxDeferredRounds`，同轮已返回 429 的入口不再由 `sessionStickyRetries` 重复尝试；预算耗尽后才把最终 429 返回客户端。
 
 Responses SSE 仅在 retry.maxStreamErrorRetries > 0 或 retry.failoverOnStreamError=true 时启用保护。background 请求和压缩流不进入这条回放缓冲路径。
 

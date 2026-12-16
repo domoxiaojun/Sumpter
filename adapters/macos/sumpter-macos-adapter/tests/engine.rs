@@ -846,6 +846,183 @@ async fn deferred_rounds_retry_without_passthrough_until_duration_gate() {
     assert_eq!(runtime.client_requests, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn rate_limit_rounds_continue_past_deferred_cap_until_duration_budget() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 30.0;
+    config.retry.session_sticky_retries = 2;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..128 {
+        for host in ["a.example.com", "b.example.com"] {
+            fake.push(
+                host,
+                Outcome::Status {
+                    status: 429,
+                    headers: vec![],
+                    chunks: vec![],
+                },
+            );
+        }
+    }
+    let header = session_header(&stable_session("rate-limit-duration-budget"));
+    let (status, resp) = call(&engine, loopback(), "/v1/messages", header, body()).await;
+    assert_eq!(status, 429);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resp).unwrap()["error"],
+        "upstream_retryable_status"
+    );
+    let attempts = fake.requests().len();
+    assert!(
+        attempts > 6,
+        "429 限流轮应由时长闸而非 maxDeferredRounds=3 终止,实际 {attempts}"
+    );
+    // 同轮已 429 的入口不再被粘性重试立即重复命中:每轮每个入口至多一次。
+    assert!(attempts <= 20, "限流等待不应退化成高频风暴,实际 {attempts}");
+    let runtime = runtime_of(&engine).await;
+    assert_eq!(runtime.client_requests, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_deferred_cap_still_applies_without_duration_budget() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 0.0;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..64 {
+        for host in ["a.example.com", "b.example.com"] {
+            fake.push(
+                host,
+                Outcome::Status {
+                    status: 429,
+                    headers: vec![],
+                    chunks: vec![],
+                },
+            );
+        }
+    }
+    let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
+    assert_eq!(status, 429);
+    assert_eq!(fake.requests().len(), 6, "时长闸为 0 时轮数上限仍是硬闸");
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_rate_limit_and_transport_failure_keeps_deferred_cap() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 30.0;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..64 {
+        fake.push(
+            "a.example.com",
+            Outcome::Status {
+                status: 429,
+                headers: vec![],
+                chunks: vec![],
+            },
+        );
+        fake.push("b.example.com", Outcome::Error("connection reset".into()));
+    }
+    let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
+    assert_ne!(status, 200);
+    assert_eq!(fake.requests().len(), 6, "混合连接错误时仍由轮数上限终止");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_recovers_after_deferred_round_cap_with_duration_budget() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 30.0;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..3 {
+        for host in ["a.example.com", "b.example.com"] {
+            fake.push(
+                host,
+                Outcome::Status {
+                    status: 429,
+                    headers: vec![],
+                    chunks: vec![],
+                },
+            );
+        }
+    }
+    fake.push("a.example.com", sse_ok(&["data: {\"ok\":1}\n\n"]));
+    fake.push("b.example.com", sse_ok(&["data: {\"ok\":1}\n\n"]));
+    let (status, resp) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&resp).contains("ok"));
+    assert_eq!(fake.requests().len(), 7, "第 4 轮恢复应发生在 3 轮上限之后");
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_429_and_503_rounds_use_duration_budget() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 30.0;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..128 {
+        fake.push(
+            "a.example.com",
+            Outcome::Status {
+                status: 429,
+                headers: vec![],
+                chunks: vec![],
+            },
+        );
+        fake.push(
+            "b.example.com",
+            Outcome::Status {
+                status: 503,
+                headers: vec![],
+                chunks: vec![],
+            },
+        );
+    }
+    let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
+    assert_eq!(status, 503);
+    let attempts = fake.requests().len();
+    assert!(
+        attempts > 6,
+        "429/503 混合限流轮也应由时长闸终止,实际 {attempts}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_total_attempts_still_caps_rate_limit_retries() {
+    let fake = FakeTransport::new();
+    fake.set_delay(Duration::from_millis(2));
+    let mut config = two_endpoint_config();
+    config.retry.max_deferred_rounds = 3;
+    config.retry.max_retry_duration_seconds = 30.0;
+    config.request_policy.max_total_attempts = 4;
+    let engine = engine_with(config, fake.clone());
+    for _ in 0..64 {
+        for host in ["a.example.com", "b.example.com"] {
+            fake.push(
+                host,
+                Outcome::Status {
+                    status: 429,
+                    headers: vec![],
+                    chunks: vec![],
+                },
+            );
+        }
+    }
+    let (status, _) = call(&engine, loopback(), "/v1/messages", vec![], body()).await;
+    assert_eq!(status, 429);
+    assert_eq!(fake.requests().len(), 4, "maxTotalAttempts 仍是独立硬上限");
+}
+
 #[tokio::test]
 async fn deferred_round_recovers_on_second_round() {
     let fake = FakeTransport::new();

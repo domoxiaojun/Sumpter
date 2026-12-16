@@ -185,6 +185,9 @@ struct RoundState {
     min_429_retry_after_seconds: Option<f64>,
     /// 本轮是否存在非超长冷却 429 的失败（如短冷却 429、503 或连接错误）。
     had_non_far_429_failure: bool,
+    /// 本轮是否存在 429/503 之外的失败（连接错误、5xx、本地拒绝等）。
+    /// 仅当本轮全部失败都是可延迟的上游限流/暂不可用时，时长闸才接管轮数限制。
+    had_non_rate_limit_failure: bool,
     /// 最后一次真实失败决定最终 API 反馈；不能让较早的 HTTP 502 覆盖随后发生的
     /// DNS/TCP/TLS 失败，也不能把本地传输错误冒充成“上游返回 502”。
     last_failure: Option<FailureInfo>,
@@ -204,6 +207,9 @@ impl RoundState {
     }
 
     fn note_failure(&mut self, status: Option<u16>, retry_after: Option<f64>) {
+        if !matches!(status, Some(429 | 503)) {
+            self.had_non_rate_limit_failure = true;
+        }
         if status == Some(429)
             && let Some(seconds) = retry_after
             && seconds.is_finite()
@@ -1642,8 +1648,11 @@ impl Engine {
                 retry_after_seconds: None,
                 min_429_retry_after_seconds: None,
                 had_non_far_429_failure: false,
+                had_non_rate_limit_failure: false,
                 last_failure: None,
             };
+            // 本轮已返回 429 的入口:同轮内不再由粘性重试重复命中,等本轮退避后下一轮再试。
+            let mut rate_limited_endpoints: HashSet<String> = HashSet::new();
 
             let mut endpoint_index = 0usize;
             let mut sticky_retry_number = 0i64;
@@ -1673,12 +1682,13 @@ impl Engine {
                         .iter()
                         .take(round_sticky_endpoint_count)
                         .any(|endpoint| {
-                            !is_endpoint_excluded(
-                                &endpoint.endpoint_id,
-                                &exhausted_stream_endpoints,
-                                &no_response_blocked_endpoints,
-                                &ineligible_endpoints,
-                            )
+                            !rate_limited_endpoints.contains(&endpoint.endpoint_id)
+                                && !is_endpoint_excluded(
+                                    &endpoint.endpoint_id,
+                                    &exhausted_stream_endpoints,
+                                    &no_response_blocked_endpoints,
+                                    &ineligible_endpoints,
+                                )
                         })
                 {
                     sticky_retry_number += 1;
@@ -1702,6 +1712,7 @@ impl Engine {
                         ((endpoint_index + 1)..round_ordered.len()).find(|index| {
                             let candidate = &round_ordered[*index];
                             candidate.scheduling_group() == current.scheduling_group()
+                                && !rate_limited_endpoints.contains(&candidate.endpoint_id)
                                 && !is_endpoint_excluded(
                                     &candidate.endpoint_id,
                                     &exhausted_stream_endpoints,
@@ -1724,12 +1735,14 @@ impl Engine {
                 }
                 let endpoint = &round_ordered[endpoint_index];
                 endpoint_index += 1;
-                if is_endpoint_excluded(
-                    &endpoint.endpoint_id,
-                    &exhausted_stream_endpoints,
-                    &no_response_blocked_endpoints,
-                    &ineligible_endpoints,
-                ) {
+                if rate_limited_endpoints.contains(&endpoint.endpoint_id)
+                    || is_endpoint_excluded(
+                        &endpoint.endpoint_id,
+                        &exhausted_stream_endpoints,
+                        &no_response_blocked_endpoints,
+                        &ineligible_endpoints,
+                    )
+                {
                     continue;
                 }
                 // client 完成事件只有一个协议三元组：尚未 accepted 时记录最后一个
@@ -2535,6 +2548,13 @@ impl Engine {
 
                 if attempt.is_none() {
                     self.unregister_live_telemetry(&request_id);
+                    if round_state
+                        .last_failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.upstream_status_code == Some(429))
+                    {
+                        rate_limited_endpoints.insert(endpoint.endpoint_id.clone());
+                    }
                 }
                 if let Some(response) = attempt {
                     // accepted:头未回写前的重试机会到此为止。
@@ -2630,12 +2650,13 @@ impl Engine {
                         .iter()
                         .take(round_sticky_endpoint_count)
                         .any(|endpoint| {
-                            !is_endpoint_excluded(
-                                &endpoint.endpoint_id,
-                                &exhausted_stream_endpoints,
-                                &no_response_blocked_endpoints,
-                                &ineligible_endpoints,
-                            )
+                            !rate_limited_endpoints.contains(&endpoint.endpoint_id)
+                                && !is_endpoint_excluded(
+                                    &endpoint.endpoint_id,
+                                    &exhausted_stream_endpoints,
+                                    &no_response_blocked_endpoints,
+                                    &ineligible_endpoints,
+                                )
                         })
                 {
                     sticky_retry_number += 1;
@@ -2659,6 +2680,15 @@ impl Engine {
             // been exhausted.  Allowing the ordinary `maxDeferredRounds: 0`
             // default here would turn a dead voice Provider into an endless
             // sequence of retries, leaving the client waiting forever.
+            // 整轮结果全部是 429/503（上游限流或暂时不可用）且配置了正的时长闸时，
+            // 由时长闸而非轮数上限决定何时停止:轮数上限只是廉价轮询次数,
+            // 不能让 3 轮在数秒内耗尽本应持续数分钟的限流等待,
+            // 否则把 429 提前透传给客户端,客户端会立刻自行重试并烧完重试次数。
+            let rate_limit_only_round =
+                round_state.retryable_failures > 0 && !round_state.had_non_rate_limit_failure;
+            let rounds_gate_open = retry.max_deferred_rounds <= 0
+                || round < retry.max_deferred_rounds
+                || (rate_limit_only_round && retry.max_retry_duration_seconds > 0.0);
             let retry_allowed = (request_replay_safe
                 || is_pre_execution_rejection(round_state.last_failure.as_ref()))
                 && !realtime_request
@@ -2673,7 +2703,7 @@ impl Engine {
                     )
                 })
                 && round_state.retryable_failures > 0
-                && (retry.max_deferred_rounds <= 0 || round < retry.max_deferred_rounds)
+                && rounds_gate_open
                 && (retry.max_retry_duration_seconds <= 0.0
                     || forward_started.elapsed().as_secs_f64() < retry.max_retry_duration_seconds);
             if retry_allowed {
