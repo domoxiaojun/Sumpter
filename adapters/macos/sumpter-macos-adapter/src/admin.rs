@@ -774,6 +774,7 @@ mod tests {
 
     use super::*;
     use serde_json::Value;
+    use sumpter_admin::runtime::RuntimeEventsQuery;
     use sumpter_core::config::AppConfig;
     use sumpter_core::config_store::ConfigDir;
     use sumpter_core::events::ClientKind;
