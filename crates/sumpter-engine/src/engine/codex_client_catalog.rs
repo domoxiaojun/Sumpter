@@ -254,6 +254,15 @@ fn build_codex_models_with_templates(
         if let Some(object) = entry.as_object_mut() {
             object.insert("slug".into(), json!(model.id));
             object.remove("cpa_capabilities");
+            // API availability describes the local route. A template can describe
+            // a ChatGPT-only model even when Sumpter exposes it through Responses.
+            if !is_codex_chat_model(&model.capabilities) {
+                object.insert("visibility".into(), json!("hide"));
+                object.insert("supported_in_api".into(), json!(false));
+            } else if !from_template || object.get("visibility").is_none_or(|v| v == "list") {
+                object.insert("visibility".into(), json!("list"));
+                object.insert("supported_in_api".into(), json!(true));
+            }
             if !from_template {
                 if model.metadata.canonical_id == "gpt-6.3-astra" {
                     // Match the CPA template's priority while our template feed lacks this model.
@@ -268,11 +277,6 @@ fn build_codex_models_with_templates(
                     json!({"web_search": model.metadata.supports_web_search == Some(true)}),
                 );
             }
-        }
-        if !is_codex_chat_model(&model.capabilities)
-            && let Some(object) = entry.as_object_mut()
-        {
-            object.insert("visibility".into(), json!("hide"));
         }
         sanitize_reasoning_levels(&mut entry, client_version);
         result.push(entry);
@@ -345,6 +349,16 @@ fn compact_fallback_template(template: &Value) -> Value {
     let Some(object) = entry.as_object_mut() else {
         return entry;
     };
+    // These restrictions belong to the donor model, not to unrelated routes.
+    for field in [
+        "available_in_plans",
+        "available_access_programs",
+        "allow_only_chatgpt_workspace_executor",
+        "allow_only_codex_cloud_agent_orchestrator",
+        "minimal_client_version",
+    ] {
+        object.remove(field);
+    }
     object.insert("base_instructions".into(), json!(FALLBACK_INSTRUCTIONS));
     object.insert(
         "model_messages".into(),
@@ -909,6 +923,41 @@ mod tests {
             parse_templates(&payload).unwrap().default_template["slug"],
             DEFAULT_TEMPLATE_SLUG
         );
+    }
+
+    #[test]
+    fn fallback_chat_routes_do_not_inherit_template_access_restrictions() {
+        let mut donor = load_templates().default_template;
+        donor["slug"] = json!(DEFAULT_TEMPLATE_SLUG);
+        donor["visibility"] = json!("hide");
+        donor["supported_in_api"] = json!(false);
+        donor["available_in_plans"] = json!(["pro"]);
+        donor["available_access_programs"] = json!({"cyber": ["standard"]});
+        donor["minimal_client_version"] = json!("9.0.0");
+        donor["allow_only_chatgpt_workspace_executor"] = json!(true);
+        donor["allow_only_codex_cloud_agent_orchestrator"] = json!(true);
+        let templates = parse_templates(&json!({"models": [donor]})).unwrap();
+        let entry = render(&templates, "custom", vec![fallback_metadata("custom")]);
+        assert_eq!(entry["visibility"], "list");
+        assert_eq!(entry["supported_in_api"], true);
+        for field in [
+            "available_in_plans",
+            "available_access_programs",
+            "minimal_client_version",
+            "allow_only_chatgpt_workspace_executor",
+            "allow_only_codex_cloud_agent_orchestrator",
+        ] {
+            assert!(entry.get(field).is_none(), "{field}");
+        }
+
+        let exact = render(
+            &templates,
+            DEFAULT_TEMPLATE_SLUG,
+            vec![fallback_metadata(DEFAULT_TEMPLATE_SLUG)],
+        );
+        assert_eq!(exact["visibility"], "hide");
+        assert_eq!(exact["supported_in_api"], false);
+        assert_eq!(exact["available_in_plans"], json!(["pro"]));
     }
 
     #[test]

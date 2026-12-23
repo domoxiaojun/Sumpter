@@ -398,6 +398,7 @@ fn local_models_catalog_uses_codex_client_version_shape() {
         .find(|model| model["slug"] == "gpt-image-2")
         .expect("image model");
     assert_eq!(image["visibility"], "hide");
+    assert_eq!(image["supported_in_api"], false);
     assert_eq!(image["slug"], "gpt-image-2");
     assert!(
         image
